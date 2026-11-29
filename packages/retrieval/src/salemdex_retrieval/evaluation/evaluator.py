@@ -29,7 +29,7 @@ from salemdex_retrieval.evaluation.occurrences import (
 from salemdex_retrieval.evaluation.questions import Question
 from salemdex_retrieval.evaluation.runs import Run, run_statement
 from salemdex_retrieval.evaluation.scorecard import (
-    RankedChunk,
+    RankedPassage,
     Scorecard,
     ScoredQuestion,
 )
@@ -135,22 +135,25 @@ class Evaluator:
     def judge_top_chunks(
         self, runs: Iterable[Run], *, depth: int, judge: Judge
     ) -> Assessment:
-        """Return `judge`'s judgments of every run's top chunks, each judged once.
+        """Return `judge`'s judgments of every run's top passages, each chunk once.
 
-        For each question, the top `depth` chunks of every run are pooled, in the order
-        first seen, and the judge reads each pooled chunk once (pooling, from TREC): runs
-        compared on one assessment are graded alike, and a chunk two runs share costs
-        one judgment. Every question is judged, gradable or not; scoring decides what to
-        leave out.
+        For each question, the top `depth` passages of every run are pooled, each
+        ranked chunk then its window's other chunks, in the order first seen, and the
+        judge reads each pooled chunk once (pooling, from TREC): runs compared on one
+        assessment are graded alike, and a chunk two runs or two windows share costs
+        one judgment. A window adds up to its size in judgments per passage. Every
+        question is judged, gradable or not; scoring decides what to leave out.
 
         `depth` bounds what's judged, and so the cost, and it caps every metric's
-        cut-off: the assessment records it as `judged_depth`. Below it, a run's chunk
-        may be judged only because another run ranked it higher, so a score read there
+        cut-off: the assessment records it as `judged_depth`. It counts passages, not
+        chunks. Below it, a run's chunk may be judged only because another run ranked
+        it higher, so a score read there
         would depend on which runs shared the pool. To score deeper, judge deeper.
 
         Args:
             runs: The runs to judge, all made by this evaluator; at least one.
-            depth: How many of each run's top chunks to judge, per question.
+            depth: How many of each run's top passages to judge, with their windows,
+                per question.
             judge: Grades the chunks: by quotes, an LLM, or people.
 
         Returns:
@@ -212,22 +215,24 @@ class Evaluator:
         )
 
     def score(self, run: Run, *, assessment: Assessment) -> Scorecard:
-        """Return `run`'s scorecard: its top chunks joined with their judgments.
+        """Return `run`'s scorecard: its top passages joined with their judgments.
 
-        One row per gradable question, holding its top `judged_depth` chunks; the
-        other questions are kept as left out, so the card says what it didn't count.
+        One row per gradable question, holding its top `judged_depth` passages, each
+        with a judgment of every chunk of its window; the other questions are kept as
+        left out, so the card says what it didn't count.
 
         Args:
             run: The run to score, made by this evaluator.
-            assessment: Judgments of the run's top chunks: `run` was among the runs
+            assessment: Judgments of the run's top passages: `run` was among the runs
                 passed to `judge_top_chunks`.
 
         Returns:
             The scorecard, read to the assessment's judged depth.
 
         Raises:
-            ValueError: The run was made by another evaluator, or one of its chunks
-                within the judged depth has no judgment in `assessment`.
+            ValueError: The run was made by another evaluator, or a window chunk of one
+                of its passages within the judged depth has no judgment in
+                `assessment`.
         """
         self._check_runs([run])
         rows: list[ScoredQuestion] = []
@@ -258,15 +263,16 @@ class Evaluator:
         Args:
             candidate: The run being tried, made by this evaluator.
             baseline: The run it's measured against, made by this evaluator.
-            assessment: Judgments of both runs' top chunks: both were among the runs
+            assessment: Judgments of both runs' top passages: both were among the runs
                 passed to `judge_top_chunks`.
 
         Returns:
             The comparison of the two runs' scorecards.
 
         Raises:
-            ValueError: A run was made by another evaluator, or one of its chunks within
-                the judged depth has no judgment in `assessment`.
+            ValueError: A run was made by another evaluator, or a window chunk of one
+                of its passages within the judged depth has no judgment in
+                `assessment`.
 
         Example:
             assessment = evaluator.judge_top_chunks(
@@ -337,14 +343,17 @@ def _check_questions(questions: tuple[Question, ...], *, schema: type[Schema]) -
 def _pool_top_chunks(
     question_id: str, *, runs: Iterable[Run], depth: int
 ) -> list[uuid.UUID]:
-    """Return the ids of every run's top `depth` chunks for a question, each once."""
-    # A dict, not a set: it keeps the order first seen, so a judge reads the pool in
-    # rank order and the same runs always give the same pool
-    pool = dict.fromkeys(
-        returned.chunk_id
-        for run in runs
-        for returned in run.chunks_by_question[question_id][:depth]
-    )
+    """Return the ids of every run's top `depth` passages' window chunks, each once."""
+    # A dict, not a set: it keeps the order first seen, the ranked chunk before its
+    # window, so a judge reads what was ranked first and the same runs always give
+    # the same pool. Setting a key already there changes nothing
+    pool: dict[uuid.UUID, None] = {}
+    for run in runs:
+        for returned in run.passages_by_question[question_id][:depth]:
+            pool[returned.chunk_id] = None
+            for chunk_id in returned.window_chunk_ids:
+                pool[chunk_id] = None
+
     return list(pool)
 
 
@@ -404,21 +413,28 @@ def _check_judged(
 def _score_question(
     question: Question, *, run: Run, assessment: Assessment
 ) -> ScoredQuestion:
-    """Return the question's row: its top `judged_depth` chunks, each with its judgment.
+    """Return the question's row: its top `judged_depth` passages, windows judged.
 
     Raises:
-        ValueError: A chunk within the depth has no judgment: the run wasn't judged in
-            this assessment.
+        ValueError: A window chunk within the depth has no judgment: the run wasn't
+            judged in this assessment.
     """
-    ranked_chunks: list[RankedChunk] = []
-    chunks = run.chunks_by_question[question.id][: assessment.judged_depth]
-    for returned in chunks:
-        judgment = assessment.judgment_of(question.id, returned.chunk_id)
-        if judgment is None:
-            raise ValueError(
-                f"question {question.id!r}, chunk {returned.chunk_id}: "
-                "this run wasn't judged in this assessment: pass it to judge_top_chunks"
-            )
-        ranked = RankedChunk(returned=returned, judgment=judgment)
-        ranked_chunks.append(ranked)
-    return ScoredQuestion(question=question, chunks=tuple(ranked_chunks))
+    ranked_passages: list[RankedPassage] = []
+    passages = run.passages_by_question[question.id][: assessment.judged_depth]
+    for returned in passages:
+        window_judgments: list[Judgment] = []
+        for chunk_id in returned.window_chunk_ids:
+            judgment = assessment.judgment_of(question.id, chunk_id)
+            if judgment is None:
+                raise ValueError(
+                    f"question {question.id!r}, chunk {chunk_id}: this run wasn't "
+                    "judged in this assessment: pass it to judge_top_chunks"
+                )
+            window_judgments.append(judgment)
+
+        ranked = RankedPassage(
+            returned=returned,
+            window_judgments=tuple(window_judgments),
+        )
+        ranked_passages.append(ranked)
+    return ScoredQuestion(question=question, passages=tuple(ranked_passages))

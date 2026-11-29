@@ -2,104 +2,238 @@
 
 `Evaluator.score` joins a run, an assessment and the questions once, into one row per
 gradable question, so every metric reads the rows and nothing else. Rows hold only the
-top `judged_depth` chunks of each question, every one judged, and no metric's cut-off
-may pass that depth: below it, a chunk may be judged only because another run ranked
-it higher, so a score read there would depend on which runs were judged together.
+top `judged_depth` passages of each question, every chunk of their windows judged, and
+no metric's cut-off may pass that depth: below it, a chunk may be judged only because
+another run ranked it higher, so a score read there would depend on which runs were
+judged together.
+
+Each grading metric reads the card one of two ways (`GradedUnit`): by each passage's
+whole window, what a reader is given, or by its ranked chunk alone, what the search
+ranked. The formulas are the same; only what answers at a rank changes. Without a
+window the two agree, since a passage's window is then its chunk alone.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
+from typing import Literal, assert_never
 
 from salemdex_retrieval.checks import check_positive_int
 from salemdex_retrieval.engine import Statement
 from salemdex_retrieval.evaluation.judges.protocol import Judgment
 from salemdex_retrieval.evaluation.questions import Question
-from salemdex_retrieval.evaluation.runs import ReturnedChunk
+from salemdex_retrieval.evaluation.runs import ReturnedPassage
+
+# What is graded at each rank: a passage's whole window, or only its ranked chunk.
+# "window" asks whether the text a reader is given holds the answer; "chunk" asks
+# whether the search ranked the chunk that holds it
+type GradedUnit = Literal["window", "chunk"]
 
 
 @dataclass(frozen=True, kw_only=True)
-class RankedChunk:
-    """A chunk a run returned for a question, with its judgment for that question.
+class RankedPassage:
+    """A passage a run returned for a question, with its window's judgments for it.
 
-    Its rank is its position in its row's `chunks`, counted from 1.
+    Its rank is its position in its row's `passages`, counted from 1. The ranked
+    chunk's own judgment is among the window's, read through `judgment`, so the two
+    graded units can't disagree about it.
 
     Attributes:
-        returned: The chunk as the run returned it: its id and trail.
-        judgment: The assessment's judgment of the chunk for the row's question.
+        returned: The passage as the run returned it: its chunk's id, its window's
+            chunk ids, and its trail.
+        window_judgments: The assessment's judgment of each window chunk for the row's
+            question, in window order: one each, the ranked chunk's included.
     """
 
-    returned: ReturnedChunk
-    judgment: Judgment
+    returned: ReturnedPassage
+    window_judgments: tuple[Judgment, ...]
 
-    @property
-    def is_answered(self) -> bool:
-        """Whether the chunk was graded as supplying a key point."""
-        return self.judgment.grade == "answered"
+    def __post_init__(self) -> None:
+        """Check the judgments are of the window's chunks.
+
+        Raises:
+            ValueError: `window_judgments` aren't one judgment of each of
+                `returned.window_chunk_ids`, in that order.
+        """
+        judged_ids = tuple(judgment.chunk_id for judgment in self.window_judgments)
+        if judged_ids != self.returned.window_chunk_ids:
+            raise ValueError(
+                f"chunk {self.returned.chunk_id}: the window judgments must be for the "
+                "passage's window chunks, one each, in window order"
+            )
+
+    @cached_property
+    def judgment(self) -> Judgment:
+        """The judgment of the passage's ranked chunk, from among its window's."""
+        for judgment in self.window_judgments:
+            if judgment.chunk_id == self.returned.chunk_id:
+                return judgment
+        # __post_init__ checked the window judgments match the window, which holds
+        # the passage's own chunk
+        raise AssertionError(
+            f"chunk {self.returned.chunk_id}: its window holds no judgment of it"
+        )
+
+    def is_answered(self, *, graded_unit: GradedUnit) -> bool:
+        """Return whether the passage answers the question, graded by `graded_unit`.
+
+        A window answers when any of its chunks was graded "answered"; a ranked chunk
+        when it was.
+
+        Args:
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            Whether the unit graded holds a chunk graded "answered".
+        """
+        match graded_unit:
+            case "chunk":
+                return self.judgment.grade == "answered"
+            case "window":
+                return any(
+                    judgment.grade == "answered" for judgment in self.window_judgments
+                )
+            case _:
+                assert_never(graded_unit)
+
+    def key_points(self, *, graded_unit: GradedUnit) -> tuple[int, ...]:
+        """Return the key points the passage supplies, graded by `graded_unit`.
+
+        A window supplies every key point its chunks' judgments name, so a rule in the
+        ranked chunk and its exception beside it complete a question together. Only
+        "answered" judgments name key points, so every chunk can be read.
+
+        Args:
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            The positions, in the question's `key_points`, of those supplied, sorted.
+        """
+        match graded_unit:
+            case "chunk":
+                return self.judgment.key_points
+            case "window":
+                key_points: set[int] = set()
+                for judgment in self.window_judgments:
+                    key_points.update(judgment.key_points)
+                return tuple(sorted(key_points))
+            case _:
+                assert_never(graded_unit)
 
 
 @dataclass(frozen=True, kw_only=True)
 class ScoredQuestion:
-    """One question of a scorecard: the question and its top chunks, judged.
+    """One question of a scorecard: the question and its top passages, judged.
+
+    Every rank reads one `GradedUnit`, given to each method: rows are public, so a row
+    looked at on its own says how it's read.
 
     Attributes:
         question: The question, whole.
-        chunks: The run's chunks for it, best first, at most the judged depth.
+        passages: The run's passages for it, best first, at most the judged depth.
     """
 
     question: Question
-    chunks: tuple[RankedChunk, ...]
+    passages: tuple[RankedPassage, ...]
 
-    @cached_property
-    def first_answered_rank(self) -> int | None:
-        """The rank of the first answered chunk, from 1; None if none is answered."""
-        for rank, chunk in enumerate(self.chunks, start=1):
-            if chunk.is_answered:
+    def first_answered_rank(self, *, graded_unit: GradedUnit) -> int | None:
+        """Return the rank of the first passage that answers, from 1.
+
+        Args:
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            The rank, or None if no passage answers.
+        """
+        for rank, passage in enumerate(self.passages, start=1):
+            if passage.is_answered(graded_unit=graded_unit):
                 return rank
         return None
 
-    @cached_property
-    def all_key_points_rank(self) -> int | None:
-        """The rank at which the answered chunks so far supply every key point.
+    def all_key_points_rank(self, *, graded_unit: GradedUnit) -> int | None:
+        """Return the rank at which the passages so far supply every key point.
 
-        None if they never do. Read only from the key points each judgment names, so a
-        judge that names none never completes a question.
+        Read only from the key points each judgment names, so a judge that names none
+        never completes a question.
+
+        Args:
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            The rank, from 1, or None if the passages never supply them all.
         """
         seen_key_points: set[int] = set()
         all_key_points = set(range(len(self.question.key_points)))
-        for rank, chunk in enumerate(self.chunks, start=1):
-            if not chunk.is_answered:
+        for rank, passage in enumerate(self.passages, start=1):
+            if not passage.is_answered(graded_unit=graded_unit):
                 continue
-            seen_key_points.update(chunk.judgment.key_points)
+            seen_key_points.update(passage.key_points(graded_unit=graded_unit))
             if seen_key_points >= all_key_points:
                 return rank
 
         return None
 
-    def is_answered_within(self, k: int) -> bool:
-        """Return whether an answered chunk is among the top `k`."""
-        return self.first_answered_rank is not None and self.first_answered_rank <= k
+    def is_answered_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
+        """Return whether a passage among the top `k` answers.
 
-    def first_answered_rank_within(self, k: int) -> int | None:
-        """Return the rank of the first answered chunk in the top `k`, or None."""
-        rank = self.first_answered_rank
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            Whether the first answered rank is at most `k`.
+        """
+        rank = self.first_answered_rank(graded_unit=graded_unit)
+        return rank is not None and rank <= k
+
+    def first_answered_rank_within(
+        self, k: int, *, graded_unit: GradedUnit
+    ) -> int | None:
+        """Return the rank of the first passage that answers, if it's in the top `k`.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            The rank, from 1, or None if no passage in the top `k` answers.
+        """
+        rank = self.first_answered_rank(graded_unit=graded_unit)
         return rank if rank is not None and rank <= k else None
 
-    def has_all_key_points_within(self, k: int) -> bool:
-        """Return whether the top `k` chunks together supply every key point."""
-        return self.all_key_points_rank is not None and self.all_key_points_rank <= k
+    def has_all_key_points_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
+        """Return whether the top `k` passages together supply every key point.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
+
+        Returns:
+            Whether the all-key-points rank is at most `k`.
+        """
+        rank = self.all_key_points_rank(graded_unit=graded_unit)
+        return rank is not None and rank <= k
 
 
 @dataclass(frozen=True, kw_only=True)
 class Scorecard:
-    """One run's top chunks joined with their judgments, with the metrics over them.
+    """One run's top passages joined with their judgments, with the metrics over them.
 
-    Build it with `Evaluator.score`. Every metric with a cut-off `k` counts only the
-    answerable questions, refuses a `k` past `judged_depth`, and refuses a card with no
-    answerable question rather than returning 0. A card of unanswerable questions, or
-    of none, can still be built.
+    Build it with `Evaluator.score`. Every grading metric takes a cut-off `k` and a
+    `GradedUnit`, counts only the answerable questions, refuses a `k` past
+    `judged_depth`, and refuses a card with no answerable question rather than
+    returning 0. `mean_chunks_delivered_at` grades nothing, so it takes no unit and
+    counts every row. A card of unanswerable questions, or of none, can still be built.
 
     Attributes:
         statement: The statement the run ran.
@@ -112,8 +246,9 @@ class Scorecard:
 
     Example:
         scorecard = evaluator.score(run, assessment=assessment)
-        scorecard.hit_rate_at(5)
-        scorecard.for_tag("paraphrase").questions_missed_at(10)
+        scorecard.hit_rate_at(5, graded_unit="window")
+        scorecard.mean_chunks_delivered_at(5)  # the text that hit rate was read on
+        scorecard.for_tag("paraphrase").questions_missed_at(10, graded_unit="chunk")
     """
 
     statement: Statement
@@ -121,8 +256,13 @@ class Scorecard:
     questions_left_out: tuple[Question, ...]
     judged_depth: int
 
-    def hit_rate_at(self, k: int) -> float:
+    def hit_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
         """Return the share of answerable questions answered within the top `k`.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
 
         Raises:
             ValueError: `k` isn't a positive `int` or is past the judged depth, or the
@@ -130,31 +270,43 @@ class Scorecard:
         """
         self._check_for_rank_metrics(k)
         return sum(
-            question.is_answered_within(k) for question in self.answerable_questions
+            question.is_answered_within(k, graded_unit=graded_unit)
+            for question in self.answerable_questions
         ) / len(self.answerable_questions)
 
-    def all_key_points_rate_at(self, k: int) -> float:
+    def all_key_points_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
         """Return the share of answerable questions with every key point in the top `k`.
 
         Stricter than the hit rate: a question needing three key points counts only
-        once all three are in, from one chunk or several.
+        once all three are in, from one passage or several.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
 
         Raises:
             ValueError: `k` isn't a positive `int` or is past the judged depth, the card
-                has no answerable question, or a chunk graded "answered" names no key
-                points: its judge doesn't link them, so the rate can't be read.
+                has no answerable question, or a chunk graded "answered", in any
+                window, names no key points: its judge doesn't link them, so the rate
+                can't be read by either unit.
         """
         self._check_for_rank_metrics(k)
         self._check_key_points_named()
         return sum(
-            question.has_all_key_points_within(k)
+            question.has_all_key_points_within(k, graded_unit=graded_unit)
             for question in self.answerable_questions
         ) / len(self.answerable_questions)
 
-    def mean_reciprocal_rank_at(self, k: int) -> float:
+    def mean_reciprocal_rank_at(self, k: int, *, graded_unit: GradedUnit) -> float:
         """Return the mean of 1 / the first answered rank, over answerable questions.
 
-        A question with no answered chunk in the top `k` counts 0.
+        A question with no passage answering in the top `k` counts 0.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
 
         Raises:
             ValueError: `k` isn't a positive `int` or is past the judged depth, or the
@@ -163,17 +315,24 @@ class Scorecard:
         self._check_for_rank_metrics(k)
         score = 0.0
         for question in self.answerable_questions:
-            rank = question.first_answered_rank_within(k)
+            rank = question.first_answered_rank_within(k, graded_unit=graded_unit)
             if rank is not None:
                 score += 1.0 / rank
 
         return score / len(self.answerable_questions)
 
-    def questions_missed_at(self, k: int) -> tuple[ScoredQuestion, ...]:
-        """Return the answerable rows with no answered chunk in the top `k`.
+    def questions_missed_at(
+        self, k: int, *, graded_unit: GradedUnit
+    ) -> tuple[ScoredQuestion, ...]:
+        """Return the answerable rows with no passage answering in the top `k`.
 
         The rows themselves, in question order, so a miss can be looked into: its
-        chunks, their judgments and their trails.
+        passages, their judgments and their trails.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
 
         Raises:
             ValueError: `k` isn't a positive `int` or is past the judged depth, or the
@@ -183,14 +342,54 @@ class Scorecard:
         return tuple(
             question
             for question in self.answerable_questions
-            if not question.is_answered_within(k)
+            if not question.is_answered_within(k, graded_unit=graded_unit)
         )
 
-    def first_answered_ranks_within(self, k: int) -> Mapping[str, int | None]:
+    def mean_chunks_delivered_at(self, k: int) -> float:
+        """Return how many chunks the top `k` passages give a reader, per question.
+
+        Each chunk counts once, however many windows hold it, as when the windows are
+        arranged into stretches. Read it beside a metric graded on windows: a wider
+        window can only raise those, so two runs compare fairly only when they deliver
+        about as much text. Counted in chunks, so the runs compared should share a
+        chunk size. Every row counts, unanswerable questions included: they are given
+        text too.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+
+        Returns:
+            The mean number of distinct window chunks in each question's top `k`
+            passages.
+
+        Raises:
+            ValueError: `k` isn't a positive `int` or is past the judged depth, or the
+                card has no rows.
+        """
+        self._check_cut_off(k)
+        if not self.questions:
+            raise ValueError("this card has no question to count")
+
+        chunks_delivered = 0
+        for row in self.questions:
+            chunk_ids: set[uuid.UUID] = set()
+            for passage in row.passages[:k]:
+                chunk_ids.update(passage.returned.window_chunk_ids)
+            chunks_delivered += len(chunk_ids)
+        return chunks_delivered / len(self.questions)
+
+    def first_answered_ranks_within(
+        self, k: int, *, graded_unit: GradedUnit
+    ) -> Mapping[str, int | None]:
         """Return each answerable question's first answered rank in the top `k`, by id.
 
         Keyed by question id, so two cards' ranks pair up by question rather than by
-        position; None where no answered chunk is in the top `k`.
+        position; None where no passage in the top `k` answers.
+
+        Args:
+            k: The cut-off: how many of each question's top passages to read.
+            graded_unit: What is graded at each rank: `"window"`, the passage's whole
+                window, or `"chunk"`, only its ranked chunk.
 
         Raises:
             ValueError: `k` isn't a positive `int` or is past the judged depth, or the
@@ -198,7 +397,7 @@ class Scorecard:
         """
         self._check_for_rank_metrics(k)
         return {
-            row.question.id: row.first_answered_rank_within(k)
+            row.question.id: row.first_answered_rank_within(k, graded_unit=graded_unit)
             for row in self.answerable_questions
         }
 
@@ -249,27 +448,37 @@ class Scorecard:
             ValueError: `k` isn't a positive `int` or is past the judged depth, or the
                 card has no answerable question.
         """
+        self._check_cut_off(k)
+        if not self.answerable_questions:
+            raise ValueError("this card has no answerable questions to rank")
+
+    def _check_cut_off(self, k: int) -> None:
+        """Check `k` is a cut-off this card can be read at.
+
+        Raises:
+            ValueError: `k` isn't a positive `int` or is past the judged depth.
+        """
         check_positive_int(k, name="k")
         if k > self.judged_depth:
             raise ValueError(
                 f"k can only be at most {self.judged_depth} (judged_depth), got {k}"
             )
-        if not self.answerable_questions:
-            raise ValueError("this card has no answerable questions to rank")
 
     def _check_key_points_named(self) -> None:
         """Check every answered chunk names its key points, on the whole card.
 
-        The whole card, not the top `k`: whether a judge names key points is the
-        judge's way, so the rate is readable at every `k` or at none.
+        The whole card, not the top `k`, and every window chunk, whatever unit is
+        graded: whether a judge names key points is the judge's way, so the rate is
+        readable at every `k` and by both units, or not at all.
 
         Raises:
             ValueError: An answered chunk of an answerable question names none.
         """
         for row in self.answerable_questions:
-            for chunk in row.chunks:
-                if chunk.is_answered and not chunk.judgment.key_points:
-                    raise ValueError(
-                        f"question {row.question.id!r}: judge {chunk.judgment.judge!r} "
-                        f"graded a chunk 'answered' without naming its key points"
-                    )
+            for passage in row.passages:
+                for judgment in passage.window_judgments:
+                    if judgment.grade == "answered" and not judgment.key_points:
+                        raise ValueError(
+                            f"question {row.question.id!r}: judge {judgment.judge!r} "
+                            f"graded a chunk 'answered' without naming its key points"
+                        )

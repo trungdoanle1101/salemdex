@@ -1,15 +1,17 @@
 """What a statement returned for each question, recorded before any grading.
 
 A run is one prepared statement executed once per question, with what came back kept
-as chunk ids and trails. It says nothing about whether a chunk answers: judges decide
-that afterwards, and metrics read the run and the judgments together (TREC's runs and
-qrels). So a judge added later can grade an old run, and a slow judge grades each chunk
-once for every metric and comparison.
+as passages of ids: each ranked chunk's id, its window's chunk ids, and its trail. It
+says nothing about whether a chunk answers: judges decide that afterwards, and metrics
+read the run and the judgments together (TREC's runs and qrels). So a judge added
+later can grade an old run, and a slow judge grades each chunk once for every metric
+and comparison.
 
 A run holds every candidate the statement found, not only the top few: each metric
-takes its own cut-off, and per-stage metrics need the chunks a rerank left low. It holds
-no text, so it can be logged and diffed; judges read a chunk's text by its id from the
-corpus.
+takes its own cut-off, and per-stage metrics need the chunks a rerank left low. It keeps
+each passage's window, since a reader is given the window, and a neighbour can hold the
+answer its ranked chunk lacks. It holds no text, so it can be logged and diffed; judges
+read a chunk's text by its id from the corpus.
 """
 
 import uuid
@@ -26,21 +28,37 @@ from salemdex_retrieval.filters import Filter
 
 
 @dataclass(frozen=True, kw_only=True)
-class ReturnedChunk:
-    """A chunk a statement returned, held by its id, with the trail of how it ranked.
+class ReturnedPassage:
+    """A passage a statement returned, held by ids, with the trail of how it ranked.
 
-    The engine's `Passage` without its chunk: the id is enough to match a judgment or
-    read the text from the corpus, and leaving the chunk out keeps text out of the run.
-    Its rank is its position in the question's tuple.
+    The engine's `Passage` without its chunks: ids are enough to match judgments or
+    read the text from the corpus, and leaving the chunks out keeps text out of the
+    run. Its rank is its position in the question's tuple.
 
     Attributes:
-        chunk_id: The chunk's id, as `Chunk.id` gives it.
+        chunk_id: The ranked chunk's id, as `Chunk.id` gives it.
+        window_chunk_ids: The ids of the passage's window chunks, in window order,
+            `chunk_id` among them exactly once; only `chunk_id` when the statement has
+            no window.
         trail: Every entry the stages added, in order: which source found it at what
             rank, then its place after fusion and after the rerank.
     """
 
     chunk_id: uuid.UUID
+    window_chunk_ids: tuple[uuid.UUID, ...]
     trail: Trail
+
+    def __post_init__(self) -> None:
+        """Check the window holds the ranked chunk, and each chunk once.
+
+        Raises:
+            ValueError: `window_chunk_ids` holds an id twice or doesn't hold
+                `chunk_id`.
+        """
+        if len(self.window_chunk_ids) != len(set(self.window_chunk_ids)):
+            raise ValueError("a passage's window must hold each chunk only once")
+        if self.chunk_id not in self.window_chunk_ids:
+            raise ValueError("a passage's window must hold its own chunk")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -50,18 +68,18 @@ class Run:
     Attributes:
         statement: The statement that ran, naming its stages, roles and depths; it tells
             two runs apart in a comparison.
-        chunks_by_question: Each question's id, mapped to the chunks returned for it,
-            best first: every candidate the statement found. Read-only.
+        passages_by_question: Each question's id, mapped to the passages returned for
+            it, best first: one for every candidate the statement found. Read-only.
         evaluator_fingerprint: Names the evaluator whose questions and corpus the run
             used, so scoring or comparing refuses a run from another.
 
     Example:
-        for returned in run.chunks_by_question["kt-07"]:
+        for returned in run.passages_by_question["kt-07"]:
             assessment.judgment_of("kt-07", returned.chunk_id)
     """
 
     statement: Statement
-    chunks_by_question: Mapping[str, tuple[ReturnedChunk, ...]]
+    passages_by_question: Mapping[str, tuple[ReturnedPassage, ...]]
     evaluator_fingerprint: uuid.UUID
 
 
@@ -103,17 +121,22 @@ def run_statement(
         )
     """
     every_candidate = _count_candidates(prepared.statement)
-    record: dict[str, tuple[ReturnedChunk, ...]] = {}
+    record: dict[str, tuple[ReturnedPassage, ...]] = {}
     for question in questions:
-        passages = prepared.execute(
+        search_result = prepared.execute(
             question.text, limit=every_candidate, where=where
-        ).passages
+        )
         record[question.id] = tuple(
-            ReturnedChunk(chunk_id=p.chunk.id, trail=p.trail) for p in passages
+            ReturnedPassage(
+                chunk_id=passage.chunk.id,
+                window_chunk_ids=tuple(chunk.id for chunk in passage.window_chunks),
+                trail=passage.trail,
+            )
+            for passage in search_result.passages
         )
     return Run(
         statement=prepared.statement,
-        chunks_by_question=MappingProxyType(record),
+        passages_by_question=MappingProxyType(record),
         evaluator_fingerprint=fingerprint,
     )
 

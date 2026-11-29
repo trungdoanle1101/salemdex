@@ -7,7 +7,7 @@ and qrels), so a slow or costly judge (an LLM) judges once, and every metric and
 comparison reads the same judgments.
 
 A grade is about one chunk. Whether a question's every key point was found is decided
-across its top chunks, by the scorecard, never by a judge.
+across its top passages and their windows, by the scorecard, never by a judge.
 """
 
 import uuid
@@ -107,10 +107,10 @@ class Assessment:
             of whitespace at either end.
         judgments: Each judgment, keyed by its question id and chunk id. Read-only
             when built by the evaluator.
-        judged_depth: How many of each judged run's top chunks, per question, have a
-            judgment. A metric's cut-off can't exceed it: within it, every chunk of a
-            judged run is judged whatever other runs shared the pool, so pooling
-            never changes a run's score.
+        judged_depth: How many of each judged run's top passages, per question, have
+            every window chunk judged. A metric's cut-off can't exceed it: within it,
+            every chunk of a judged run's windows is judged whatever other runs shared
+            the pool, so pooling never changes a run's score.
 
     Example:
         assessment = evaluator.judge_top_chunks(runs, depth=10, judge=QuoteJudge())

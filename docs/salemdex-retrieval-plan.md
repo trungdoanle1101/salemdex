@@ -122,8 +122,11 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `.take(window=Window(partition_by=…, order_by=…, chunks_each_side=…))`, each passage
   carrying the chunks around its own chunk as `passage.window_chunks`. **Built** (2026-11-29): `execute` returns a `SearchResult`, holding the passages and
   `stretches`, the windows arranged for reading. Tested in `tests/engine/test_window.py`.
-  Next: the scorecard looks in the windows too ("Windows", "Fitting a small model's
-  context"); the server doesn't use windows yet.
+  **Built** (2026-11-30): the scorecard grades windows (section 13, "Graded units"):
+  runs record each passage's window, pooling judges it, every grading metric takes a
+  `graded_unit`, and `mean_chunks_delivered_at` says how much text was read. Next: the
+  server doesn't use windows yet, and `limit=3, window=1` against `limit=9` waits for
+  the real question set.
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
   it (expand, migrate, contract; section 10, "Migration"). Nothing else in the framework
   imports `document_processor.retrieval` or `integrations.{huggingface,qdrant}`: only the
@@ -171,7 +174,7 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
      quote judge (`evaluation/judges/`), the quote occurrences
      (`evaluation/occurrences.py`), the runs (`evaluation/runs.py`), `Assessment` and the
      evaluator's pooling (`judge_top_chunks`), the scorecard (`evaluator.score`, its
-     metrics with a cut-off, `for_tag` and `tags`) and the comparison
+     metrics with a cut-off and a graded unit, `for_tag` and `tags`) and the comparison
      (`evaluator.compare`) are built; next, the old/new gate on the real question set,
      abstention, then the stage metrics.
   6. **Delete** `document_processor.retrieval`, `integrations/huggingface`,
@@ -1478,9 +1481,11 @@ of its window are its *neighbours*.
   - arranging removes the overlap, often the biggest saving, since passages cluster;
   - fill a budget in rank order: every passage's chunk first, best first, then neighbours nearest first
     while they fit, so the window is the most context a passage gets, not what it always gets;
-  - compare `limit=3, window=1` with `limit=9, none` (the same text) on the question set.
-    The scorecard grades by the quote in `passage.chunk`, so it must look in the window
-    too, or a window holding the answer beside its chunk counts as a miss;
+  - compare `limit=3, window=1` with `limit=9, none` (the same text) on the question set,
+    graded on windows (`graded_unit="window"`), with `mean_chunks_delivered_at` showing
+    both deliver about as much text. Graded on the ranked chunk alone, a window holding
+    the answer beside its chunk would count as a miss (built; section 13, "Graded
+    units");
   - later, with agents: small passages and an "expand passage p2" tool (section 12).
   - Rejected for now: compressing neighbours (picking sentences, an LLM's summary), which
     costs a model call per passage and weakens "passages carry the source's own words".
@@ -2235,9 +2240,10 @@ The pattern from TREC: a **run** records what a system returned, **judgments** (
 "qrels") record what is relevant, and a **metric** is a function of both.
 
 ```text
-Run            statement, chunks_by_question: question id → tuple[ReturnedChunk, ...]
-               (best first), evaluator_fingerprint                no grading, no text
-ReturnedChunk  chunk_id, trail      a chunk the statement returned, by its id
+Run              statement, passages_by_question: question id → tuple[ReturnedPassage, ...]
+                 (best first), evaluator_fingerprint              no grading, no text
+ReturnedPassage  chunk_id, window_chunk_ids, trail   a passage the statement returned, by ids
+                 (window_chunk_ids in window order, chunk_id among them once)
 Judgment   question id, chunk id (a UUID), grade, key_points: tuple[int, ...], judge (a name)
            grade: "unrelated" | "related" | "answered"; only "answered" may name key points
 Assessment one judge's judgments, by (question id, chunk id): judge, judged_depth,
@@ -2262,12 +2268,13 @@ Judge      protocol: name, e.g. "quote"; judge(question, chunks) → one questio
   judges the union of their top k once (pooling). Pooling only saves work: it never
   changes a run's score ("Rules").
 - **The run keeps every chunk it returned,** not only the one that matched: a judge added
-  later has them all.
+  later has them all. It keeps each passage's window too, since a reader is given the
+  window and a neighbour can hold the answer its ranked chunk lacks.
 - **The matching passage's trail gives per-stage ranks:** which source found it at what
   rank (`Found`), then after fusion and after the rerank.
 - **A run holds no text:** chunk ids and trails (ranks and scores) only, so it can be
-  logged and diffed. Judges read chunk text by id from the corpus. Hence `ReturnedChunk`
-  rather than the engine's `Passage`, which holds its chunk.
+  logged and diffed. Judges read chunk text by id from the corpus. Hence `ReturnedPassage`
+  rather than the engine's `Passage`, which holds its chunks.
 - **No questions in the run:** their tags and answerability come from the evaluator, which
   scores the run. A saved run will need them ("Later"); copied in now, they'd be a second
   place to disagree.
@@ -2275,7 +2282,7 @@ Judge      protocol: name, e.g. "quote"; judge(question, chunks) → one questio
   evaluator's run while everything is in memory. A hash of the questions and the corpus
   comes with saving runs.
 
-`Run`, `ReturnedChunk` and `run_statement(prepared, *, questions, fingerprint, where)` are
+`Run`, `ReturnedPassage` and `run_statement(prepared, *, questions, fingerprint, where)` are
 built in `evaluation/runs.py`, tested in `tests/evaluation/test_runs.py`.
 
 ### Judges
@@ -2347,33 +2354,35 @@ assessment = evaluator.judge_top_chunks(
 )
 
 scorecard = evaluator.score(reranked, assessment=assessment)
-scorecard.hit_rate_at(5)  # any cut-off up to the judged depth, 10
-scorecard.mean_reciprocal_rank_at(10)
-scorecard.all_key_points_rate_at(10)  # every key point in the top 10
+scorecard.hit_rate_at(5, graded_unit="window")  # any cut-off up to the judged depth, 10
+scorecard.hit_rate_at(5, graded_unit="chunk")  # what the search itself ranked
+scorecard.mean_chunks_delivered_at(5)  # the text the window hit rate was read on
+scorecard.mean_reciprocal_rank_at(10, graded_unit="window")
+scorecard.all_key_points_rate_at(10, graded_unit="window")  # every key point in the top 10
 scorecard.found_by_source_rate("dense")  # retrieval reached it at all
 scorecard.count_rerank_moves()  # up / down / unchanged
 scorecard.top_scores_by_answerability()  # for abstention
-scorecard.questions_missed_at(10)  # the rows to look into
+scorecard.questions_missed_at(10, graded_unit="window")  # the rows to look into
 scorecard.questions_left_out  # a quote not found: not counted by any metric
-scorecard.for_tag("paraphrase").hit_rate_at(5)  # any metric, one kind
+scorecard.for_tag("paraphrase").hit_rate_at(5, graded_unit="window")  # any metric, one kind
 
 comparison = evaluator.compare(reranked, baseline=dense, assessment=assessment)
-comparison.questions_improved_at(5)  # RankChanges: the question and both ranks
-comparison.questions_worsened_at(5)
-comparison.questions_unchanged_at(5)  # missed by both included
-comparison.for_tag("paraphrase").questions_worsened_at(5)
+comparison.questions_improved_at(5, graded_unit="window")  # RankChanges: question, both ranks
+comparison.questions_worsened_at(5, graded_unit="window")
+comparison.questions_unchanged_at(5, graded_unit="window")  # missed by both included
+comparison.for_tag("paraphrase").questions_worsened_at(5, graded_unit="chunk")
 ```
 
 | Class | Holds | Offers |
 |---|---|---|
 | `Evaluator` | questions, the corpus (every chunk, by id, read once from the index), where each quote occurs, the fingerprint | `quotes_not_found`, `gradable_questions`, `run_statement`, `judge_top_chunks`, `score`, `compare` |
-| `Scorecard` | one run's top chunks joined with their judgments, question by question; the questions left out; the judged depth | `hit_rate_at`, `mean_reciprocal_rank_at`, `all_key_points_rate_at`, `found_by_source_rate`, `count_rerank_moves`, `top_scores_by_answerability`, `questions_missed_at`, `questions_left_out`, `tags`, `for_tag` |
+| `Scorecard` | one run's top passages joined with their window's judgments, question by question; the questions left out; the judged depth | `hit_rate_at`, `mean_reciprocal_rank_at`, `all_key_points_rate_at`, `mean_chunks_delivered_at`, `found_by_source_rate`, `count_rerank_moves`, `top_scores_by_answerability`, `questions_missed_at`, `questions_left_out`, `tags`, `for_tag` |
 | `Comparison` | two runs' scorecards, from one assessment: the candidate and its baseline | `questions_improved_at`, `questions_worsened_at`, `questions_unchanged_at`, `for_tag` |
 | `Run`, `Assessment` | plain data | saved, loaded, passed around |
 
 - **Three classes, not one:** the evaluator holds what every step shares; a scorecard holds
-  one run and its judgments, so its metrics take only their cut-off. One class holding every
-  metric would take a run and judgments on each call.
+  one run and its judgments, so its metrics take only their cut-off and the unit they
+  grade. One class holding every metric would take a run and judgments on each call.
 - **`for_tag` instead of a `tag=` on every metric:** it returns a scorecard over that subset,
   so every metric, those added later too, works per tag.
 - **Quotes are found once, when the evaluator is built,** and the result stays visible:
@@ -2397,31 +2406,37 @@ comparison.for_tag("paraphrase").questions_worsened_at(5)
 ```text
 Scorecard        statement, questions: tuple[ScoredQuestion, ...],
                  questions_left_out: tuple[Question, ...], judged_depth
-ScoredQuestion   question, chunks: tuple[RankedChunk, ...]
+ScoredQuestion   question, passages: tuple[RankedPassage, ...]
                    (best first, at most judged_depth)
-                 first_answered_rank, all_key_points_rank: from 1, or None
-                 first_answered_rank_within(k): the same, None below k
-                 is_answered_within(k), has_all_key_points_within(k)
-RankedChunk      returned: ReturnedChunk, judgment: Judgment; is_answered
+                 first_answered_rank(*, graded_unit), all_key_points_rank(*, graded_unit):
+                   from 1, or None
+                 first_answered_rank_within(k, *, graded_unit): the same, None below k
+                 is_answered_within(k, *, graded_unit), has_all_key_points_within(…)
+RankedPassage    returned: ReturnedPassage, window_judgments: tuple[Judgment, ...]
+                   (one per window chunk, in window order)
+                 judgment: the ranked chunk's, from among the window's
+                 is_answered(*, graded_unit), key_points(*, graded_unit)
+GradedUnit       Literal["window", "chunk"]
 ```
 
 `evaluator.score(run, *, assessment)` joins the run, the assessment and the questions once,
 so every metric reads one row per question. It refuses a run from another evaluator, and a
-run whose top `judged_depth` chunks aren't all judged: one that wasn't passed to
-`judge_top_chunks`. Built in `evaluation/scorecard.py` (`hit_rate_at`,
+run whose top `judged_depth` passages don't have every window chunk judged: one that
+wasn't passed to `judge_top_chunks`. Built in `evaluation/scorecard.py` (`hit_rate_at`,
 `mean_reciprocal_rank_at`, `all_key_points_rate_at`, `questions_missed_at`,
-`first_answered_ranks_within`, `answerable_questions`, `for_tag`, `tags`) and
+`first_answered_ranks_within`, `mean_chunks_delivered_at`, `answerable_questions`,
+`for_tag`, `tags`) and
 `evaluation/evaluator.py` (`score`), tested in
 `tests/evaluation/test_scorecard.py` and `tests/evaluation/test_evaluator.py`.
 
-- **A join, but each unit kept whole:** a row holds its `Question`, and each chunk its
-  `ReturnedChunk` and `Judgment`, never copies of their fields. Copies would be a second
+- **A join, but each unit kept whole:** a row holds its `Question`, and each passage its
+  `ReturnedPassage` and its window's `Judgment`s, never copies of their fields. Copies would be a second
   place to disagree and would drop the checks those types make.
 - **Rows only for gradable questions,** so no metric can forget the filter. The others are
   kept as `questions_left_out`, `Question`s rather than a count, so `for_tag` can filter
   them too. Unanswerable questions are rows: abstention reads them.
-- **Rows hold only the top `judged_depth` chunks, every one judged,** so a judgment is
-  never `None` on the card and no metric reads below the depth.
+- **Rows hold only the top `judged_depth` passages, every window chunk judged,** so a
+  judgment is never `None` on the card and no metric reads below the depth.
 - **A metric checks its own subset:** a card of any questions, even none, can be built, and
   a rank metric with no answerable question to rank raises rather than returning 0. A card
   of unanswerable questions still serves abstention.
@@ -2433,7 +2448,7 @@ run whose top `judged_depth` chunks aren't all judged: one that wasn't passed to
   complete it. `judge_top_chunks` refuses such a judgment anyway; an assessment built
   some other way doesn't pass that check.
 - **`questions_missed_at` returns the rows,** not ids: a miss is looked into through its
-  chunks, judgments and trails.
+  passages, judgments and trails.
 - **`for_tag` returns a card over the tag's rows and left-out questions,** with the same
   statement and depth, so every metric works per tag. A tag whose questions were all left
   out gives a card with no rows, which says its labels need fixing; a tag no question
@@ -2441,14 +2456,65 @@ run whose top `judged_depth` chunks aren't all judged: one that wasn't passed to
 - **Planned for the stage metrics** (`found_by_source_rate`, `count_rerank_moves`): they need
   chunks the rerank left below the depth. Each run then pools the top `depth` of each of
   its own stages, so those chunks are judged because of the run itself, never because of
-  the runs pooled with it.
+  the runs pooled with it. They are about ranking, so they take no `graded_unit` and read
+  ranked chunks only: a neighbour was never ranked.
+
+### Graded units (built 2026-11-30)
+
+A window gives the reader the chunks around each ranked chunk, so the answer can sit in a
+neighbour. Grading only the ranked chunk would count that as a miss, and a statement with
+a window would lose to one without for exactly what the window is for. So the card reads
+each rank one of two ways:
+
+| `graded_unit` | Answered at rank r when | Asks |
+|---|---|---|
+| `"window"` | any chunk of passage r's window answers | does the text a reader is given hold the answer? |
+| `"chunk"` | passage r's ranked chunk answers | did the search rank the chunk that holds it? |
+
+- **The formulas don't change,** only what answers at a rank: every metric already read
+  one predicate of the row. Key points are the union over the window's judgments, so a
+  rule in the ranked chunk and its exception beside it complete a question together.
+- **Credit goes to the passage's rank,** so `limit` and `k` still count passages. An answer
+  two windows share counts at the first; MRR and the hit rate never count it twice.
+- **Without a window the two agree,** since a passage's window is its chunk alone: runs
+  and cards from before windows score the same. A test checks it for every metric and k.
+- **One card, not two,** with the unit given to each metric, `Comparison`'s methods
+  included, which read both cards by the same unit: a window-graded card is never compared
+  with a chunk-graded one.
+- **`graded_unit` is required everywhere,** rows, card and comparison alike, with no
+  default: every number says how it was graded, and a metric that forgets to pass it on
+  fails type checking instead of grading another unit.
+- **Named for the mechanism, the unit graded at each rank.** Rejected: `judged_on` (it
+  names judgments, which a newcomer doesn't know yet), `look_in`, `answer_in` and
+  `found_in` (verbs, too vague; "answer" and `Found` also mean other things here),
+  `include_window` (a boolean shuts out a third unit, such as what fits the answer step's
+  budget), `granularity` and `unit` (read as sizes or units of measure), and `level` and
+  `scope` (the outline levels; a search scope).
+- **A row keeps the window's judgments only,** the ranked chunk's derived from them
+  (`RankedPassage.judgment`), so the two units can't disagree about it. `RankedPassage`
+  checks its judgments are of `returned.window_chunk_ids`, one each, in order.
+- **Pooling judges every window,** each ranked chunk before its neighbours, each chunk once
+  however many windows or runs hold it: up to `depth × (2n + 1)` judgments per question.
+  `judged_depth` still counts passages.
+- **Naming key points is checked on every window chunk,** whatever the unit: it's the
+  judge's way, so a neighbour naming one can't hide a ranked chunk naming none.
+- **More text can only raise a window-graded metric,** so it's read beside
+  `mean_chunks_delivered_at(k)`: the distinct chunks the top `k` windows give a reader,
+  each once, as in the stretches, averaged over every row, unanswerable questions included
+  (they're given text too). It grades nothing, so it takes no unit. Counted in chunks, it
+  compares runs that share a chunk size; comparing chunk sizes needs words, which `score`
+  can record from the corpus as counts when that experiment runs.
+- **An upper bound:** the answer step fills a token budget, so a window is the most a
+  passage brings, not what it always brings.
 
 ### The comparison
 
 ```text
 Comparison   candidate: Scorecard, baseline: Scorecard
-             questions_improved_at(k), questions_worsened_at(k), questions_unchanged_at(k)
-               → tuple[RankChange, ...], answerable questions only, in question order
+             questions_improved_at(k, *, graded_unit), questions_worsened_at(…),
+             questions_unchanged_at(…)
+               → tuple[RankChange, ...], answerable questions only, in question order,
+                 both cards graded by the one unit
              for_tag(tag) → Comparison
 RankChange   question, baseline_rank, candidate_rank: from 1, or None (missed within k)
              is_improvement, is_regression
@@ -2467,7 +2533,7 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
 - **The changes account for the scorecards' difference:** the questions improved and
   worsened at k are exactly those whose 1/rank changed, so they make up the difference in
   `mean_reciprocal_rank_at(k)`, and those that crossed k make up the difference in
-  `hit_rate_at(k)`. A test checks the first at every k.
+  `hit_rate_at(k)`, graded by the same unit. A test checks the first at every k.
 - **Lists of `RankChange`, not counts:** the comparison is for finding which questions to
   look into, and "3 → 1" says more than "improved". A count is `len(…)`.
 - **Unchanged includes missed by both,** so the three lists hold every answerable question
@@ -2497,13 +2563,14 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   a smaller limit would hide a chunk a source found but the rerank left low. The engine runs with `AlwaysValid` on a
   fixed corpus, so no gate hides a chunk; `where` is `Everything()` unless the caller
   evaluates under one asker's access.
-- **A question's rank** is the best rank of any chunk supplying a key point (hit@k, MRR);
-  the all-key-points rate needs every key point in the top k. Hit rate counts "answered"
+- **A question's rank** is the best rank of any passage supplying a key point (hit@k,
+  MRR), by its window or its ranked chunk ("Graded units"); the all-key-points rate needs
+  every key point in the top k. Hit rate counts "answered"
   as relevant; nDCG, once grades are graded, maps the three grades to gains.
 - **Unanswerable questions** are left out of the rank metrics and appear only in the
   abstention scores.
 - **A metric's cut-off is at most the assessment's `judged_depth`,** and pooling never
-  changes a run's score. Within the depth, every chunk of a judged run is judged whatever
+  changes a run's score. Within the depth, every window chunk of a judged run is judged whatever
   else was pooled; below it, a chunk may be judged only because another run ranked it
   higher, so a score read there would depend on which runs were judged together. To score
   deeper, judge deeper: the quote judge is cheap.
@@ -2523,7 +2590,7 @@ evaluation/
   questions.py      Question, KeyPoint, Quote, and their checks (built)
   evaluator.py      Evaluator: from_index, quotes_not_found, gradable_questions,
                     run_statement, judge_top_chunks, score, compare (built)
-  runs.py           Run, ReturnedChunk, run_statement: running a prepared statement
+  runs.py           Run, ReturnedPassage, run_statement: running a prepared statement
                     (no grading) (built)
   judges/
     protocol.py     Judge, Judgment, Assessment (built); agreement
@@ -2532,9 +2599,10 @@ evaluation/
   matching.py       QuoteMatcher, normalize_text (built): what "a chunk holds a quote" means,
                     shared by the judge and the occurrences
   occurrences.py    QuoteOccurrences, find_quote_occurrences (built)
-  scorecard.py      Scorecard, ScoredQuestion, RankedChunk: the metrics over one run and
-                    its judgments (built: hit_rate_at, mean_reciprocal_rank_at,
-                    all_key_points_rate_at, questions_missed_at, for_tag, tags)
+  scorecard.py      Scorecard, ScoredQuestion, RankedPassage, GradedUnit: the metrics over
+                    one run and its judgments (built: hit_rate_at, mean_reciprocal_rank_at,
+                    all_key_points_rate_at, questions_missed_at, mean_chunks_delivered_at,
+                    for_tag, tags)
   comparison.py     Comparison, RankChange: two runs, question by question (built)
 ```
 

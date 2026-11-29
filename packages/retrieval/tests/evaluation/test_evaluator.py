@@ -1,6 +1,6 @@
 import dataclasses
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 import pytest
 
@@ -18,7 +18,7 @@ from salemdex_retrieval.evaluation.evaluator import Evaluator
 from salemdex_retrieval.evaluation.judges.protocol import Judgment
 from salemdex_retrieval.evaluation.judges.quote import QuoteJudge
 from salemdex_retrieval.evaluation.questions import KeyPoint, Question, Quote
-from salemdex_retrieval.evaluation.runs import ReturnedChunk, Run
+from salemdex_retrieval.evaluation.runs import ReturnedPassage, Run
 from salemdex_retrieval.filters import Filter
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from salemdex_retrieval.schema import One, Schema
@@ -285,8 +285,10 @@ def test_a_run_asks_every_question_gradable_or_not_and_carries_the_fingerprint()
 
     run = evaluator.run_statement(prepare_body_search(index))
 
-    assert list(run.chunks_by_question) == ["q-01", "q-02"]
-    assert all(len(chunks) == len(NOTES) for chunks in run.chunks_by_question.values())
+    assert list(run.passages_by_question) == ["q-01", "q-02"]
+    assert all(
+        len(chunks) == len(NOTES) for chunks in run.passages_by_question.values()
+    )
     assert run.evaluator_fingerprint == evaluator.fingerprint
 
 
@@ -298,7 +300,7 @@ def test_a_run_finds_only_the_chunks_where_allows() -> None:
     run = evaluator.run_statement(prepare_body_search(index), where=IN_GUIDE)
 
     assert {
-        returned.chunk_id for returned in run.chunks_by_question["q-01"]
+        returned.chunk_id for returned in run.passages_by_question["q-01"]
     } == in_guide
 
 
@@ -308,7 +310,7 @@ def test_a_run_searches_every_chunk_unless_told_otherwise() -> None:
 
     run = evaluator.run_statement(prepare_body_search(index))
 
-    assert {returned.chunk_id for returned in run.chunks_by_question["q-01"]} == set(
+    assert {returned.chunk_id for returned in run.passages_by_question["q-01"]} == set(
         evaluator.corpus
     )
 
@@ -332,13 +334,18 @@ def run_of(
     chunk_ids_by_question: dict[str, list[uuid.UUID]],
     *,
     fingerprint: uuid.UUID | None = None,
+    windows: Mapping[uuid.UUID, Sequence[uuid.UUID]] | None = None,
 ) -> Run:
+    """Return a run returning these chunks, each alone unless `windows` gives its
+    window."""
+    windows = windows or {}
     return Run(
         statement=STATEMENT,
-        chunks_by_question={
+        passages_by_question={
             question_id: tuple(
-                ReturnedChunk(
+                ReturnedPassage(
                     chunk_id=chunk_id,
+                    window_chunk_ids=tuple(windows.get(chunk_id, (chunk_id,))),
                     trail=(Found(scan="body", rank=rank, score=0.5),),
                 )
                 for rank, chunk_id in enumerate(chunk_ids, start=1)
@@ -400,6 +407,44 @@ def test_a_chunk_two_runs_share_is_judged_once() -> None:
 
     assert judge.calls == [("q-01", [home, writing])]
     assert len(assessment.judgments) == 2
+
+
+def test_the_pool_holds_each_passages_ranked_chunk_then_its_window() -> None:
+    evaluator, [home, writing, answers] = evaluator_with_ids(question("q-01"))
+    run = run_of(
+        evaluator, {"q-01": [writing]}, windows={writing: [home, writing, answers]}
+    )
+    judge = RecordingJudge()
+
+    evaluator.judge_top_chunks([run], depth=1, judge=judge)
+
+    assert judge.calls == [("q-01", [writing, home, answers])]
+
+
+def test_a_chunk_two_windows_share_is_judged_once() -> None:
+    evaluator, [home, writing, _] = evaluator_with_ids(question("q-01"))
+    run = run_of(
+        evaluator,
+        {"q-01": [home, writing]},
+        windows={home: [home, writing], writing: [home, writing]},
+    )
+    judge = RecordingJudge()
+
+    assessment = evaluator.judge_top_chunks([run], depth=2, judge=judge)
+
+    assert judge.calls == [("q-01", [home, writing])]
+    assert len(assessment.judgments) == 2
+
+
+def test_the_windows_of_passages_below_the_depth_are_left_unjudged() -> None:
+    evaluator, [home, writing, answers] = evaluator_with_ids(question("q-01"))
+    run = run_of(
+        evaluator, {"q-01": [home, writing]}, windows={writing: [writing, answers]}
+    )
+
+    assessment = evaluator.judge_top_chunks([run], depth=1, judge=QuoteJudge())
+
+    assert assessment.judgment_of("q-01", answers) is None
 
 
 def test_chunks_below_the_depth_are_left_unjudged() -> None:
@@ -581,8 +626,8 @@ def test_scoring_keeps_each_questions_top_chunks_to_the_judged_depth() -> None:
     card = evaluator.score(run, assessment=assessment)
 
     [row] = card.questions
-    assert [chunk.returned.chunk_id for chunk in row.chunks] == [writing, home]
-    assert row.first_answered_rank == 2
+    assert [chunk.returned.chunk_id for chunk in row.passages] == [writing, home]
+    assert row.first_answered_rank(graded_unit="chunk") == 2
 
 
 def test_a_question_with_fewer_chunks_than_the_judged_depth_keeps_them_all() -> None:
@@ -592,7 +637,7 @@ def test_a_question_with_fewer_chunks_than_the_judged_depth_keeps_them_all() -> 
 
     [row] = evaluator.score(run, assessment=assessment).questions
 
-    assert [chunk.returned.chunk_id for chunk in row.chunks] == [home]
+    assert [chunk.returned.chunk_id for chunk in row.passages] == [home]
 
 
 def test_a_runs_score_doesnt_depend_on_the_runs_that_shared_its_pool() -> None:
@@ -610,7 +655,7 @@ def test_a_runs_score_doesnt_depend_on_the_runs_that_shared_its_pool() -> None:
     card_alone = evaluator.score(run, assessment=alone)
     card_pooled = evaluator.score(run, assessment=pooled)
     assert card_alone.questions == card_pooled.questions
-    assert card_pooled.hit_rate_at(2) == 0.0
+    assert card_pooled.hit_rate_at(2, graded_unit="chunk") == 0.0
 
 
 def test_the_scorecard_carries_the_runs_statement_and_the_judged_depth() -> None:
@@ -634,6 +679,34 @@ def test_scoring_refuses_a_run_that_wasnt_judged_in_the_assessment() -> None:
 
     with pytest.raises(ValueError, match="wasn't judged in this assessment"):
         evaluator.score(never_judged, assessment=assessment)
+
+
+def test_scoring_grades_a_neighbour_holding_the_quote_by_the_unit_given() -> None:
+    evaluator, [home, writing, _] = evaluator_with_ids(
+        question("q-01", key_point(FOUND))
+    )
+    # `home` holds the quote, beside the ranked `writing`
+    run = run_of(evaluator, {"q-01": [writing]}, windows={writing: [home, writing]})
+    assessment = evaluator.judge_top_chunks([run], depth=1, judge=QuoteJudge())
+
+    card = evaluator.score(run, assessment=assessment)
+
+    assert card.hit_rate_at(1, graded_unit="window") == 1.0
+    assert card.hit_rate_at(1, graded_unit="chunk") == 0.0
+
+
+def test_scoring_refuses_a_run_whose_window_chunks_werent_judged() -> None:
+    evaluator, [home, writing, _] = evaluator_with_ids(
+        question("q-01", key_point(FOUND))
+    )
+    judged = run_of(evaluator, {"q-01": [writing]})
+    windowed = run_of(
+        evaluator, {"q-01": [writing]}, windows={writing: [home, writing]}
+    )
+    assessment = evaluator.judge_top_chunks([judged], depth=1, judge=QuoteJudge())
+
+    with pytest.raises(ValueError, match="wasn't judged in this assessment"):
+        evaluator.score(windowed, assessment=assessment)
 
 
 def test_scoring_refuses_a_run_from_another_evaluator() -> None:
@@ -679,7 +752,7 @@ def test_comparing_finds_a_question_the_candidate_answers_and_the_baseline_misse
 
     comparison = evaluator.compare(candidate, baseline=baseline, assessment=assessment)
 
-    [change] = comparison.questions_improved_at(2)
+    [change] = comparison.questions_improved_at(2, graded_unit="chunk")
     assert (change.question.id, change.baseline_rank, change.candidate_rank) == (
         "q-01",
         None,

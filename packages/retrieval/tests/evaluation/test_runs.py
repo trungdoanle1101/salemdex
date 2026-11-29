@@ -9,11 +9,11 @@ from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
 from salemdex_retrieval.engine.results import Found, Fused, Reranked
 from salemdex_retrieval.engine.sources import SearchableIndex, VectorScan
-from salemdex_retrieval.engine.stages import Rrf, scan
+from salemdex_retrieval.engine.stages import Rrf, Window, scan
 from salemdex_retrieval.engine.statements import Statement, search
 from salemdex_retrieval.engine.validity import AlwaysValid
 from salemdex_retrieval.evaluation.questions import KeyPoint, Question, Quote
-from salemdex_retrieval.evaluation.runs import ReturnedChunk, Run, run_statement
+from salemdex_retrieval.evaluation.runs import ReturnedPassage, Run, run_statement
 from salemdex_retrieval.filters import Everything
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from salemdex_retrieval.rerankers.fake import FakeReranker
@@ -27,6 +27,7 @@ SIZE = 64
 
 class Notes(Schema):
     document = One(str, indexed=True)
+    position = One(int)
     body = Dense(size=SIZE, distance="cosine")
     title = Dense(size=SIZE, distance="cosine")
 
@@ -49,18 +50,25 @@ NOTES = [
 
 def build_index() -> InMemoryIndex:
     index = InMemoryIndex(schema=Notes)
-    index.put(embed_note(*note) for note in NOTES)
+    # Each note's position counts from 0 within its document
+    index.put(
+        embed_note(document, body, title, position=i % 3)
+        for i, (document, body, title) in enumerate(NOTES)
+    )
     return index
 
 
-def embed_note(document: str, body: str, title: str) -> EmbeddedChunk:
+def embed_note(document: str, body: str, title: str, *, position: int) -> EmbeddedChunk:
     """Return a note whose body vector embeds `body` and title vector `title`."""
     [body_numbers, title_numbers] = EMBEDDER.embed_passages([body, title])
     return EmbeddedChunk(
         chunk=Chunk(
             id=uuid.uuid4(),
             text=body,
-            field_values=[Notes.document.value(document)],
+            field_values=[
+                Notes.document.value(document),
+                Notes.position.value(position),
+            ],
         ),
         vector_values=[
             Notes.body.value(body_numbers),
@@ -117,24 +125,35 @@ BODY_AND_TITLE = (
 BODY_THEN_RERANK = (
     search("chunks").retrieve(scan("body", depth=4)).rerank("cross_encoder").take()
 )
+BODY_WITH_WINDOW = (
+    search("chunks")
+    .retrieve(scan("body", depth=2))
+    .take(
+        window=Window(
+            partition_by=(Notes.document,),
+            order_by=Notes.position,
+            chunks_each_side=1,
+        )
+    )
+)
 
 
 def test_a_run_holds_one_list_for_each_question_by_its_id() -> None:
     result, _ = run(BODY_ONLY, question("q-01"), question("q-02", "list of tools"))
 
-    assert list(result.chunks_by_question) == ["q-01", "q-02"]
+    assert list(result.passages_by_question) == ["q-01", "q-02"]
 
 
 def test_an_unanswerable_question_is_run_like_any_other() -> None:
     result, _ = run(BODY_ONLY, question("q-01", answerable=False))
 
-    assert len(result.chunks_by_question["q-01"]) == 2
+    assert len(result.passages_by_question["q-01"]) == 2
 
 
 def test_no_questions_give_an_empty_run() -> None:
     result, _ = run(BODY_ONLY)
 
-    assert dict(result.chunks_by_question) == {}
+    assert dict(result.passages_by_question) == {}
 
 
 @pytest.mark.parametrize(
@@ -147,23 +166,27 @@ def test_a_run_keeps_every_candidate_the_statement_finds(
 ) -> None:
     result, _ = run(statement, question("q-01"))
 
-    assert len(result.chunks_by_question["q-01"]) == candidates
+    assert len(result.passages_by_question["q-01"]) == candidates
 
 
 @pytest.mark.parametrize(
     "statement",
-    [BODY_ONLY, BODY_AND_TITLE, BODY_THEN_RERANK],
-    ids=["one source", "a merge", "a rerank"],
+    [BODY_ONLY, BODY_AND_TITLE, BODY_THEN_RERANK, BODY_WITH_WINDOW],
+    ids=["one source", "a merge", "a rerank", "a window"],
 )
-def test_a_run_keeps_the_order_and_trails_the_statement_returned(
+def test_a_run_keeps_the_order_windows_and_trails_the_statement_returned(
     statement: Statement,
 ) -> None:
     result, prepared = run(statement, question("q-01"))
     # A limit far above any depth: what the statement returns when nothing is cut
     passages = prepared.execute("rain sun", limit=1000, where=Everything()).passages
 
-    assert result.chunks_by_question["q-01"] == tuple(
-        ReturnedChunk(chunk_id=passage.chunk.id, trail=passage.trail)
+    assert result.passages_by_question["q-01"] == tuple(
+        ReturnedPassage(
+            chunk_id=passage.chunk.id,
+            window_chunk_ids=tuple(chunk.id for chunk in passage.window_chunks),
+            trail=passage.trail,
+        )
         for passage in passages
     )
 
@@ -174,22 +197,23 @@ def test_each_returned_chunk_carries_every_stage_that_ranked_it() -> None:
 
     assert all(
         isinstance(returned.trail[0], Found) and isinstance(returned.trail[-1], Fused)
-        for returned in merged.chunks_by_question["q-01"]
+        for returned in merged.passages_by_question["q-01"]
     )
     assert all(
         [type(entry) for entry in returned.trail] == [Found, Reranked]
-        for returned in reranked.chunks_by_question["q-01"]
+        for returned in reranked.passages_by_question["q-01"]
     )
 
 
 def test_a_run_holds_chunk_ids_and_trails_but_no_text() -> None:
     result, _ = run(BODY_ONLY, question("q-01"))
 
-    [returned, *_] = result.chunks_by_question["q-01"]
-    assert isinstance(returned, ReturnedChunk)
+    [returned, *_] = result.passages_by_question["q-01"]
+    assert isinstance(returned, ReturnedPassage)
     assert isinstance(returned.chunk_id, uuid.UUID)
     assert [field.name for field in dataclasses.fields(returned)] == [
         "chunk_id",
+        "window_chunk_ids",
         "trail",
     ]
 
@@ -206,7 +230,9 @@ def test_a_run_finds_only_the_chunks_where_allows() -> None:
         where=Notes.document.eq("guide"),
     )
 
-    returned_ids = {returned.chunk_id for returned in result.chunks_by_question["q-01"]}
+    returned_ids = {
+        returned.chunk_id for returned in result.passages_by_question["q-01"]
+    }
     assert returned_ids
     assert returned_ids <= in_guide
 
@@ -224,4 +250,45 @@ def test_a_run_cannot_be_changed() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         result.statement = BODY_AND_TITLE  # type: ignore[misc]
     with pytest.raises(TypeError):
-        result.chunks_by_question["q-02"] = ()  # type: ignore[index]
+        result.passages_by_question["q-02"] = ()  # type: ignore[index]
+
+
+# Windows: each passage's window chunks, by id
+
+
+def test_a_run_records_each_passages_window_around_its_chunk() -> None:
+    result, _ = run(BODY_WITH_WINDOW, question("q-01"))
+
+    assert any(
+        len(returned.window_chunk_ids) > 1
+        for returned in result.passages_by_question["q-01"]
+    )
+    assert all(
+        returned.chunk_id in returned.window_chunk_ids
+        for returned in result.passages_by_question["q-01"]
+    )
+
+
+def test_without_a_window_a_passages_window_is_its_chunk_alone() -> None:
+    result, _ = run(BODY_ONLY, question("q-01"))
+
+    assert all(
+        returned.window_chunk_ids == (returned.chunk_id,)
+        for returned in result.passages_by_question["q-01"]
+    )
+
+
+def test_a_returned_passage_refuses_a_window_without_its_own_chunk() -> None:
+    with pytest.raises(ValueError, match="its own chunk"):
+        ReturnedPassage(
+            chunk_id=uuid.uuid4(), window_chunk_ids=(uuid.uuid4(),), trail=()
+        )
+
+
+def test_a_returned_passage_refuses_a_window_holding_a_chunk_twice() -> None:
+    chunk_id = uuid.uuid4()
+
+    with pytest.raises(ValueError, match="each chunk only once"):
+        ReturnedPassage(
+            chunk_id=chunk_id, window_chunk_ids=(chunk_id, chunk_id), trail=()
+        )
