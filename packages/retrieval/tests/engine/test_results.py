@@ -90,7 +90,7 @@ def test_a_candidate_scores_as_the_last_stage_scored_it() -> None:
 
 def test_a_passage_refuses_an_empty_trail() -> None:
     with pytest.raises(ValueError, match="trail"):
-        Passage(chunk=CHUNK, window=(CHUNK,), trail=())
+        Passage(chunk=CHUNK, window_chunks=(CHUNK,), trail=())
 
 
 def test_a_passage_from_a_candidate_keeps_its_chunk_trail_and_score() -> None:
@@ -98,11 +98,11 @@ def test_a_passage_from_a_candidate_keeps_its_chunk_trail_and_score() -> None:
         Reranked(rank=1, score=0.97)
     )
 
-    passage = Passage.from_candidate(candidate, window=(CHUNK,))
+    passage = Passage.from_candidate(candidate, window_chunks=(CHUNK,))
 
     assert type(passage) is Passage
     assert passage.chunk is CHUNK
-    assert passage.window == (CHUNK,)
+    assert passage.window_chunks == (CHUNK,)
     assert passage.trail == candidate.trail
     assert passage.score == 0.97
 
@@ -111,21 +111,23 @@ def test_a_passage_keeps_its_window_in_the_order_given() -> None:
     # Any iterable: the engine passes its sorted list, the passage keeps a tuple
     candidate = Candidate(chunk=CHUNK, trail=(FOUND,))
 
-    passage = Passage.from_candidate(candidate, window=iter([BEFORE, CHUNK, AFTER]))
+    passage = Passage.from_candidate(
+        candidate, window_chunks=iter([BEFORE, CHUNK, AFTER])
+    )
 
-    assert passage.window == (BEFORE, CHUNK, AFTER)
+    assert passage.window_chunks == (BEFORE, CHUNK, AFTER)
 
 
 def test_a_passage_refuses_a_window_without_its_own_chunk() -> None:
     with pytest.raises(ValueError, match="must hold its own chunk"):
-        Passage(chunk=CHUNK, window=(BEFORE, AFTER), trail=(FOUND,))
+        Passage(chunk=CHUNK, window_chunks=(BEFORE, AFTER), trail=(FOUND,))
 
 
 def test_a_passage_refuses_a_window_holding_a_chunk_twice() -> None:
     # Checked by id, as the engine knows chunks: the passage's chunk, or a neighbour,
     # twice
     with pytest.raises(ValueError, match="each chunk only once"):
-        Passage(chunk=CHUNK, window=(BEFORE, CHUNK, BEFORE), trail=(FOUND,))
+        Passage(chunk=CHUNK, window_chunks=(BEFORE, CHUNK, BEFORE), trail=(FOUND,))
 
 
 # Logging
@@ -134,7 +136,7 @@ def test_a_passage_refuses_a_window_holding_a_chunk_twice() -> None:
 def test_a_passage_and_a_candidate_never_show_the_text_in_repr() -> None:
     candidate = Candidate(chunk=CHUNK, trail=(FOUND, Fused(rank=1, score=0.03)))
 
-    passage = Passage.from_candidate(candidate, window=(BEFORE, CHUNK, AFTER))
+    passage = Passage.from_candidate(candidate, window_chunks=(BEFORE, CHUNK, AFTER))
 
     for result in [candidate, passage]:
         assert TEXT not in repr(result)

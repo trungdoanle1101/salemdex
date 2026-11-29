@@ -209,7 +209,7 @@ def run(
 def windows(passages: Sequence[Passage]) -> dict[str, list[str]]:
     """Return each passage's window as names, keyed by its chunk's name."""
     return {
-        passage.chunk.text: [chunk.text for chunk in passage.window]
+        passage.chunk.text: [chunk.text for chunk in passage.window_chunks]
         for passage in passages
     }
 
@@ -306,7 +306,7 @@ def test_the_limit_counts_passages_not_the_chunks_of_their_windows() -> None:
     passages = take("a.1.3 b.1.7", limit=1)
 
     assert len(passages) == 1
-    assert len(passages[0].window) == 3
+    assert len(passages[0].window_chunks) == 3
 
 
 # Gaps: the filter and validity apply to every neighbour
@@ -348,8 +348,10 @@ def test_chunks_sharing_a_position_are_ordered_by_id() -> None:
 
     [passage] = take("a.1.3", index=index)
 
-    assert [chunk.id for chunk in passage.window[1:]] == sorted([first.id, second.id])
-    assert [chunk.text for chunk in passage.window[1:]] == by_id
+    assert [chunk.id for chunk in passage.window_chunks[1:]] == sorted(
+        [first.id, second.id]
+    )
+    assert [chunk.text for chunk in passage.window_chunks[1:]] == by_id
 
 
 # Reading the index
@@ -476,6 +478,16 @@ def test_chunks_a_hidden_chunk_cuts_off_from_their_passage_are_dropped() -> None
     assert stretches(result) == [(["a.1.1", "a.1.2", "a.1.3"], ["a.1.3"])]
 
 
+def test_a_gap_in_the_numbering_splits_a_stretch() -> None:
+    # No chunk holds 4: the stretches can't tell it from a hidden one, so they break
+    index = stored_index([build_chunk("a", 1, position) for position in [2, 3, 5, 6]])
+
+    assert stretches(run("a.1.3 a.1.5", index=index)) == [
+        (["a.1.2", "a.1.3"], ["a.1.3"]),
+        (["a.1.5", "a.1.6"], ["a.1.5"]),
+    ]
+
+
 def test_chunks_sharing_a_position_appear_once_each_ordered_by_id() -> None:
     first, second = build_chunk("a", 1, 4), build_chunk("a", 1, 4)
     index = stored_index(
@@ -503,11 +515,6 @@ def test_without_a_window_each_passage_is_its_own_stretch_in_rank_order() -> Non
 
 def test_no_passages_read_as_no_stretches() -> None:
     assert stretches(run("a.1.3", where=Docs.document.eq("z"))) == []
-
-
-def test_the_result_holds_the_window_its_passages_were_taken_with() -> None:
-    assert run("a.1.3").window == WINDOW
-    assert run("a.1.3", window=None).window is None
 
 
 def test_overlapping_passages_stay_separate_beside_their_stretch() -> None:

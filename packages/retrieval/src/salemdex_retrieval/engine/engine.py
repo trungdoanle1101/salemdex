@@ -14,7 +14,7 @@ once, and returns a `PreparedStatement`, which runs it for any question:
         search("chunks").retrieve(scan("dense", depth=50)).rerank("bge").take()
     )
     result = prepared.execute(question, limit=10, where=where)
-    result.passages     # best first, each with its window and trail
+    result.passages     # best first, each with its window chunks and trail
     result.stretches    # the same chunks arranged for reading
 
 Each run is given what changes from one search to the next: the question, how many
@@ -69,6 +69,7 @@ from salemdex_retrieval.engine.stages import (
     Window,
 )
 from salemdex_retrieval.engine.statements import Statement, replay
+from salemdex_retrieval.engine.stretches import arrange_stretches
 from salemdex_retrieval.engine.validity import Validity
 from salemdex_retrieval.errors import StatementError
 from salemdex_retrieval.filters import Filter, and_, check_is_filter, or_
@@ -287,8 +288,8 @@ class PreparedStatement:
                 must fit the schema of the statement's index.
 
         Returns:
-            At most `limit` passages, best first, each with its window and trail, and
-            the window they were taken with, from which `stretches` arranges them.
+            At most `limit` passages, best first, each with its window chunks and
+            trail, and the same chunks arranged into stretches for reading.
 
         Raises:
             TypeError: `question` isn't a `str`, `where` isn't a filter, a score or
@@ -338,7 +339,10 @@ class PreparedStatement:
                         validity=self._engine._validity,
                         limit=limit,
                     )
-                    return SearchResult(passages=tuple(passages), window=window)
+                    return SearchResult(
+                        passages=tuple(passages),
+                        stretches=arrange_stretches(passages, window=window),
+                    )
                 case _:
                     assert_never(stage)
         raise AssertionError("replay guarantees a Take ends every statement")
@@ -569,7 +573,7 @@ def _take(
         [candidate.chunk for candidate in candidates], validity=validity
     )
     kept = [c for c in candidates if c.chunk.id in valid_ids][:limit]
-    kept_windows = _windows(
+    each_window_chunks = _window_chunks(
         [candidate.chunk for candidate in kept],
         window=window,
         where=where,
@@ -578,12 +582,12 @@ def _take(
     )
 
     return [
-        Passage.from_candidate(candidate, window=candidate_window)
-        for candidate, candidate_window in zip(kept, kept_windows, strict=True)
+        Passage.from_candidate(candidate, window_chunks=window_chunks)
+        for candidate, window_chunks in zip(kept, each_window_chunks, strict=True)
     ]
 
 
-def _windows(
+def _window_chunks(
     kept: list[Chunk],
     *,
     window: Window | None,
@@ -591,7 +595,7 @@ def _windows(
     index: Index,
     validity: Validity,
 ) -> list[tuple[Chunk, ...]]:
-    """Return each kept chunk's window, in `kept`'s order, reading the index once."""
+    """Return each kept chunk's window chunks, in `kept`'s order, in one index read."""
     if window is None:
         return [(chunk,) for chunk in kept]
 
@@ -606,7 +610,7 @@ def _windows(
     for chunk in [*kept, *neighbors]:
         partitions[window.partition_of(chunk)].append(chunk)
     return [
-        _window_of(chunk, partitions[window.partition_of(chunk)], window=window)
+        _window_chunks_of(chunk, partitions[window.partition_of(chunk)], window=window)
         for chunk in kept
     ]
 
@@ -644,7 +648,7 @@ def _near(chunk: Chunk, *, window: Window) -> Filter:
     return and_(*same_partition, in_range)
 
 
-def _window_of(
+def _window_chunks_of(
     chunk: Chunk, partition: list[Chunk], *, window: Window
 ) -> tuple[Chunk, ...]:
     """Return the chunks of `partition` within range of `chunk`, in `order_by` order."""

@@ -120,8 +120,7 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `LookupScan`, `scan(…)`, `Found.scan`). The server registers its index as `CHUNKS`.
 - **Built** (2026-11-27): **windows**, small-to-big (section 6, "Windows"):
   `.take(window=Window(partition_by=…, order_by=…, chunks_each_side=…))`, each passage
-  carrying the chunks around its own chunk as `passage.window`. **Built** (2026-11-29, not
-  committed yet): `execute` returns a `SearchResult`, holding the passages and
+  carrying the chunks around its own chunk as `passage.window_chunks`. **Built** (2026-11-29): `execute` returns a `SearchResult`, holding the passages and
   `stretches`, the windows arranged for reading. Tested in `tests/engine/test_window.py`.
   Next: the scorecard looks in the windows too ("Windows", "Fitting a small model's
   context"); the server doesn't use windows yet.
@@ -1417,16 +1416,20 @@ of its window are its *neighbours*.
   trail, and up to `5 × (2n + 1)` chunks of text. Why: `limit` keeps one meaning in every
   statement, so statements with and without a window return the same passages and are scored
   alike, and a citation points at the clause that matched.
-- **`passage.window` is `tuple[Chunk, ...]`:** position order, `passage.chunk` exactly once among
+- **`passage.window_chunks` is `tuple[Chunk, ...]`:** position order, `passage.chunk` exactly once among
   them, found by `chunk.id == passage.chunk.id`. Plain chunks: neighbours were never
   ranked, so they have no trail or score. A tuple, since `Passage` is frozen. Without a
   `Window` it is `(passage.chunk,)`: the passage's chunk alone is its own window, so readers never
   branch, and the arranging step (below) takes any result. Rejected: `before` / `after`
   (reading would always take three pieces), `None` (every reader branches, and means "show
   the passage's chunk" like a one-chunk window), `()` (reads as "no text").
-- **Named `window`** (`Window`, `passage.window`), the technique's usual name. Rejected:
-  `context` (reads as an LLM's context, Python's context managers, a request context),
-  `neighbours` and `surroundings` (both read as excluding the passage's chunk).
+- **Named `window`** (`Window`, `passage.window_chunks`), the technique's usual name. The
+  rule is a `Window`, the chunks it gives one passage are its `window_chunks` (renamed
+  2026-11-29 from `passage.window`, which gave one word two meanings beside `Take.window`).
+  Rejected: `WindowSpec` for the rule (`Take.window` would still hold a spec named "window"),
+  `frame` for the chunks (SQL's term, unknown to most readers), `context` (reads as an LLM's
+  context, Python's context managers, a request context), `neighbours` and `surroundings`
+  (both read as excluding the passage's chunk).
 - **Windows may overlap; the result arranges them for reading (built).** Passages at positions 4
   and 5 with `chunks_each_side=1` give [3, 4, 5] and [4, 5, 6]. `execute` returns a result
   with two views of the same passages (decided 2026-11-29; names may still change):
@@ -1445,15 +1448,20 @@ of its window are its *neighbours*.
     models use the start of their context best ("lost in the middle", Liu et al., 2023).
     Inside a group `order_by` wins over rank, so "in the cases above" follows the cases.
   - **Windows that overlap or touch merge** (consecutive `order_by` values); a missing
-    value, never read or hidden by the filter or validity, splits a stretch, so the reader
-    can show the break. Chunks sharing a value keep the window's order, by chunk id.
+    value, never read, hidden by the filter or validity, or held by no chunk, splits a
+    stretch, so the reader can show the break. Chunks sharing a value keep the window's order, by chunk id.
   - **Without a window,** each passage is its own stretch, in rank order: no partition or order
     is known, so nothing merges.
   - **Why on the result:** a separate `arrange(passages, window=…)` had to be found, and
     took the `Window` again, so a different one could arrange wrongly. The prepared
-    statement knows its window and hands it to the result. Arranging stays a pure function
-    in its own module, which the result calls; `Take` still builds one passage per ranked chunk,
-    so `limit` counts passages and the evaluation reads `result.passages`.
+    statement knows its window, so `execute` arranges the stretches with it
+    (`engine/stretches.py`, a pure function) and the result holds both views as plain
+    data. `Take` still builds one passage per ranked chunk, so `limit` counts passages and
+    the evaluation reads `result.passages`.
+  - **Arranged by the engine, not by the result** (changed 2026-11-29). At first the result
+    held the `Window` and arranged on first read (`cached_property`). That put a second
+    "window" on the result beside `passage.window_chunks`, and a `Window` import in
+    `results.py`, to save arranging at most `limit` passages, which costs nothing.
   - Rejected: merging passages in `Take` (`limit=5` could return 3 passages, and trails
     would fold together); a stage `.take(…).arrange()` (a statement's return type would
     depend on its last stage, and the evaluation needs passages anyway); dropping shown
@@ -1482,9 +1490,9 @@ of its window are its *neighbours*.
   indexed: Qdrant filters it after narrowing by the indexed `document_id`; measure before
   indexing it. Smaller chunks are a preparation change, chosen by evaluation.
 - **Built:** `Window` in `engine/stages.py`, `Take(window=…)` and `take(window=None)`,
-  `Passage.window`; the check against the index's schema in `prepare`; and in
-  `engine.py`, `_windows` (one `find` with `and_(where, or_(_near(…) …))`, validity on
-  the neighbours only, then each kept chunk's partition cut to its range by `_window_of`).
+  `Passage.window_chunks`; the check against the index's schema in `prepare`; and in
+  `engine.py`, `_window_chunks` (one `find` with `and_(where, or_(_near(…) …))`, validity on
+  the neighbours only, then each kept chunk's partition cut to its range by `_window_chunks_of`).
   Tested in `tests/engine/test_window.py`.
 
 ### Generated entries
