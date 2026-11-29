@@ -122,7 +122,8 @@ def test_a_passage_refuses_a_window_without_its_own_chunk() -> None:
 
 
 def test_a_passage_refuses_a_window_holding_a_chunk_twice() -> None:
-    # Checked by id, as the engine knows chunks: the hit, or a neighbour, twice
+    # Checked by id, as the engine knows chunks: the passage's chunk, or a neighbour,
+    # twice
     with pytest.raises(ValueError, match="each chunk only once"):
         Passage(chunk=CHUNK, window=(BEFORE, CHUNK, BEFORE), trail=(FOUND,))
 

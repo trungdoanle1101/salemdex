@@ -182,8 +182,8 @@ class Candidates(_State):
         How many it keeps is given each time the statement runs.
 
         Args:
-            window: The chunks to return around each hit (see `Window`); `None`, the
-                default, returns each hit alone.
+            window: The chunks to return around each passage's chunk (see
+                `Window`); `None`, the default, returns each passage's chunk alone.
 
         Returns:
             The complete statement, ready to be prepared.

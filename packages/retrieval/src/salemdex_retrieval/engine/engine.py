@@ -13,7 +13,9 @@ once, and returns a `PreparedStatement`, which runs it for any question:
     prepared = engine.prepare(
         search("chunks").retrieve(scan("dense", depth=50)).rerank("bge").take()
     )
-    passages = prepared.execute(question, limit=10, where=where)
+    result = prepared.execute(question, limit=10, where=where)
+    result.passages     # best first, each with its window and trail
+    result.stretches    # the same chunks arranged for reading
 
 Each run is given what changes from one search to the next: the question, how many
 passages, and a filter (`where`) applied inside every read of the index, before
@@ -41,7 +43,14 @@ from typing import assert_never
 from salemdex_retrieval.checks import check_positive_int, to_stripped_str
 from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders import DenseBinding, SparseBinding, VectorBinding
-from salemdex_retrieval.engine.results import Candidate, Found, Fused, Passage, Reranked
+from salemdex_retrieval.engine.results import (
+    Candidate,
+    Found,
+    Fused,
+    Passage,
+    Reranked,
+    SearchResult,
+)
 from salemdex_retrieval.engine.sources import (
     LookupScan,
     RegisteredScan,
@@ -264,8 +273,8 @@ class PreparedStatement:
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
-    def execute(self, question: str, *, limit: int, where: Filter) -> list[Passage]:
-        """Run the statement for `question`, and return its best passages, best first.
+    def execute(self, question: str, *, limit: int, where: Filter) -> SearchResult:
+        """Run the statement for `question`, and return its best passages, arranged too.
 
         The inputs are checked before any model is called or any index is read.
 
@@ -278,7 +287,8 @@ class PreparedStatement:
                 must fit the schema of the statement's index.
 
         Returns:
-            At most `limit` passages, each with its window and trail.
+            At most `limit` passages, best first, each with its window and trail, and
+            the window they were taken with, from which `stretches` arranges them.
 
         Raises:
             TypeError: `question` isn't a `str`, `where` isn't a filter, a score or
@@ -320,7 +330,7 @@ class PreparedStatement:
                     ]
                 case Take(window=window):
                     [candidates] = lists
-                    return _take(
+                    passages = _take(
                         candidates,
                         where=where,
                         window=window,
@@ -328,6 +338,7 @@ class PreparedStatement:
                         validity=self._engine._validity,
                         limit=limit,
                     )
+                    return SearchResult(passages=tuple(passages), window=window)
                 case _:
                     assert_never(stage)
         raise AssertionError("replay guarantees a Take ends every statement")
@@ -557,9 +568,9 @@ def _take(
     valid_ids = _valid_ids(
         [candidate.chunk for candidate in candidates], validity=validity
     )
-    hits = [c for c in candidates if c.chunk.id in valid_ids][:limit]
-    hit_windows = _windows(
-        [hit.chunk for hit in hits],
+    kept = [c for c in candidates if c.chunk.id in valid_ids][:limit]
+    kept_windows = _windows(
+        [candidate.chunk for candidate in kept],
         window=window,
         where=where,
         index=index,
@@ -567,65 +578,66 @@ def _take(
     )
 
     return [
-        Passage.from_candidate(hit, window=hit_window)
-        for hit, hit_window in zip(hits, hit_windows, strict=True)
+        Passage.from_candidate(candidate, window=candidate_window)
+        for candidate, candidate_window in zip(kept, kept_windows, strict=True)
     ]
 
 
 def _windows(
-    hits: list[Chunk],
+    kept: list[Chunk],
     *,
     window: Window | None,
     where: Filter,
     index: Index,
     validity: Validity,
 ) -> list[tuple[Chunk, ...]]:
-    """Return each hit's window, in the order of `hits`, reading the index once."""
+    """Return each kept chunk's window, in `kept`'s order, reading the index once."""
     if window is None:
-        return [(hit,) for hit in hits]
+        return [(chunk,) for chunk in kept]
 
-    # No hits need no read, and an empty or_() is refused
-    if not hits:
+    # Nothing kept needs no read, and an empty or_() is refused
+    if not kept:
         return []
 
     neighbors = _find_neighbors(
-        hits, window=window, where=where, index=index, validity=validity
+        kept, window=window, where=where, index=index, validity=validity
     )
     partitions: dict[tuple[object, ...], list[Chunk]] = defaultdict(list)
-    for chunk in [*hits, *neighbors]:
-        partitions[_partition_key(chunk, window=window)].append(chunk)
+    for chunk in [*kept, *neighbors]:
+        partitions[window.partition_of(chunk)].append(chunk)
     return [
-        _window_of(hit, partitions[_partition_key(hit, window=window)], window=window)
-        for hit in hits
+        _window_of(chunk, partitions[window.partition_of(chunk)], window=window)
+        for chunk in kept
     ]
 
 
 def _find_neighbors(
-    hits: list[Chunk],
+    kept: list[Chunk],
     *,
     window: Window,
     where: Filter,
     index: Index,
     validity: Validity,
 ) -> list[Chunk]:
-    """Return the valid chunks near any hit that `where` lets through, hits left out."""
-    near_any_hit = or_(*(_near(hit, window=window) for hit in hits))
-    # The hits passed the gate already: asking again could drop one from its window
-    hit_ids = {hit.id for hit in hits}
+    """Return the valid chunks near `kept` that `where` lets through, `kept` left out."""
+    near_any_kept = or_(*(_near(chunk, window=window) for chunk in kept))
+    # The kept chunks passed the gate already: asking again could drop one from its
+    # own window
+    kept_ids = {chunk.id for chunk in kept}
     found = [
         chunk
-        for chunk in index.find(where=and_(where, near_any_hit))
-        if chunk.id not in hit_ids
+        for chunk in index.find(where=and_(where, near_any_kept))
+        if chunk.id not in kept_ids
     ]
     valid_ids = _valid_ids(found, validity=validity)
     return [chunk for chunk in found if chunk.id in valid_ids]
 
 
-def _near(hit: Chunk, *, window: Window) -> Filter:
-    """Return a filter matching the chunks of `hit`'s window."""
-    position = hit[window.order_by]
+def _near(chunk: Chunk, *, window: Window) -> Filter:
+    """Return a filter matching the chunks of `chunk`'s window."""
+    position = chunk[window.order_by]
     each_side = window.chunks_each_side
-    same_partition = [field.eq(hit[field]) for field in window.partition_by]
+    same_partition = [field.eq(chunk[field]) for field in window.partition_by]
     in_range = window.order_by.in_(
         range(position - each_side, position + each_side + 1)
     )
@@ -633,17 +645,17 @@ def _near(hit: Chunk, *, window: Window) -> Filter:
 
 
 def _window_of(
-    hit: Chunk, partition: list[Chunk], *, window: Window
+    chunk: Chunk, partition: list[Chunk], *, window: Window
 ) -> tuple[Chunk, ...]:
-    """Return the chunks of `partition` within range of `hit`, in `order_by` order."""
-    position = hit[window.order_by]
+    """Return the chunks of `partition` within range of `chunk`, in `order_by` order."""
+    position = chunk[window.order_by]
     nearby = [
-        chunk
-        for chunk in partition
-        if abs(chunk[window.order_by] - position) <= window.chunks_each_side
+        other
+        for other in partition
+        if abs(other[window.order_by] - position) <= window.chunks_each_side
     ]
     # Repeated positions (allowed, if unusual) fall back to ids, the same every run
-    return tuple(sorted(nearby, key=lambda chunk: (chunk[window.order_by], chunk.id)))
+    return tuple(sorted(nearby, key=window.order_of))
 
 
 def _valid_ids(
@@ -674,8 +686,3 @@ def _check_one_row(rows: Sized, *, vector: Vector) -> None:
 def _names(registered: Iterable[str]) -> str:
     """Return the names `registered`, quoted and sorted, for a message; "none" if none."""
     return ", ".join(repr(name) for name in sorted(registered)) or "none"
-
-
-def _partition_key(chunk: Chunk, *, window: Window) -> tuple[object, ...]:
-    """Return `chunk`'s values for the window's `partition_by` fields, in order."""
-    return tuple(chunk[field] for field in window.partition_by)

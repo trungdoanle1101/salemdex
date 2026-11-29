@@ -105,7 +105,9 @@ def run_statement(
     every_candidate = _count_candidates(prepared.statement)
     record: dict[str, tuple[ReturnedChunk, ...]] = {}
     for question in questions:
-        passages = prepared.execute(question.text, limit=every_candidate, where=where)
+        passages = prepared.execute(
+            question.text, limit=every_candidate, where=where
+        ).passages
         record[question.id] = tuple(
             ReturnedChunk(chunk_id=p.chunk.id, trail=p.trail) for p in passages
         )

@@ -151,11 +151,12 @@ def look_up(
     prepared = engine.prepare(
         search("chunks").retrieve(scan("lookup", depth=depth)).take()
     )
-    return prepared.execute(
+    result = prepared.execute(
         question,
         limit=10,
         where=where if where is not None else Everything(),
     )
+    return list(result.passages)
 
 
 def ids(items: Sequence[Passage]) -> set[uuid.UUID]:
@@ -274,7 +275,7 @@ def test_an_exact_match_joins_the_fusion_with_the_vector_scans_hits() -> None:
         "what does article 12 of book finance say?",
         limit=10,
         where=Everything(),
-    )
+    ).passages
 
     [exact] = [p for p in passages if p.chunk.id == OTHER_BOOK.chunk.id]
     assert [entry.scan for entry in exact.trail if isinstance(entry, Found)] == [
@@ -297,8 +298,8 @@ def test_a_question_naming_nothing_leaves_the_fusion_to_the_other_scans() -> Non
         .take()
     )
 
-    alone = dense_only.execute(question, limit=10, where=Everything())
-    fused = with_lookup.execute(question, limit=10, where=Everything())
+    alone = dense_only.execute(question, limit=10, where=Everything()).passages
+    fused = with_lookup.execute(question, limit=10, where=Everything()).passages
 
     assert [p.chunk.id for p in fused] == [p.chunk.id for p in alone]
 

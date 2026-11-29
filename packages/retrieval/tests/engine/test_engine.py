@@ -208,8 +208,9 @@ def run(
     limit: int = 5,
     where: Filter = PUBLIC,
 ) -> list[Passage]:
-    """Prepare `statement` on `engine`, and run it once."""
-    return engine.prepare(statement).execute(question, limit=limit, where=where)
+    """Prepare `statement` on `engine`, run it once, and return its passages."""
+    result = engine.prepare(statement).execute(question, limit=limit, where=where)
+    return list(result.passages)
 
 
 def ids(passages: Iterable[Passage]) -> list[uuid.UUID]:
@@ -487,8 +488,8 @@ def test_one_prepared_statement_runs_for_every_question_limit_and_filter() -> No
         search("chunks").retrieve(DENSE).take()
     )
 
-    first = prepared.execute("first", limit=1, where=PUBLIC)
-    second = prepared.execute("second", limit=3, where=Everything())
+    first = prepared.execute("first", limit=1, where=PUBLIC).passages
+    second = prepared.execute("second", limit=3, where=Everything()).passages
 
     assert ids(first) == [A.id]
     assert ids(second) == [A.id, B.id, C.id]

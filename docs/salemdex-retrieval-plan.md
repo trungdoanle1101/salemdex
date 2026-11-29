@@ -114,15 +114,17 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   preparation, and the app's parser building the same keys (which settles "Reference
   keys" below), then a lookup source in the hybrid statement, measured on the questions
   that name a provision (`scorecard.for_tag`).
-- **Built** (2026-11-27, not committed yet): **a statement names its index** (section 5,
+- **Built** (2026-11-27): **a statement names its index** (section 5,
   "A statement names its index"): `Engine(indexes={"chunks": SearchableIndex(index=…,
   scans={…})})` and `search("chunks")`, with sources renamed scans (`VectorScan`,
   `LookupScan`, `scan(…)`, `Found.scan`). The server registers its index as `CHUNKS`.
-- **Built** (2026-11-27, not committed yet): **windows**, small-to-big (section 6,
-  "Windows"): `.take(window=Window(partition_by=…, order_by=…, chunks_each_side=…))`,
-  each passage carrying the chunks around its hit as `passage.window`. Tested in
-  `tests/engine/test_window.py`. Next: the step arranging passages for display (dedupe
-  and reading order); the server doesn't use windows yet.
+- **Built** (2026-11-27): **windows**, small-to-big (section 6, "Windows"):
+  `.take(window=Window(partition_by=…, order_by=…, chunks_each_side=…))`, each passage
+  carrying the chunks around its own chunk as `passage.window`. **Built** (2026-11-29, not
+  committed yet): `execute` returns a `SearchResult`, holding the passages and
+  `stretches`, the windows arranged for reading. Tested in `tests/engine/test_window.py`.
+  Next: the scorecard looks in the windows too ("Windows", "Fitting a small model's
+  context"); the server doesn't use windows yet.
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
   it (expand, migrate, contract; section 10, "Migration"). Nothing else in the framework
   imports `document_processor.retrieval` or `integrations.{huggingface,qdrant}`: only the
@@ -1317,8 +1319,8 @@ statement = (
 )
 passages = prepared.execute(question, limit=5, where=access)
 
-passages[0].chunk    # the hit: what was ranked, what is cited
-passages[0].window   # tuple[Chunk, ...]: the chunks around it in position order, the hit once
+passages[0].chunk    # the passage's chunk: what was ranked, what is cited
+passages[0].window   # tuple[Chunk, ...]: the chunks around it in position order, passages[0].chunk once
 "\n".join(chunk.text for chunk in passages[0].window)   # reads in the document's order
 ```
 
@@ -1328,12 +1330,16 @@ clause that matched misses the exception in the next one; a chunk starting "In t
 above, …" has its subject in the one before; a lookup finds "article 12" clause by clause.
 Bigger chunks only trade one failure for another, since a long chunk mixes topics and ranks
 worse. A window **ranks by the small piece and reads the big one** (sentence-window
-retrieval in LlamaIndex, the parent document retriever in LangChain). Status: designed
-2026-11-26, not built; the decisions below are settled.
+retrieval in LlamaIndex, the parent document retriever in LangChain). Status: windows
+built 2026-11-27; arranging them (`result.stretches`) built 2026-11-29.
 
-- **Context on each hit, not more candidates.** The ranked list stays the hits', and each
+Words: a *hit* is what an index's search returns (`Hit`, a chunk and its score). A
+passage's chunk is the one it was ranked for, what `passage.chunk` holds; the other chunks
+of its window are its *neighbours*.
+
+- **Context on each passage, not more candidates.** The ranked list stays the passages', and each
   passage carries its neighbours. Why: as candidates, neighbours would compete for `limit`
-  (`limit=5` filled with the top two hits' surroundings), could outrank the hit that brought
+  (`limit=5` filled with the top two passages' surroundings), could outrank the chunk that brought
   them, and a rerank after them would pay for chunks nobody asked for. More candidates is
   the right shape for following links, where a cited article is itself an answer: that is a
   later `expand` on `Candidates`, not this.
@@ -1342,20 +1348,20 @@ retrieval in LlamaIndex, the parent document retriever in LangChain). Status: de
   order stays the running order. Rejected: `.expand(…).take()`, which reads as if it ran
   before the cut; `.take().expand(…)`, which makes `Statement` offer a step, so two in a row
   would need refusing.
-- **It runs on the hits returned, and nothing else:** final gate → cut at `limit` → read
-  the kept hits' neighbours → validity on the neighbours → build passages. So 5 hits are
+- **It runs on the passages returned, and nothing else:** final gate → cut at `limit` → read
+  the kept chunks' neighbours → validity on the neighbours → build passages. So 5 chunks are
   widened, never the 50 a reranker scored.
 - **One `find`, with the run's filter.** Filters have no range, and none is needed:
-  positions are integers, so each hit's window is a short list of them.
+  positions are integers, so each passage's window is a short list of them.
 
   ```python
   and_(
       where,
       or_(*(
-          and_(KbChunks.document_id.eq(hit[KbChunks.document_id]),
-               KbChunks.document_version.eq(hit[KbChunks.document_version]),
-               KbChunks.position.in_(range(p - n, p + n + 1)))   # p = hit[KbChunks.position]
-          for hit in kept
+          and_(KbChunks.document_id.eq(chunk[KbChunks.document_id]),
+               KbChunks.document_version.eq(chunk[KbChunks.document_version]),
+               KbChunks.position.in_(range(p - n, p + n + 1)))   # p = chunk[KbChunks.position]
+          for chunk in kept
       )),
   )
   ```
@@ -1367,7 +1373,7 @@ retrieval in LlamaIndex, the parent document retriever in LangChain). Status: de
   ORDER BY … ROWS BETWEEN n PRECEDING AND n FOLLOWING)`), as the API follows SQLAlchemy:
   - `partition_by`: the fields that together identify one sequence, the run of chunks
     `order_by` counts through; a window never crosses its edge. Each a `One` equal to
-    the hit's value. It may be empty, when the whole index is one sequence (one book, a
+    the passage's chunk's value. It may be empty, when the whole index is one sequence (one book, a
     log with one global number; SQL's `OVER (ORDER BY …)` with no `PARTITION BY`):
     the `order_by` contract then holds across the index. It has no default, so an
     empty one is always written out (`partition_by=()`), seen like `where=Everything()`;
@@ -1388,7 +1394,7 @@ retrieval in LlamaIndex, the parent document retriever in LangChain). Status: de
     usually means `partition_by` lacks a field (a version): the window stays
     deterministic (by `order_by`, then chunk id) and doesn't raise mid-search, and the
     `2n + 1` bound holds only for unique values. Wider types (a timestamp) would need
-    nearest-before/after queries per hit or reading the partition; numbering them at
+    nearest-before/after queries per passage or reading the partition; numbering them at
     preparation serves instead, and a frame in the field's own units (SQL's `RANGE`) can
     join later as another kind of frame. Kept as `order_by`, not renamed `position`: the
     SQL pair reads as one idiom, and the contract lives in the docstring;
@@ -1401,56 +1407,72 @@ retrieval in LlamaIndex, the parent document retriever in LangChain). Status: de
   `_take` passes to the window's helper; the helper takes the index as an argument and
   never looks one up. Not on each `Candidate`: one fact per run, known before any
   candidate exists.
-- **The window is the only per-hit bound.** At most `2 × chunks_each_side + 1` chunks per
+- **The window is the only per-passage bound.** At most `2 × chunks_each_side + 1` chunks per
   passage, read and returned, both known from the statement: the window is in the filter, so
   the index reads only what is kept (the lookup's "every match is read before the cut",
   avoided). A parent field narrows it rather than widening it: `partition_by=(document_id,
-  document_version, section)` keeps the window inside the hit's article. No "whole section" mode: it is the
+  document_version, section)` keeps the window inside the passage's article. No "whole section" mode: it is the
   unbounded case; a wider window covers it at a known cost.
-- **`limit` counts hits.** `limit=5` returns at most 5 passages, each one hit with its own
+- **`limit` counts passages.** `limit=5` returns at most 5 passages, each one ranked chunk with its own
   trail, and up to `5 × (2n + 1)` chunks of text. Why: `limit` keeps one meaning in every
-  statement, so statements with and without a window return the same hits and are scored
+  statement, so statements with and without a window return the same passages and are scored
   alike, and a citation points at the clause that matched.
-- **`passage.window` is `tuple[Chunk, ...]`:** position order, the hit exactly once among
+- **`passage.window` is `tuple[Chunk, ...]`:** position order, `passage.chunk` exactly once among
   them, found by `chunk.id == passage.chunk.id`. Plain chunks: neighbours were never
   ranked, so they have no trail or score. A tuple, since `Passage` is frozen. Without a
-  `Window` it is `(passage.chunk,)`: the hit alone is its own window, so readers never
+  `Window` it is `(passage.chunk,)`: the passage's chunk alone is its own window, so readers never
   branch, and the arranging step (below) takes any result. Rejected: `before` / `after`
   (reading would always take three pieces), `None` (every reader branches, and means "show
-  the hit" like a one-chunk window), `()` (reads as "no text").
+  the passage's chunk" like a one-chunk window), `()` (reads as "no text").
 - **Named `window`** (`Window`, `passage.window`), the technique's usual name. Rejected:
   `context` (reads as an LLM's context, Python's context managers, a request context),
-  `neighbours` and `surroundings` (both read as excluding the hit).
-- **Windows may overlap; arranging them is a separate step (later).** Hits at positions 4
-  and 5 with `chunks_each_side=1` give [3, 4, 5] and [4, 5, 6]. The result stays one passage
-  per hit; a pure function over passages, outside the engine, makes it readable:
+  `neighbours` and `surroundings` (both read as excluding the passage's chunk).
+- **Windows may overlap; the result arranges them for reading (built).** Passages at positions 4
+  and 5 with `chunks_each_side=1` give [3, 4, 5] and [4, 5, 6]. `execute` returns a result
+  with two views of the same passages (decided 2026-11-29; names may still change):
 
   ```python
-  for stretch in arrange(passages, …):   # names to be settled
-      stretch.chunks   # in position order, each once
-      stretch.hits     # which of them matched, best first, with their trails
+  result = prepared.execute(question, limit=5, where=access)
+  result.passages    # one per ranked chunk, best first: citing, scoring, explaining
+  result.stretches   # the same chunks arranged for reading
+  for stretch in result.stretches:
+      stretch.chunks   # in order_by order, each once
+      stretch.passages # the passages whose chunks sit in it, best first, with their trails
   ```
 
-  Groups (the `partition_by` values) come in the order of their best hit, since models use the
-  start of their context best ("lost in the middle", Liu et al., 2023); chunks inside a
-  group come in position order, so "in the cases above" follows the cases; windows that
-  overlap or touch merge, and the hits are marked (a highlight, an LLM's `[match]`). One
-  step thus settles both duplicate text and reading order. Generic, so it belongs in the
-  framework. Rejected: merging passages in `Take` (`limit=5` could return 3 passages, and
-  trails would fold together); dropping shown chunks from later windows (a later hit can sit
-  in an earlier window, leaving its passage a hole where the hit was).
+  - **Stretches are a flat list:** a group's (the `partition_by` values) stretches sit
+    together in `order_by` order, and groups come in the order of their best passage, since
+    models use the start of their context best ("lost in the middle", Liu et al., 2023).
+    Inside a group `order_by` wins over rank, so "in the cases above" follows the cases.
+  - **Windows that overlap or touch merge** (consecutive `order_by` values); a missing
+    value, never read or hidden by the filter or validity, splits a stretch, so the reader
+    can show the break. Chunks sharing a value keep the window's order, by chunk id.
+  - **Without a window,** each passage is its own stretch, in rank order: no partition or order
+    is known, so nothing merges.
+  - **Why on the result:** a separate `arrange(passages, window=…)` had to be found, and
+    took the `Window` again, so a different one could arrange wrongly. The prepared
+    statement knows its window and hands it to the result. Arranging stays a pure function
+    in its own module, which the result calls; `Take` still builds one passage per ranked chunk,
+    so `limit` counts passages and the evaluation reads `result.passages`.
+  - Rejected: merging passages in `Take` (`limit=5` could return 3 passages, and trails
+    would fold together); a stage `.take(…).arrange()` (a statement's return type would
+    depend on its last stage, and the evaluation needs passages anyway); dropping shown
+    chunks from later windows (a later passage's chunk can sit in an earlier window, leaving
+    that passage a hole where its chunk was).
+  - Tests: the "Reading the windows" section of `tests/engine/test_window.py`, written
+    ahead of the code.
 - **Fitting a small model's context is the answer step's job,** since only it knows the
   tokenizer and the context size (`KB_CHAT_CONTEXT_SIZE`); the framework counts no tokens.
   The text grows as `limit × (2n + 1) × chunk size`, so:
   - shrink chunks when adding a window: 150-word chunks with `chunks_each_side=1` read about
     as much as 450-word chunks alone, and rank sharper. Chunk size, `limit` and the window
     are chosen together;
-  - arranging removes the overlap, often the biggest saving, since hits cluster;
-  - fill a budget in rank order: every hit first, best first, then neighbours nearest first
-    while they fit, so the window is the most context a hit gets, not what it always gets;
+  - arranging removes the overlap, often the biggest saving, since passages cluster;
+  - fill a budget in rank order: every passage's chunk first, best first, then neighbours nearest first
+    while they fit, so the window is the most context a passage gets, not what it always gets;
   - compare `limit=3, window=1` with `limit=9, none` (the same text) on the question set.
     The scorecard grades by the quote in `passage.chunk`, so it must look in the window
-    too, or a window holding the answer beside its hit counts as a miss;
+    too, or a window holding the answer beside its chunk counts as a miss;
   - later, with agents: small passages and an "expand passage p2" tool (section 12).
   - Rejected for now: compressing neighbours (picking sentences, an LLM's summary), which
     costs a model call per passage and weakens "passages carry the source's own words".
@@ -1461,8 +1483,8 @@ retrieval in LlamaIndex, the parent document retriever in LangChain). Status: de
   indexing it. Smaller chunks are a preparation change, chosen by evaluation.
 - **Built:** `Window` in `engine/stages.py`, `Take(window=…)` and `take(window=None)`,
   `Passage.window`; the check against the index's schema in `prepare`; and in
-  `engine.py`, `_windows` (one `find` with `and_(where, or_(_near(hit) …))`, validity on
-  the neighbours only, then each hit's partition cut to its range by `_window_of`).
+  `engine.py`, `_windows` (one `find` with `and_(where, or_(_near(…) …))`, validity on
+  the neighbours only, then each kept chunk's partition cut to its range by `_window_of`).
   Tested in `tests/engine/test_window.py`.
 
 ### Generated entries

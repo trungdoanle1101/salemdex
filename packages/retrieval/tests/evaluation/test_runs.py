@@ -160,7 +160,7 @@ def test_a_run_keeps_the_order_and_trails_the_statement_returned(
 ) -> None:
     result, prepared = run(statement, question("q-01"))
     # A limit far above any depth: what the statement returns when nothing is cut
-    passages = prepared.execute("rain sun", limit=1000, where=Everything())
+    passages = prepared.execute("rain sun", limit=1000, where=Everything()).passages
 
     assert result.chunks_by_question["q-01"] == tuple(
         ReturnedChunk(chunk_id=passage.chunk.id, trail=passage.trail)

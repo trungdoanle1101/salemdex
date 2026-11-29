@@ -69,14 +69,16 @@ class SearchService:
             raise InvalidRequest(f"limit can be at most {self._max_limit}")
 
         access_filter = self._read_access_filter(principal)
-        found = self._prepared_statement.execute(
+        search_result = self._prepared_statement.execute(
             question, limit=limit, where=access_filter
         )
-        titles = self._read_titles({_document_id(passage) for passage in found})
+        titles = self._read_titles(
+            {_document_id(passage) for passage in search_result.passages}
+        )
         # A document deleted or deactivated since the last gate has no title: dropped
         return [
             _to_passage(passage, titles=titles)
-            for passage in found
+            for passage in search_result.passages
             if _document_id(passage) in titles
         ]
 

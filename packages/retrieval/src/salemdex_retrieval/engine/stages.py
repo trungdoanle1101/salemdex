@@ -14,10 +14,12 @@ called or any index is read.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
 from salemdex_retrieval.checks import check_positive_int, to_stripped_str
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.schema import Field, One
 
 # Every kind of stage. A closed union: the engine's `match` over it ends in
@@ -193,18 +195,18 @@ class Rerank:
 
 @dataclass(frozen=True, kw_only=True)
 class Window:
-    """The chunks returned around each hit: its neighbors, in reading order.
+    """The chunks returned around each passage's chunk, in reading order.
 
-    Like a SQL window frame: the chunks of the hit's partition (the same values for
-    every `partition_by` field) whose `order_by` is within `chunks_each_side` of the
-    hit's. Small chunks rank precisely, and their window gives the reader the text
-    around them.
+    Like a SQL window frame: the chunks of the passage's chunk's partition (the same
+    values for every `partition_by` field) whose `order_by` is within
+    `chunks_each_side` of its own. Small chunks rank precisely, and their window gives
+    the reader the text around them.
 
-    A `Take` finds the windows after the final gate and the cut, for the hits it
+    A `Take` finds the windows after the final gate and the cut, for the passages it
     returns only, in one read of the index. The run's filter and validity apply to
     every neighbor, so a window shows nothing a search couldn't; a neighbor either
-    hides leaves a gap. Windows of nearby hits may overlap, and each holds all of its
-    chunks.
+    hides leaves a gap. Windows of nearby passages may overlap, and each holds all of
+    its chunks; `SearchResult.stretches` merges them for reading.
 
     `order_by` should number each partition's chunks with unique, consecutive
     integers, such as their position in a document's version: a window then holds at
@@ -215,12 +217,14 @@ class Window:
 
     Attributes:
         partition_by: The fields whose values every chunk of a window shares with
-            its hit, e.g. `(KbChunks.document_id, KbChunks.document_version)`; empty
-            when the whole index is one sequence. It has no default, so a window that
-            runs across documents is always asked for.
+            the passage's chunk, e.g. `(KbChunks.document_id,
+            KbChunks.document_version)`; empty when the whole index is one sequence.
+            It has no default, so a window that runs across documents is always
+            asked for.
         order_by: The field numbering the chunks of a partition, e.g.
             `KbChunks.position`.
-        chunks_each_side: The most neighbors before the hit, and after it.
+        chunks_each_side: The most neighbors before the passage's chunk, and after
+            it.
 
     Example:
         search("chunks").retrieve(scan("dense", depth=50)).take(
@@ -266,18 +270,54 @@ class Window:
             )
         check_positive_int(self.chunks_each_side, name="chunks_each_side")
 
+    def partition_of(self, chunk: Chunk) -> tuple[object, ...]:
+        """Return the partition `chunk` is in: its `partition_by` values, in order.
+
+        Chunks share a window only when they share a partition. The engine and
+        `SearchResult.stretches` both group by it.
+
+        Args:
+            chunk: A chunk of the index the window reads.
+
+        Returns:
+            The chunk's value for each `partition_by` field; empty when the whole
+            index is one partition.
+
+        Raises:
+            SchemaMismatchError: `chunk` holds no value for a `partition_by` field.
+        """
+        return tuple(chunk[field] for field in self.partition_by)
+
+    def order_of(self, chunk: Chunk) -> tuple[int, uuid.UUID]:
+        """Return where `chunk` sits in its partition: its `order_by` value, then id.
+
+        A sort key: the id breaks ties between chunks sharing a value, so the order
+        is the same on every run. The engine orders windows by it and
+        `SearchResult.stretches` orders stretches, so neither reorders the other.
+
+        Args:
+            chunk: A chunk of the index the window reads.
+
+        Returns:
+            The chunk's `order_by` value and its id.
+
+        Raises:
+            SchemaMismatchError: `chunk` holds no value for `order_by`.
+        """
+        return chunk[self.order_by], chunk.id
+
 
 @dataclass(frozen=True, kw_only=True)
 class Take:
     """The last stage: keep the best candidates and return them as passages.
 
     It holds no limit: how many passages to return is given with the question, each
-    time the statement runs. The limit counts hits: a window adds chunks to each
-    hit's passage, never more passages.
+    time the statement runs. The limit counts passages: a window adds chunks to each
+    passage, never more passages.
 
     Attributes:
-        window: The chunks to return around each hit (see `Window`); `None` returns
-            each hit alone.
+        window: The chunks to return around each passage's chunk (see `Window`);
+            `None` returns each passage's chunk alone.
     """
 
     window: Window | None = None

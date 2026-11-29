@@ -1,7 +1,9 @@
+import uuid
 from typing import Any
 
 import pytest
 
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.sources import VectorScan
@@ -244,7 +246,7 @@ def test_a_window_refuses_partition_fields_given_as_a_list() -> None:
 
 
 def test_a_window_refuses_a_partition_field_with_many_values() -> None:
-    # A chunk shares a partition with its hit by equal values, one per field
+    # A chunk shares a partition with the passage's chunk by equal values, one per field
     with pytest.raises(TypeError, match="found a Many instead"):
         Window(
             partition_by=(Chunks.headings,),  # type: ignore[arg-type]
@@ -275,3 +277,47 @@ def test_a_window_refuses_a_count_each_side_that_isnt_a_positive_int(
 ) -> None:
     with pytest.raises(ValueError, match="chunks_each_side must be a positive integer"):
         Window(partition_by=(), order_by=Chunks.position, chunks_each_side=each_side)
+
+
+def build_chunk(document: str, version: int, position: int) -> Chunk:
+    return Chunk(
+        id=uuid.uuid4(),
+        text="text",
+        field_values=[
+            Chunks.document.value(document),
+            Chunks.version.value(version),
+            Chunks.position.value(position),
+            Chunks.title.value("title"),
+            Chunks.headings.value([]),
+        ],
+    )
+
+
+def test_a_chunks_partition_is_its_values_in_the_order_partition_by_names_them() -> (
+    None
+):
+    window = Window(
+        partition_by=(Chunks.version, Chunks.document),
+        order_by=Chunks.position,
+        chunks_each_side=1,
+    )
+
+    assert window.partition_of(build_chunk("a", 2, 7)) == (2, "a")
+
+
+def test_with_no_partition_every_chunk_is_in_the_same_one() -> None:
+    window = Window(partition_by=(), order_by=Chunks.position, chunks_each_side=1)
+
+    assert window.partition_of(build_chunk("a", 1, 3)) == ()
+    assert window.partition_of(build_chunk("b", 2, 9)) == ()
+
+
+def test_chunks_are_ordered_by_their_order_field_then_by_id() -> None:
+    window = Window(partition_by=(), order_by=Chunks.position, chunks_each_side=1)
+    later = build_chunk("a", 1, 5)
+    tied = [build_chunk("a", 1, 4), build_chunk("a", 1, 4)]
+
+    ordered = sorted([later, *tied], key=window.order_of)
+
+    assert ordered == [*sorted(tied, key=lambda chunk: chunk.id), later]
+    assert window.order_of(later) == (5, later.id)

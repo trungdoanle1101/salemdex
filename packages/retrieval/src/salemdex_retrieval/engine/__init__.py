@@ -3,8 +3,8 @@
 `Engine`, `SearchableIndex`, `VectorScan`, `LookupScan`, `search`, `scan`, `Window`
 and the stages callers build are exported from the package's top level. Here are the names callers receive,
 annotate or implement: the `Statement` a statement ends as, the `PreparedStatement`
-that `Engine.prepare` returns, the `Passage` results with their windows and trail
-entries, and the `Validity` port with `AlwaysValid`.
+that `Engine.prepare` returns, the `SearchResult` it returns, with its `Passage`s, their
+trail entries and its `Stretch`es, and the `Validity` port with `AlwaysValid`.
 
 No `execute` function is exported: `PreparedStatement.execute` is the one way to run
 a statement, so none runs without being prepared.
@@ -16,6 +16,8 @@ from salemdex_retrieval.engine.results import (
     Fused,
     Passage,
     Reranked,
+    SearchResult,
+    Stretch,
     TrailEntry,
 )
 from salemdex_retrieval.engine.sources import SearchableIndex
@@ -30,8 +32,10 @@ __all__ = [
     "Passage",
     "PreparedStatement",
     "Reranked",
+    "SearchResult",
     "SearchableIndex",
     "Statement",
+    "Stretch",
     "TrailEntry",
     "Validity",
     "Window",
