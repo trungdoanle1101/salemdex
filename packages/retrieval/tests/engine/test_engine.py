@@ -137,7 +137,7 @@ class SpyReranker:
         self.scores = scores or {}
         self.texts: list[list[str]] = []
 
-    def score(self, question: str, texts: Sequence[str]) -> Sequence[float]:
+    def score(self, query: str, texts: Sequence[str]) -> Sequence[float]:
         self.texts.append(list(texts))
         return [self.scores.get(text, 0.0) for text in texts]
 
@@ -204,12 +204,12 @@ def run(
     statement: Statement,
     *,
     engine: Engine,
-    question: str = "q",
+    query: str = "q",
     limit: int = 5,
     where: Filter = PUBLIC,
 ) -> list[Passage]:
     """Prepare `statement` on `engine`, run it once, and return its passages."""
-    result = engine.prepare(statement).execute(question, limit=limit, where=where)
+    result = engine.prepare(statement).execute(query, limit=limit, where=where)
     return list(result.passages)
 
 
@@ -302,7 +302,7 @@ def test_preparing_a_statement_built_by_hand_holds_it_as_the_steps_would() -> No
 def test_a_statement_out_of_order_is_refused_when_prepared() -> None:
     statement = Statement(index="chunks", stages=(Take(), Retrieve(scans=(DENSE,))))
 
-    with pytest.raises(StatementError, match="can't follow Question"):
+    with pytest.raises(StatementError, match="can't follow Query"):
         build_engine(scripted()).prepare(statement)
 
 
@@ -482,7 +482,7 @@ def test_a_prepared_statement_cannot_be_copied_with_another_statement() -> None:
         dataclasses.replace(prepared, statement=search("chunks").retrieve(TITLE).take())  # type: ignore[type-var]
 
 
-def test_one_prepared_statement_runs_for_every_question_limit_and_filter() -> None:
+def test_one_prepared_statement_runs_for_every_query_limit_and_filter() -> None:
     embedder, index = SpyEmbedder(), scripted(dense=[A, B, C])
     prepared = build_engine(index, embedder=embedder).prepare(
         search("chunks").retrieve(DENSE).take()
@@ -503,11 +503,9 @@ def test_one_prepared_statement_runs_for_every_question_limit_and_filter() -> No
 @pytest.mark.parametrize(
     ("inputs", "error", "message"),
     [
+        pytest.param({"query": "  "}, ValueError, "query", id="an empty query"),
         pytest.param(
-            {"question": "  "}, ValueError, "question", id="an empty question"
-        ),
-        pytest.param(
-            {"question": None}, TypeError, "question", id="a question that isn't a str"
+            {"query": None}, TypeError, "query", id="a query that isn't a str"
         ),
         pytest.param({"limit": 0}, ValueError, "limit", id="a zero limit"),
         pytest.param({"limit": True}, ValueError, "limit", id="a bool limit"),
@@ -545,7 +543,7 @@ def test_wrong_inputs_are_refused_before_any_model_or_index_is_used(
     prepared = build_engine(index, embedder=embedder).prepare(
         search("chunks").retrieve(DENSE).take()
     )
-    given: dict[str, Any] = {"question": "q", "limit": 5, "where": PUBLIC, **inputs}
+    given: dict[str, Any] = {"query": "q", "limit": 5, "where": PUBLIC, **inputs}
 
     with pytest.raises(error, match=re.escape(message)):
         prepared.execute(**given)
@@ -554,13 +552,13 @@ def test_wrong_inputs_are_refused_before_any_model_or_index_is_used(
     assert index.searches == []
 
 
-def test_the_question_is_stripped_before_it_is_embedded() -> None:
+def test_the_query_is_stripped_before_it_is_embedded() -> None:
     embedder = SpyEmbedder()
 
     run(
         search("chunks").retrieve(DENSE).take(),
         engine=build_engine(scripted(), embedder=embedder),
-        question=" q\n",
+        query=" q\n",
     )
 
     assert embedder.calls == [("queries", ["q"])]
@@ -587,7 +585,7 @@ def test_a_hidden_chunk_never_appears_even_when_it_matches_best() -> None:
     passages = run(
         search("chunks").retrieve(DENSE).take(),
         engine=build_engine(index),
-        question="thời hạn nộp hồ sơ",
+        query="thời hạn nộp hồ sơ",
     )
 
     assert ids(passages) == [visible.id]
@@ -636,7 +634,7 @@ def test_each_scan_searches_its_own_vector_to_its_depth() -> None:
     ]
 
 
-def test_the_question_is_embedded_as_a_query_not_as_a_passage() -> None:
+def test_the_query_is_embedded_by_embed_queries_not_as_a_passage() -> None:
     embedder = SpyEmbedder()
 
     run(
@@ -647,12 +645,12 @@ def test_the_question_is_embedded_as_a_query_not_as_a_passage() -> None:
     assert [kind for kind, _ in embedder.calls] == ["queries"]
 
 
-def test_an_embedder_giving_no_row_for_the_question_is_refused() -> None:
+def test_an_embedder_giving_no_row_for_the_query_is_refused() -> None:
     class Silent(FakeDenseEmbedder):
         def embed_queries(self, texts: Sequence[str]) -> list[list[float]]:
             return []
 
-    with pytest.raises(ValueError, match="returned 0 rows for one question"):
+    with pytest.raises(ValueError, match="returned 0 rows for one query"):
         run(
             search("chunks").retrieve(DENSE).take(),
             engine=build_engine(scripted(), embedder=Silent(size=SIZE)),
@@ -1077,9 +1075,9 @@ class Hybrid(Schema):
 
 class WordCounter:
     """A sparse embedder counting words: a passage weighs each word by its count, a
-    question by 1, and a word's id is its place in a fixed vocabulary.
+    query by 1, and a word's id is its place in a fixed vocabulary.
 
-    "fee" counts as "interest", as a learned model's expansion would, so a question can
+    "fee" counts as "interest", as a learned model's expansion would, so a query can
     reach a chunk that dense search, reading words only, ranks lower.
     """
 
@@ -1136,27 +1134,27 @@ def hybrid_engine(*, counter: WordCounter | None = None) -> tuple[Engine, list[C
 TERMS = scan("terms", depth=10)
 
 
-def test_a_sparse_scan_embeds_the_question_as_a_query_through_its_binding() -> None:
+def test_a_sparse_scan_embeds_the_query_through_its_binding() -> None:
     counter = WordCounter()
     engine, _ = hybrid_engine(counter=counter)
 
     run(
         search("chunks").retrieve(TERMS).take(),
         engine=engine,
-        question="late payment",
+        query="late payment",
         where=Hybrid.group.eq("public"),
     )
 
     assert counter.query_batches == [["late payment"]]
 
 
-def test_a_sparse_scan_finds_only_the_chunks_sharing_the_questions_terms() -> None:
+def test_a_sparse_scan_finds_only_the_chunks_sharing_the_query_terms() -> None:
     engine, [leave, _, _] = hybrid_engine()
 
     passages = run(
         search("chunks").retrieve(TERMS).take(),
         engine=engine,
-        question="How many leave days do I get?",
+        query="How many leave days do I get?",
         where=Hybrid.group.eq("public"),
     )
 
@@ -1167,16 +1165,16 @@ def test_a_hybrid_statement_fuses_dense_and_sparse_hits_by_rank() -> None:
     engine, [leave, late, scope] = hybrid_engine()
     statement = search("chunks").retrieve(DENSE, TERMS).merge(Rrf()).take()
 
-    question = "twelve fee"
+    query = "twelve fee"
     where = Hybrid.group.eq("public")
 
     dense_only = run(
         search("chunks").retrieve(DENSE).take(),
         engine=engine,
-        question=question,
+        query=query,
         where=where,
     )
-    fused = run(statement, engine=engine, question=question, where=where)
+    fused = run(statement, engine=engine, query=query, where=where)
 
     # Dense reads "twelve" and ranks `leave` first; only the sparse scan finds `late`
     # (fee counts as interest), and a chunk in both lists outranks one in a single list
@@ -1186,7 +1184,7 @@ def test_a_hybrid_statement_fuses_dense_and_sparse_hits_by_rank() -> None:
 
 
 @pytest.mark.parametrize("rows", [0, 2])
-def test_a_sparse_embedder_giving_other_than_one_mapping_for_the_question_is_refused(
+def test_a_sparse_embedder_giving_other_than_one_mapping_for_the_query_is_refused(
     rows: int,
 ) -> None:
     class Miscounting(WordCounter):
@@ -1196,7 +1194,7 @@ def test_a_sparse_embedder_giving_other_than_one_mapping_for_the_question_is_ref
     engine, _ = hybrid_engine(counter=Miscounting())
 
     with pytest.raises(
-        ValueError, match=f"vector 'terms' returned {rows} rows for one question"
+        ValueError, match=f"vector 'terms' returned {rows} rows for one query"
     ):
         run(
             search("chunks").retrieve(TERMS).take(),

@@ -50,7 +50,7 @@ def test_each_row_has_the_given_size_and_unit_length() -> None:
         assert math.hypot(*row) == pytest.approx(1.0)
 
 
-def test_a_question_gets_the_same_row_as_the_identical_passage() -> None:
+def test_a_query_gets_the_same_row_as_the_identical_passage() -> None:
     embedder = FakeDenseEmbedder(size=16)
 
     assert embedder.embed_queries(TEXTS) == embedder.embed_passages(TEXTS)
@@ -63,7 +63,7 @@ def test_no_texts_give_no_rows() -> None:
     assert embedder.embed_passages([]) == []
 
 
-def test_a_question_finds_the_identical_passage_first() -> None:
+def test_a_query_finds_the_identical_passage_first() -> None:
     embedder: DenseEmbedder = FakeDenseEmbedder(size=16)
     chunks = [
         Chunk(id=uuid.uuid4(), text=text, field_values=[Chunks.position.value(index)])
@@ -76,8 +76,8 @@ def test_a_question_finds_the_identical_passage_first() -> None:
         )
     )
 
-    [question_row] = embedder.embed_queries([TEXTS[1]])
-    hits = index.search(Chunks.dense.query(question_row), where=Everything(), limit=3)
+    [query_row] = embedder.embed_queries([TEXTS[1]])
+    hits = index.search(Chunks.dense.query(query_row), where=Everything(), limit=3)
 
     assert hits[0].chunk == chunks[1]
     assert hits[0].score == pytest.approx(1.0)
@@ -101,7 +101,7 @@ def dot(first: list[float], second: list[float]) -> float:
 
 def test_texts_sharing_more_words_score_higher() -> None:
     embedder = FakeDenseEmbedder(size=256)
-    [question] = embedder.embed_queries(["phạm vi điều chỉnh"])
+    [query] = embedder.embed_queries(["phạm vi điều chỉnh"])
     most, some, none = embedder.embed_passages(
         [
             "Điều 1. Phạm vi điều chỉnh của luật",
@@ -110,7 +110,7 @@ def test_texts_sharing_more_words_score_higher() -> None:
         ]
     )
 
-    assert dot(question, most) > dot(question, some) > dot(question, none)
+    assert dot(query, most) > dot(query, some) > dot(query, none)
 
 
 def test_words_add_with_either_sign() -> None:

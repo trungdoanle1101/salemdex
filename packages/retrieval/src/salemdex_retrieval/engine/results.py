@@ -227,7 +227,7 @@ class Found(_TrailEntry):
     Attributes:
         scan: The scan's name, as given to `scan`.
         rank: Its place in the scan's list.
-        score: The index's score for the question, e.g. cosine similarity.
+        score: The index's score for the query, e.g. cosine similarity.
     """
 
     scan: str
@@ -245,7 +245,7 @@ class Fused(_TrailEntry):
 
 @dataclass(frozen=True, kw_only=True)
 class Reranked(_TrailEntry):
-    """A reranker scored the candidate against the question.
+    """A reranker scored the candidate against the query.
 
     Attributes:
         rank: Its place among the candidates reranked.

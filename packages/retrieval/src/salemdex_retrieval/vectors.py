@@ -98,7 +98,7 @@ class Dense(Vector):
         """Return a query to search this vector with, checked.
 
         Args:
-            numbers: The embedding of the question, from the same embedder as the
+            numbers: The embedding of the query, from the same embedder as the
                 stored values.
 
         Returns:
@@ -215,7 +215,7 @@ class Sparse(Vector):
         """Return a query to search this vector with, checked.
 
         Args:
-            weights: The weight of each id in the question, from the model's query
+            weights: The weight of each id in the query, from the model's query
                 side, with the same ids as the stored values.
 
         Returns:

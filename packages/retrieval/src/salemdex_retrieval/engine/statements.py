@@ -1,15 +1,15 @@
 """Search statements, built step by step: `search(index)`, then the stages in order.
 
-A statement describes how to search, for any question: it holds no question and no
+A statement describes how to search, for any query: it holds no query and no
 limit, which are given each time it runs, so one statement serves every search, and
 can be named, logged and compared. It names the one index its candidates come from,
 like SQL's FROM, and every scan it runs is registered on that index. Each step
 returns a new statement in a new state, and each state offers only the steps allowed
 next, so mypy checks the order:
 
-    search(index)               → Question
-    Question.retrieve(scan)     → Candidates
-    Question.retrieve(a, b, …)  → CandidateLists   (several lists: merge them)
+    search(index)               → Query
+    Query.retrieve(scan)        → Candidates
+    Query.retrieve(a, b, …)     → CandidateLists   (several lists: merge them)
     CandidateLists.merge(…)     → Candidates
     Candidates.rerank(…)        → Candidates
     Candidates.take(…)          → Statement        (complete: what the engine prepares)
@@ -86,7 +86,7 @@ class _State:
         return becomes(index=self.index, stages=(*self.stages, stage))
 
 
-def search(index: str) -> Question:
+def search(index: str) -> Query:
     """Start a statement searching the index registered as `index`.
 
     Every candidate the statement finds is a chunk of this index, as SQL's FROM names
@@ -102,15 +102,15 @@ def search(index: str) -> Question:
         TypeError: `index` isn't a `str`.
         ValueError: `index` is empty or only whitespace.
     """
-    return Question(index=to_stripped_str(index, name="index"), stages=())
+    return Query(index=to_stripped_str(index, name="index"), stages=())
 
 
 @dataclass(frozen=True, kw_only=True)
-class Question(_State):
-    """A statement where exactly one question flows, with nothing retrieved yet.
+class Query(_State):
+    """A statement where exactly one query flows, with nothing retrieved yet.
 
-    One question is what makes a single scan give a single list. Query transforms
-    (rewrite, split into several questions) will start from this state too.
+    One query is what makes a single scan give a single list. Query transforms
+    (rewrite, split into several queries) will start from this state too.
     """
 
     @overload
@@ -170,7 +170,7 @@ class Candidates(_State):
 
         Args:
             reranker: The name of the reranker, as the engine registered it, scoring
-                each candidate against the question.
+                each candidate against the query.
 
         Returns:
             The statement with its candidates reordered by the reranker's scores.
@@ -308,7 +308,7 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
     state, rest = _replay_start(stages, index=index, at=f"{at}[0]")
     for position, stage in rest:
         match state, stage:
-            case Question(), Retrieve(scans=scans):
+            case Query(), Retrieve(scans=scans):
                 state = state.retrieve(*scans)
             case CandidateLists(), Merge(fusion=fusion):
                 state = state.merge(fusion)
@@ -331,7 +331,7 @@ def _replay_branch(
 
     Raises:
         StatementError: A stage isn't one the state before it offers, or the branch
-            ends at `Question` (it finds nothing) or at `Statement`.
+            ends at `Query` (it finds nothing) or at `Statement`.
     """
     state = _replay_stages(stages, index=index, at=at)
     if not isinstance(state, Candidates | CandidateLists):

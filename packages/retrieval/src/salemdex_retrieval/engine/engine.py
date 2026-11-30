@@ -3,7 +3,7 @@
 The app builds one `Engine` for its whole life, registering under a name each index
 a statement may search, with the scans it may run on it, and each reranker, with the
 validity check every run applies. `Engine.prepare` checks a statement against them
-once, and returns a `PreparedStatement`, which runs it for any question:
+once, and returns a `PreparedStatement`, which runs it for any query:
 
     engine = Engine(
         validity=validity,
@@ -13,11 +13,11 @@ once, and returns a `PreparedStatement`, which runs it for any question:
     prepared = engine.prepare(
         search("chunks").retrieve(scan("dense", depth=50)).rerank("bge").take()
     )
-    result = prepared.execute(question, limit=10, where=where)
+    result = prepared.execute(query, limit=10, where=where)
     result.passages     # best first, each with its window chunks and trail
     result.stretches    # the same chunks arranged for reading
 
-Each run is given what changes from one search to the next: the question, how many
+Each run is given what changes from one search to the next: the query, how many
 passages, and a filter (`where`) applied inside every read of the index, before
 ranking. The filter is required (`Everything()` matches every chunk), so no search
 runs unfiltered by accident. Validity applies at every gate: where candidates enter,
@@ -25,7 +25,7 @@ after each retrieve, and again before `Take`; a window's chunks pass both too.
 
 What's registered is private and read-only, and only `prepare` builds a prepared
 statement, so a statement runs only with what the app registered, and never
-unchecked. Like a prepared statement in SQL, with the slots fixed: the question, the
+unchecked. Like a prepared statement in SQL, with the slots fixed: the query, the
 limit and the filter.
 """
 
@@ -151,7 +151,7 @@ class Engine:
         object.__setattr__(self, "_rerankers", MappingProxyType(dict(rerankers)))
 
     def prepare(self, statement: Statement) -> PreparedStatement:
-        """Return `statement` checked against this engine, ready to run for any question.
+        """Return `statement` checked against this engine, ready to run for any query.
 
         Checked once, here, so a wrong statement fails before any model is called or
         any index is read, and each run checks only its own inputs. The statement is
@@ -251,7 +251,7 @@ class Engine:
 
 
 class PreparedStatement:
-    """A statement an engine checked, run for any question with `execute`.
+    """A statement an engine checked, run for any query with `execute`.
 
     Only `Engine.prepare` builds one: calling the class raises `TypeError`, so holding
     one proves the checks ran. For the same reason it can't be changed: a statement
@@ -284,13 +284,13 @@ class PreparedStatement:
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
-    def execute(self, question: str, *, limit: int, where: Filter) -> SearchResult:
-        """Run the statement for `question`, and return its best passages, arranged too.
+    def execute(self, query: str, *, limit: int, where: Filter) -> SearchResult:
+        """Run the statement for `query`, and return its best passages, arranged too.
 
         The inputs are checked before any model is called or any index is read.
 
         Args:
-            question: The question, as asked; stripped of whitespace at either end.
+            query: The query, as asked; stripped of whitespace at either end.
             limit: The most passages to return; a window adds chunks to each passage,
                 never more passages.
             where: Which chunks may be found, applied inside every read of the index,
@@ -302,22 +302,22 @@ class PreparedStatement:
             trail, and the same chunks arranged into stretches for reading.
 
         Raises:
-            TypeError: `question` isn't a `str`, `where` isn't a filter, a score or
+            TypeError: `query` isn't a `str`, `where` isn't a filter, a score or
                 a vector number isn't a real number, or a lookup's parser returned
                 something other than a filter or `None`.
-            ValueError: `question` is empty or only whitespace, or `limit` isn't a
+            ValueError: `query` is empty or only whitespace, or `limit` isn't a
                 positive `int`; or an embedder or a reranker returned the wrong number
                 of rows or scores, or a number that doesn't fit.
             SchemaMismatchError: `where` uses a field that isn't in the schema of the
                 statement's index, or a lookup's parsed filter does. An error from a
                 lookup's parser passes through.
         """
-        question = to_stripped_str(question, name="question")
+        query = to_stripped_str(query, name="query")
         check_positive_int(limit, name="limit")
         self._check_filter(where)
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
-        [candidates] = self._execute_stages(stages, question=question, where=where)
+        [candidates] = self._execute_stages(stages, query=query, where=where)
         match last:
             case Take(window=window):
                 passages = _take(
@@ -336,7 +336,7 @@ class PreparedStatement:
                 raise AssertionError("replay guarantees a Take ends every statement")
 
     def _execute_stages(
-        self, stages: Iterable[Stage], *, question: str, where: Filter
+        self, stages: Iterable[Stage], *, query: str, where: Filter
     ) -> list[list[Candidate]]:
         """Return the candidate lists `stages` leave, a union's branches' side by side.
 
@@ -354,7 +354,7 @@ class PreparedStatement:
             match stage:
                 case Retrieve(scans=scans):
                     lists = _retrieve(
-                        question,
+                        query,
                         scans,
                         where=where,
                         searchable_index=searchable_index,
@@ -365,7 +365,7 @@ class PreparedStatement:
                         candidates
                         for branch in branches
                         for candidates in self._execute_stages(
-                            branch, question=question, where=where
+                            branch, query=query, where=where
                         )
                     ]
 
@@ -375,7 +375,7 @@ class PreparedStatement:
                     lists = [
                         _rerank(
                             candidates,
-                            question=question,
+                            query=query,
                             reranker=self._engine._rerankers[name],
                         )
                         for candidates in lists
@@ -416,7 +416,7 @@ class PreparedStatement:
 
 
 def _retrieve(
-    question: str,
+    query: str,
     scans: Sequence[Scan],
     *,
     where: Filter,
@@ -431,13 +431,13 @@ def _retrieve(
     others up.
 
     Raises:
-        ValueError: An embedder returned other than one row for the question.
+        ValueError: An embedder returned other than one row for the query.
     """
     hits_by_scan = [
         (
             scan.name,
             _search(
-                question,
+                query,
                 scan,
                 where=where,
                 index=searchable_index.index,
@@ -464,33 +464,33 @@ def _retrieve(
 
 
 def _search(
-    question: str,
+    query: str,
     scan: Scan,
     *,
     where: Filter,
     index: Index,
     registered: RegisteredScan,
 ) -> list[Hit]:
-    """Return what `scan` reads from `index` for `question`, at most its depth.
+    """Return what `scan` reads from `index` for `query`, at most its depth.
 
-    A vector scan embeds the question and searches; a lookup scan parses it into a
+    A vector scan embeds the query and searches; a lookup scan parses it into a
     filter and fetches what that and `where` both match (`LookupScan`).
 
     Raises:
-        ValueError: The embedder returned other than one row for the question.
+        ValueError: The embedder returned other than one row for the query.
         TypeError: A lookup's parser returned something other than a filter or `None`.
         SchemaMismatchError: A lookup's parser filtered by a field the index's schema
             doesn't declare.
     """
     match registered:
         case VectorScan(binding=binding):
-            query = _embed_question(question, binding=binding)
-            return index.search(query, where=where, limit=scan.depth)
+            vector_query = _embed_query(query, binding=binding)
+            return index.search(vector_query, where=where, limit=scan.depth)
         case LookupScan(parse_filter=parse_filter):
-            lookup_filter = parse_filter(question)
+            lookup_filter = parse_filter(query)
             if lookup_filter is None:
                 return []
-            # Checked on every run: the filter is built from each question
+            # Checked on every run: the filter is built from each query
             check_is_filter(
                 lookup_filter, owner=f"the parse_filter of scan {scan.name!r}"
             )
@@ -503,8 +503,8 @@ def _search(
             assert_never(registered)
 
 
-def _embed_question(question: str, *, binding: VectorBinding) -> VectorQuery:
-    """Return the query searching `binding`'s vector for `question`.
+def _embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
+    """Return the vector query searching `binding`'s vector for `query`.
 
     Raises:
         ValueError: The embedder returned other than one row, or the row doesn't fit
@@ -515,11 +515,11 @@ def _embed_question(question: str, *, binding: VectorBinding) -> VectorQuery:
     match binding:
         # One name per kind: mypy gives a variable one type in the whole function
         case DenseBinding(vector=vector, embedder=embedder):
-            numbers = embedder.embed_queries([question])
+            numbers = embedder.embed_queries([query])
             _check_one_row(numbers, vector=vector)
             return vector.query(numbers[0])
         case SparseBinding(vector=vector, embedder=embedder):
-            weights = embedder.embed_queries([question])
+            weights = embedder.embed_queries([query])
             _check_one_row(weights, vector=vector)
             return vector.query(weights[0])
         case _:
@@ -568,7 +568,7 @@ def _rrf(group: list[Candidate], *, k: int) -> float:
 
 
 def _rerank(
-    candidates: list[Candidate], *, question: str, reranker: Reranker
+    candidates: list[Candidate], *, query: str, reranker: Reranker
 ) -> list[Candidate]:
     """Return `candidates` scored by `reranker` and sorted by its scores, best first.
 
@@ -581,7 +581,7 @@ def _rerank(
         TypeError: A score isn't a real number.
     """
     texts = [candidate.chunk.embedded_text for candidate in candidates]
-    scores = score_texts(question, texts, reranker=reranker)
+    scores = score_texts(query, texts, reranker=reranker)
 
     reranked = sorted(
         zip(scores, candidates, strict=True), key=lambda pair: pair[0], reverse=True
@@ -713,7 +713,7 @@ def _valid_ids(
 
 
 def _check_one_row(rows: Sized, *, vector: Vector) -> None:
-    """Check the embedder for `vector` returned exactly one row for the question.
+    """Check the embedder for `vector` returned exactly one row for the query.
 
     Raises:
         ValueError: It returned none or several; the message names the vector, to find
@@ -722,7 +722,7 @@ def _check_one_row(rows: Sized, *, vector: Vector) -> None:
     if len(rows) != 1:
         raise ValueError(
             f"the embedder for vector {vector.name!r} "
-            f"returned {len(rows)} rows for one question"
+            f"returned {len(rows)} rows for one query"
         )
 
 

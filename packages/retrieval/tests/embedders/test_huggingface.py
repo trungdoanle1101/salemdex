@@ -87,7 +87,7 @@ def test_no_texts_give_no_rows(embedder: HuggingFaceDenseEmbedder) -> None:
     assert list(embedder.embed_passages([])) == []
 
 
-def test_a_search_finds_the_passage_that_answers_the_question(
+def test_a_search_finds_the_passage_that_matches_the_query(
     embedder: HuggingFaceDenseEmbedder,
 ) -> None:
     size = len(embedder.embed_passages(PASSAGES[:1])[0])
@@ -106,8 +106,8 @@ def test_a_search_finds_the_passage_that_answers_the_question(
     binding = DenseBinding(vector=Chunks.dense, embedder=embedder)
     index.put(embed_chunks(chunks, bindings=[binding]))
 
-    [question] = embedder.embed_queries(["How many days of annual leave do I get?"])
-    [best] = index.search(Chunks.dense.query(question), where=Everything(), limit=1)
+    [query] = embedder.embed_queries(["How many days of annual leave do I get?"])
+    [best] = index.search(Chunks.dense.query(query), where=Everything(), limit=1)
 
     assert best.chunk.text == PASSAGES[2]
 

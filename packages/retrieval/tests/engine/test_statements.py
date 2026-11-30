@@ -15,7 +15,7 @@ from salemdex_retrieval.engine.stages import (
 from salemdex_retrieval.engine.statements import (
     CandidateLists,
     Candidates,
-    Question,
+    Query,
     Statement,
     replay,
     search,
@@ -44,11 +44,11 @@ WINDOW = Window(
 
 
 def test_a_search_starts_with_no_stages() -> None:
-    question = search("chunks")
+    query = search("chunks")
 
-    assert isinstance(question, Question)
-    assert question.index == "chunks"
-    assert question.stages == ()
+    assert isinstance(query, Query)
+    assert query.index == "chunks"
+    assert query.stages == ()
 
 
 def test_a_search_strips_whitespace_from_either_end_of_its_index_name() -> None:
@@ -195,7 +195,7 @@ def test_nothing_but_a_merge_follows_several_lists() -> None:
         lists.take()  # type: ignore[attr-defined]
 
 
-def test_a_question_must_be_retrieved_before_anything_else() -> None:
+def test_a_query_must_be_retrieved_before_anything_else() -> None:
     with pytest.raises(AttributeError):
         search("chunks").take()  # type: ignore[attr-defined]
     with pytest.raises(AttributeError):
@@ -280,7 +280,7 @@ def test_a_union_refuses_branches_searching_different_indexes() -> None:
     "not_a_branch",
     [
         pytest.param(search("chunks").retrieve(DENSE).take(), id="a statement"),
-        pytest.param(search("chunks"), id="a question"),
+        pytest.param(search("chunks"), id="a query"),
         pytest.param("chunks", id="a str"),
     ],
 )
@@ -367,7 +367,7 @@ def test_replaying_a_statement_built_by_hand_gives_it_as_the_steps_would() -> No
     [
         pytest.param(
             (Take(),),
-            r"stages\[0\] is a Take, which can't follow Question",
+            r"stages\[0\] is a Take, which can't follow Query",
             id="no retrieve first",
         ),
         pytest.param(
@@ -407,7 +407,7 @@ def test_replaying_refuses_a_stage_the_state_before_it_doesnt_offer(
 @pytest.mark.parametrize(
     ("stages", "state"),
     [
-        pytest.param((), "Question", id="no stages"),
+        pytest.param((), "Query", id="no stages"),
         pytest.param((Retrieve(scans=(DENSE, TITLE)),), "CandidateLists", id="lists"),
         pytest.param(
             (Retrieve(scans=(DENSE,)), Rerank(reranker=RERANKER)),
@@ -457,7 +457,7 @@ GOOD_BRANCH = (Retrieve(scans=(DENSE,)),)
     [
         pytest.param(
             by_hand(GOOD_BRANCH, (Rerank(reranker=RERANKER),)),
-            r"stages\[0\]\.branches\[1\]\[0\] is a Rerank, which can't follow Question",
+            r"stages\[0\]\.branches\[1\]\[0\] is a Rerank, which can't follow Query",
             id="a branch out of order",
         ),
         pytest.param(
@@ -467,7 +467,7 @@ GOOD_BRANCH = (Retrieve(scans=(DENSE,)),)
         ),
         pytest.param(
             by_hand(GOOD_BRANCH, ()),
-            r"stages\[0\]\.branches\[1\] ends at Question; a branch ends before",
+            r"stages\[0\]\.branches\[1\] ends at Query; a branch ends before",
             id="a branch finding nothing",
         ),
         pytest.param(
@@ -617,4 +617,4 @@ def test_writing_a_statement_built_by_hand_never_fails() -> None:
 
 
 def test_the_repr_stays_the_exact_dataclass_form() -> None:
-    assert repr(search("chunks")) == "Question(index='chunks', stages=())"
+    assert repr(search("chunks")) == "Query(index='chunks', stages=())"

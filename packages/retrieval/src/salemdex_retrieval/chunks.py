@@ -219,7 +219,7 @@ class Hit:
         chunk: The chunk found.
         score: How near the chunk is to the query, by the vector's distance: higher
             is nearer, for both cosine and dot. Comparable only with the other hits of
-            the same search, never across vectors or questions.
+            the same search, never across vectors or queries.
     """
 
     chunk: Chunk

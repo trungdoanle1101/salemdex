@@ -1,7 +1,7 @@
 """A deterministic embedder for tests: each row is built from the words of its text.
 
 It needs no model, network or torch, so the engine's tests and the server's can embed
-chunks and questions anywhere. The technique is feature hashing (the "hashing trick"):
+chunks and queries anywhere. The technique is feature hashing (the "hashing trick"):
 each word is hashed to one position of the row, so texts sharing words point the same
 way.
 """
@@ -23,7 +23,7 @@ class FakeDenseEmbedder:
     on:
 
     - the same text gets the same row, from any instance and in any process;
-    - a question gets the same row as an identical passage;
+    - a query gets the same row as an identical passage;
     - the more words two texts share, the higher they score, up to 1.0 for the same
       words;
     - case, punctuation and the Unicode form of a word don't change the row;
@@ -50,12 +50,12 @@ class FakeDenseEmbedder:
         self.size: Final = size
 
     def embed_queries(self, texts: Sequence[str]) -> list[list[float]]:
-        """Return one row per question in `texts`, in the same order.
+        """Return one row per query in `texts`, in the same order.
 
-        Questions are embedded exactly like passages.
+        Queries are embedded exactly like passages.
 
         Args:
-            texts: The questions.
+            texts: The queries.
 
         Returns:
             One row of `size` numbers per text, of unit length or all zeros.

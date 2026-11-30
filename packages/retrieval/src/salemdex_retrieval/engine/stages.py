@@ -32,9 +32,9 @@ type Fusion = Rrf
 
 @dataclass(frozen=True, kw_only=True)
 class Retrieve:
-    """A stage finding candidates for the question, one ranked list per scan.
+    """A stage finding candidates for the query, one ranked list per scan.
 
-    Each scan reads the statement's index for the question, with the run's filter
+    Each scan reads the statement's index for the query, with the run's filter
     (`where`). Several scans give several lists, which a `Merge` must fuse before any
     other stage. Every scan reads the same index, so a candidate is known by its chunk
     id, and one filter fits every scan.
@@ -175,7 +175,7 @@ class Rerank:
 
     Attributes:
         reranker: The name of the reranker, as the engine registered it, that scores
-            each candidate against the question; stripped of whitespace at either end.
+            each candidate against the query; stripped of whitespace at either end.
     """
 
     reranker: str
@@ -311,7 +311,7 @@ class Window:
 class Take:
     """The last stage: keep the best candidates and return them as passages.
 
-    It holds no limit: how many passages to return is given with the question, each
+    It holds no limit: how many passages to return is given with the query, each
     time the statement runs. The limit counts passages: a window adds chunks to each
     passage, never more passages.
 

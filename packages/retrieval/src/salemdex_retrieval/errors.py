@@ -1,5 +1,5 @@
 """The errors of a wrongly declared schema, of what doesn't fit one, of bad statements,
-and of models that can't be loaded.
+of models that can't be loaded, and of rewrites that fail.
 
 They live apart from `schema.py` and `chunks.py` so every module can raise them without
 importing the others.
@@ -38,4 +38,15 @@ class ModelLoadError(Exception):
     calls for the same fix, correcting the model's name, so they share one error; the
     library's own error is chained as the cause and tells them apart. Neither an
     `OSError` nor a `ValueError`, since each would be wrong for some of the causes.
+    """
+
+
+class RewriteError(Exception):
+    """Raised when a rewriter can't give a usable rewrite of the query.
+
+    For the failures a search should survive, since a model is never fully reliable:
+    the model timed out or couldn't be reached, its output doesn't parse, it gave too
+    few texts, or the prompt is longer than its window. A search then goes on without
+    the rewrite. Chain the model's own error as the cause. Any other error is a bug and
+    should pass through.
     """

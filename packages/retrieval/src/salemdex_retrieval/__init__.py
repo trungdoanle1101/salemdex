@@ -1,7 +1,7 @@
 """Salemdex retrieval: storing chunks in an index and searching them safely.
 
 The app registers its indexes, each with the scans that read it, and its rerankers
-on one engine, prepares each statement once, then runs it for every question, with a
+on one engine, prepares each statement once, then runs it for every query, with a
 filter applied inside every read of the index and validity checked before passages
 are returned:
 
@@ -15,7 +15,7 @@ are returned:
         rerankers={},
     )
     prepared = engine.prepare(search("chunks").retrieve(scan("dense", depth=20)).take())
-    passages = prepared.execute(question, limit=10, where=Everything())
+    passages = prepared.execute(query, limit=10, where=Everything())
 
 Each public name has one import path:
 

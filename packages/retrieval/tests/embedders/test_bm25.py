@@ -1,4 +1,4 @@
-"""`BM25Embedder`: BM25's term-frequency part for passages, presence for questions.
+"""`BM25Embedder`: BM25's term-frequency part for passages, presence for queries.
 
 The index supplies IDF (`Sparse(modifier="idf")`), so together they score as BM25; the
 last test checks that end to end against the textbook formula.
@@ -38,7 +38,7 @@ def weight(
 
 
 def term_id(term: str) -> int:
-    """Return the id the embedder gives `term`, read from a one-word question."""
+    """Return the id the embedder gives `term`, read from a one-word query."""
     [weights] = BM25Embedder(average_length=4).embed_queries([term])
     [found] = weights
     return found
@@ -86,13 +86,13 @@ def test_a_terms_id_is_pinned_for_every_process_and_version() -> None:
     assert term_id("điều") == 3316639078
 
 
-def test_a_question_and_a_passage_give_one_term_the_same_id() -> None:
+def test_a_query_and_a_passage_give_one_term_the_same_id() -> None:
     embedder = BM25Embedder(average_length=4)
 
     [passage] = embedder.embed_passages(["leave"])
-    [question] = embedder.embed_queries(["Leave?"])
+    [query] = embedder.embed_queries(["Leave?"])
 
-    assert passage.keys() == question.keys() == {LEAVE}
+    assert passage.keys() == query.keys() == {LEAVE}
 
 
 # Passages: BM25's term-frequency part
@@ -170,16 +170,16 @@ def test_the_default_average_length_is_256() -> None:
     )
 
 
-# Questions: presence
+# Queries: presence
 
 
-def test_a_question_weighs_each_distinct_term_one_however_often_it_appears() -> None:
+def test_a_query_weighs_each_distinct_term_one_however_often_it_appears() -> None:
     [weights] = BM25Embedder(average_length=4).embed_queries(["leave days, leave?"])
 
     assert weights == {LEAVE: 1.0, term_id("days"): 1.0}
 
 
-def test_a_question_without_words_has_no_weights() -> None:
+def test_a_query_without_words_has_no_weights() -> None:
     assert BM25Embedder(average_length=4).embed_queries(["?"]) == [{}]
 
 
@@ -193,10 +193,10 @@ def test_a_tokenizer_given_replaces_split_words_on_both_sides() -> None:
     embedder = BM25Embedder(average_length=4, tokenize=by_bar)
 
     [passage] = embedder.embed_passages(["annual leave|days"])
-    [question] = embedder.embed_queries(["annual leave"])
+    [query] = embedder.embed_queries(["annual leave"])
 
     assert len(passage) == 2
-    assert question.keys() <= passage.keys()
+    assert query.keys() <= passage.keys()
 
 
 # Settings
@@ -281,11 +281,11 @@ TEXTS = [
 ]
 
 
-def textbook_bm25(texts: list[str], question: str) -> dict[int, float]:
-    """Return each text's BM25 score for `question`, from the formula, by position."""
+def textbook_bm25(texts: list[str], query: str) -> dict[int, float]:
+    """Return each text's BM25 score for `query`, from the formula, by position."""
     documents = [split_words(text) for text in texts]
     average_length = sum(map(len, documents)) / len(documents)
-    terms = set(split_words(question))
+    terms = set(split_words(query))
     scores: dict[int, float] = {}
     for position, document in enumerate(documents):
         score = 0.0
@@ -322,12 +322,12 @@ def test_with_an_idf_vector_the_index_scores_passages_by_bm25() -> None:
             zip(TEXTS, embedder.embed_passages(TEXTS), strict=True)
         )
     )
-    question = "how many leave days per year"
-    [asked] = embedder.embed_queries([question])
+    query = "how many leave days per year"
+    [asked] = embedder.embed_queries([query])
 
     hits = index.search(Docs.terms.query(asked), where=Everything(), limit=10)
 
-    expected = textbook_bm25(TEXTS, question)
+    expected = textbook_bm25(TEXTS, query)
     assert {hit.chunk[Docs.position] for hit in hits} == set(expected)
     for hit in hits:
         assert hit.score == pytest.approx(expected[hit.chunk[Docs.position]])

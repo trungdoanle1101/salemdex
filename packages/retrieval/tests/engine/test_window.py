@@ -2,7 +2,7 @@
 after the gate, and `result.stretches`, the same chunks arranged for reading.
 
 Runs on an in-memory index of numbered chunks, each named `<document>.<version>.
-<position>`, with a lookup that finds the chunks a question names and a reranker
+<position>`, with a lookup that finds the chunks a query names and a reranker
 ranking them in the order it names them, so every test chooses its passages and their
 ranks exactly.
 """
@@ -89,14 +89,14 @@ class DroppingValidity:
         return {chunk.id for chunk in chunks if chunk.text not in self.drop}
 
 
-class QuestionOrder:
-    """A reranker ranking the chunks in the order the question names them.
+class QueryOrder:
+    """A reranker ranking the chunks in the order the query names them.
 
     The lookup alone ranks by chunk id, which `build_chunk` draws at random.
     """
 
-    def score(self, question: str, texts: Sequence[str]) -> list[float]:
-        named = question.split()
+    def score(self, query: str, texts: Sequence[str]) -> list[float]:
+        named = query.split()
         return [float(len(named) - named.index(text)) for text in texts]
 
 
@@ -130,9 +130,9 @@ def stored_index(chunks: Sequence[Chunk] | None = None) -> CountingIndex:
     return index
 
 
-def parse_hits(question: str) -> Filter | None:
+def parse_hits(query: str) -> Filter | None:
     """Read "a.1.3 b.1.7" as the chunks it names: the hits of a lookup."""
-    named = [name.split(".") for name in question.split()]
+    named = [name.split(".") for name in query.split()]
     if not named:
         return None
     return or_(
@@ -155,12 +155,12 @@ def build_engine(index: InMemoryIndex, *, validity: Validity | None = None) -> E
                 index=index, scans={"lookup": LookupScan(parse_filter=parse_hits)}
             )
         },
-        rerankers={"question_order": QuestionOrder()},
+        rerankers={"query_order": QueryOrder()},
     )
 
 
 def take(
-    question: str,
+    query: str,
     *,
     window: Window | None = WINDOW,
     index: InMemoryIndex | None = None,
@@ -168,9 +168,9 @@ def take(
     where: Filter | None = None,
     limit: int = 10,
 ) -> list[Passage]:
-    """Return the passages a lookup of `question` takes with `window`."""
+    """Return the passages a lookup of `query` takes with `window`."""
     result = run(
-        question,
+        query,
         window=window,
         index=index,
         validity=validity,
@@ -181,7 +181,7 @@ def take(
 
 
 def run(
-    question: str,
+    query: str,
     *,
     window: Window | None = WINDOW,
     index: InMemoryIndex | None = None,
@@ -189,18 +189,18 @@ def run(
     where: Filter | None = None,
     limit: int = 10,
 ) -> SearchResult:
-    """Return the result of a lookup of `question` taken with `window`."""
+    """Return the result of a lookup of `query` taken with `window`."""
     engine = build_engine(
         index if index is not None else stored_index(), validity=validity
     )
     prepared = engine.prepare(
         search("docs")
         .retrieve(scan("lookup", depth=10))
-        .rerank("question_order")
+        .rerank("query_order")
         .take(window=window)
     )
     return prepared.execute(
-        question,
+        query,
         limit=limit,
         where=where if where is not None else Everything(),
     )

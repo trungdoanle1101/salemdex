@@ -1,4 +1,4 @@
-"""A deterministic reranker for tests: each score is the share of question words a text holds.
+"""A deterministic reranker for tests: each score is the share of query words a text holds.
 
 It needs no model, network or torch, so the engine's tests and the server's can run a
 rerank stage anywhere. It deliberately ranks differently from `FakeDenseEmbedder`:
@@ -12,34 +12,34 @@ from collections.abc import Sequence
 
 
 class FakeReranker:
-    """A reranker scoring each text by how many of the question's words it holds.
+    """A reranker scoring each text by how many of the query's words it holds.
 
     Words are compared as sets, normalised to NFC and case-folded. Vietnamese is split
     into syllables ("hồ sơ" is two words). Tests can rely on:
 
-    - the same question and text get the same score, from any instance;
-    - the score is the share of the question's distinct words found in the text, from
+    - the same query and text get the same score, from any instance;
+    - the score is the share of the query's distinct words found in the text, from
       0.0 to 1.0;
     - repeating a word, or making the text longer, doesn't change the score;
     - case, punctuation and the Unicode form of a word don't change the score;
-    - a question without words scores every text 0.0.
+    - a query without words scores every text 0.0.
 
     Scores tie often (0.5, 1.0), so a test asserting an order should use texts whose
     scores differ.
     """
 
-    def score(self, question: str, texts: Sequence[str]) -> list[float]:
+    def score(self, query: str, texts: Sequence[str]) -> list[float]:
         """Return one score per text in `texts`, in the same order.
 
         Args:
-            question: The question, as asked.
+            query: The query, as asked.
             texts: The passages to judge against it.
 
         Returns:
-            One score per text, from 0.0 (no question word) to 1.0 (every one).
+            One score per text, from 0.0 (no query word) to 1.0 (every one).
         """
-        question_words = set(_words(question))
-        return [_score(question_words, set(_words(text))) for text in texts]
+        query_words = set(_words(query))
+        return [_score(query_words, set(_words(text))) for text in texts]
 
 
 def _words(text: str) -> list[str]:
@@ -49,8 +49,8 @@ def _words(text: str) -> list[str]:
     return re.findall(r"\w+", unicodedata.normalize("NFC", text).casefold())
 
 
-def _score(question_words: set[str], text_words: set[str]) -> float:
-    """Return the share of `question_words` found in `text_words`; 0.0 if none."""
-    if not question_words:
+def _score(query_words: set[str], text_words: set[str]) -> float:
+    """Return the share of `query_words` found in `text_words`; 0.0 if none."""
+    if not query_words:
         return 0.0
-    return len(question_words & text_words) / len(question_words)
+    return len(query_words & text_words) / len(query_words)

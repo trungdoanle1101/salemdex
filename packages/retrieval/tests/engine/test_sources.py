@@ -29,7 +29,7 @@ class Entries(Schema):
 CHUNKS = InMemoryIndex(schema=Chunks)
 EMBEDDER = FakeDenseEmbedder(size=8)
 DENSE = VectorScan(binding=DenseBinding(vector=Chunks.dense, embedder=EMBEDDER))
-LOOKUP = LookupScan(parse_filter=lambda question: None)
+LOOKUP = LookupScan(parse_filter=lambda query: None)
 
 
 def test_a_searchable_index_keeps_its_index_and_scans() -> None:
@@ -41,7 +41,7 @@ def test_a_searchable_index_keeps_its_index_and_scans() -> None:
 
 def test_a_searchable_index_refuses_a_vector_its_index_doesnt_declare() -> None:
     # Same name, another schema's vector: refused when the engine is built, so no
-    # question is ever embedded for it
+    # query is ever embedded for it
     other = VectorScan(binding=DenseBinding(vector=Entries.dense, embedder=EMBEDDER))
 
     with pytest.raises(

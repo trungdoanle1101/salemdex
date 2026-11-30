@@ -27,9 +27,9 @@ class DenseEmbedder(Protocol):
     only: the framework pairs it with a vector through `DenseBinding` and checks every
     row there, so an adapter needn't check sizes or values itself.
 
-    Questions and passages go through separate methods because many models encode them
+    Queries and passages go through separate methods because many models encode them
     differently (e.g. a `query: ` or `passage: ` prefix). Both must use the same model,
-    so questions and passages are compared in one space. Both take batches, because a
+    so queries and passages are compared in one space. Both take batches, because a
     round trip to a hosted model costs more than the work.
 
     Nothing here names the model. The app chooses it, records which one filled an
@@ -37,10 +37,10 @@ class DenseEmbedder(Protocol):
     """
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
-        """Return one row of numbers per question in `texts`, in the same order.
+        """Return one row of numbers per query in `texts`, in the same order.
 
         Args:
-            texts: The questions, as asked.
+            texts: The queries, as asked.
 
         Returns:
             One row per text, each as long as the model's output.
@@ -69,8 +69,8 @@ class SparseEmbedder(Protocol):
     framework pairs it with a vector through `SparseBinding` and checks every mapping
     there, so an adapter needn't check ids or weights itself.
 
-    Questions and passages go through separate methods because the two sides often
-    differ: BM25 weighs a passage by its term counts and length but a question only by
+    Queries and passages go through separate methods because the two sides often
+    differ: BM25 weighs a passage by its term counts and length but a query only by
     its terms, and some models run only on passages. Both take batches.
 
     The vector's `modifier` must suit the embedder, and nothing checks it: an embedder
@@ -80,10 +80,10 @@ class SparseEmbedder(Protocol):
     """
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]:
-        """Return one mapping of id to weight per question in `texts`, in order.
+        """Return one mapping of id to weight per query in `texts`, in order.
 
         Args:
-            texts: The questions, as asked.
+            texts: The queries, as asked.
 
         Returns:
             One mapping per text, holding only the ids that weigh something; an id
@@ -98,7 +98,7 @@ class SparseEmbedder(Protocol):
             texts: The passages: each chunk's `embedded_text`.
 
         Returns:
-            One mapping per text, in the same space of ids as the questions'; an id
+            One mapping per text, in the same space of ids as the queries'; an id
             left out weighs nothing.
         """
         ...
@@ -115,11 +115,11 @@ class DenseBinding:
 
     The pairing keeps kinds together: a `Dense` vector can only be bound to a dense
     embedder, which a mapping from vectors to embedders couldn't promise once other
-    kinds exist. The retrieve stage uses the same binding to embed questions.
+    kinds exist. The retrieve stage uses the same binding to embed queries.
 
     Attributes:
         vector: The schema vector the rows are for.
-        embedder: The model producing them, for passages and questions alike.
+        embedder: The model producing them, for passages and queries alike.
     """
 
     vector: Dense
@@ -131,11 +131,11 @@ class SparseBinding:
     """A sparse vector of a schema, paired with the embedder that fills it.
 
     As `DenseBinding` does for dense ones: a `Sparse` vector can only be bound to a
-    sparse embedder, and the retrieve stage uses the same binding to embed questions.
+    sparse embedder, and the retrieve stage uses the same binding to embed queries.
 
     Attributes:
         vector: The schema vector the mappings are for.
-        embedder: The model producing them, for passages and questions alike.
+        embedder: The model producing them, for passages and queries alike.
     """
 
     vector: Sparse
@@ -159,7 +159,7 @@ def bind(vector: Vector, *, embedder: DenseEmbedder | SparseEmbedder) -> VectorB
 
     Args:
         vector: The schema vector to fill and search.
-        embedder: The model for it, for passages and questions alike.
+        embedder: The model for it, for passages and queries alike.
 
     Returns:
         A `DenseBinding` for a `Dense` vector, a `SparseBinding` for a `Sparse` one.

@@ -1,4 +1,4 @@
-"""`LookupScan`: fetching the chunks a filter parsed from the question matches.
+"""`LookupScan`: fetching the chunks a filter parsed from the query matches.
 
 Runs on an in-memory index with invented text: articles of two invented rule books,
 and a parser of "article N of book X" standing in for an app's own.
@@ -52,9 +52,9 @@ LOOKUP = scan("lookup", depth=10)
 ARTICLE = re.compile(r"article (\d+) of book (\w+)")
 
 
-def parse_article(question: str) -> Filter | None:
-    """Return a filter on the book and article the question names, or None."""
-    named = ARTICLE.search(question)
+def parse_article(query: str) -> Filter | None:
+    """Return a filter on the book and article the query names, or None."""
+    named = ARTICLE.search(query)
     if named is None:
         return None
     return and_(Rules.book.eq(named[2]), Rules.article.eq(int(named[1])))
@@ -139,20 +139,20 @@ def lookup_engine(
 
 
 def look_up(
-    question: str,
+    query: str,
     *,
     index: InMemoryIndex,
     depth: int = 10,
     where: Filter | None = None,
     validity: Validity | None = None,
 ) -> list[Passage]:
-    """Return what a lookup-only statement finds for `question`."""
+    """Return what a lookup-only statement finds for `query`."""
     engine = lookup_engine(index, validity=validity)
     prepared = engine.prepare(
         search("chunks").retrieve(scan("lookup", depth=depth)).take()
     )
     result = prepared.execute(
-        question,
+        query,
         limit=10,
         where=where if where is not None else Everything(),
     )
@@ -204,7 +204,7 @@ def test_more_matches_than_the_depth_keep_the_first_by_chunk_id_every_run() -> N
     assert runs == [first_two] * 3
 
 
-def test_a_question_naming_nothing_finds_nothing_and_reads_no_index() -> None:
+def test_a_query_naming_nothing_finds_nothing_and_reads_no_index() -> None:
     index = stored_index()
 
     passages = look_up("how many days of annual leave?", index=index)
@@ -213,7 +213,7 @@ def test_a_question_naming_nothing_finds_nothing_and_reads_no_index() -> None:
     assert index.find_calls == 0
 
 
-def test_a_question_naming_what_isnt_stored_finds_nothing() -> None:
+def test_a_query_naming_what_isnt_stored_finds_nothing() -> None:
     assert look_up("article 99 of book staff", index=stored_index()) == []
 
 
@@ -245,9 +245,9 @@ def test_a_lookup_hit_validity_drops_is_never_shown() -> None:
 def test_a_filter_the_lookups_index_cannot_read_is_refused_before_parsing() -> None:
     asked: list[str] = []
 
-    def recording(question: str) -> Filter | None:
-        asked.append(question)
-        return parse_article(question)
+    def recording(query: str) -> Filter | None:
+        asked.append(query)
+        return parse_article(query)
 
     engine = lookup_engine(stored_index(), parse_filter=recording)
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
@@ -285,9 +285,9 @@ def test_an_exact_match_joins_the_fusion_with_the_vector_scans_hits() -> None:
     assert passages[0].chunk.id == OTHER_BOOK.chunk.id
 
 
-def test_a_question_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
+def test_a_query_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
     engine = lookup_engine(stored_index())
-    question = "how many days of annual leave?"
+    query = "how many days of annual leave?"
     dense_only = engine.prepare(
         search("chunks").retrieve(scan("dense", depth=10)).take()
     )
@@ -298,8 +298,8 @@ def test_a_question_naming_nothing_leaves_the_fusion_to_the_other_scans() -> Non
         .take()
     )
 
-    alone = dense_only.execute(question, limit=10, where=Everything()).passages
-    fused = with_lookup.execute(question, limit=10, where=Everything()).passages
+    alone = dense_only.execute(query, limit=10, where=Everything()).passages
+    fused = with_lookup.execute(query, limit=10, where=Everything()).passages
 
     assert [p.chunk.id for p in fused] == [p.chunk.id for p in alone]
 
@@ -314,7 +314,7 @@ def test_two_lookups_in_one_retrieve_are_allowed() -> None:
                 scans={
                     "article": LookupScan(parse_filter=parse_article),
                     "book": LookupScan(
-                        parse_filter=lambda question: Rules.book.eq("finance")
+                        parse_filter=lambda query: Rules.book.eq("finance")
                     ),
                 },
             )
@@ -363,7 +363,7 @@ def test_a_lookup_registered_on_another_index_is_refused() -> None:
 
 
 def test_a_parser_returning_something_other_than_a_filter_is_refused() -> None:
-    engine = lookup_engine(stored_index(), parse_filter=lambda question: "article 12")
+    engine = lookup_engine(stored_index(), parse_filter=lambda query: "article 12")
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(TypeError):
@@ -372,7 +372,7 @@ def test_a_parser_returning_something_other_than_a_filter_is_refused() -> None:
 
 def test_a_parser_filtering_by_another_schemas_field_is_refused() -> None:
     engine = lookup_engine(
-        stored_index(), parse_filter=lambda question: Other.article.eq(12)
+        stored_index(), parse_filter=lambda query: Other.article.eq(12)
     )
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
@@ -381,7 +381,7 @@ def test_a_parser_filtering_by_another_schemas_field_is_refused() -> None:
 
 
 def test_an_error_in_the_parser_passes_through() -> None:
-    def broken(question: str) -> Filter | None:
+    def broken(query: str) -> Filter | None:
         raise RuntimeError("parser broke")
 
     engine = lookup_engine(stored_index(), parse_filter=broken)

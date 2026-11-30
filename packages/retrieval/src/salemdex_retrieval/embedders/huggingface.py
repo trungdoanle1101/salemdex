@@ -62,10 +62,10 @@ class HuggingFaceDenseEmbedder:
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
-        """Return one row of numbers per question in `texts`, in the same order.
+        """Return one row of numbers per query in `texts`, in the same order.
 
         Args:
-            texts: The questions, as asked.
+            texts: The queries, as asked.
 
         Returns:
             One row per text, each as long as the model's output.
@@ -149,10 +149,10 @@ class HuggingFaceSparseEmbedder:
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]:
-        """Return one mapping of token id to weight per question in `texts`, in order.
+        """Return one mapping of token id to weight per query in `texts`, in order.
 
         Args:
-            texts: The questions, as asked.
+            texts: The queries, as asked.
 
         Returns:
             One mapping per text, holding only the ids the model weighs above 0;

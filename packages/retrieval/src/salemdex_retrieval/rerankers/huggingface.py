@@ -19,7 +19,7 @@ from salemdex_retrieval.errors import ModelLoadError
 class HuggingFaceReranker:
     """A `Reranker` running a sentence-transformers cross-encoder in this process.
 
-    The model reads the question and each text together, up to `max_length` tokens
+    The model reads the query and each text together, up to `max_length` tokens
     for the pair, or the model's own limit when it isn't given; the rest is cut,
     without an error.
 
@@ -28,9 +28,19 @@ class HuggingFaceReranker:
 
     Example:
         reranker = HuggingFaceReranker(
-            "BAAI/bge-reranker-v2-m3", max_length=1024, device="auto", batch_size=16
+            "BAAI/bge-reranker-v2-m3", device="auto", batch_size=16, max_length=1024
         )
-        statement = search(question).retrieve(dense).rerank(reranker).take(10)
+        engine = Engine(
+            validity=validity,
+            indexes={"chunks": chunks},
+            rerankers={"cross_encoder": reranker},
+        )
+        prepared = engine.prepare(
+            search("chunks")
+            .retrieve(scan("dense", depth=50))
+            .rerank("cross_encoder")
+            .take()
+        )
     """
 
     def __init__(
@@ -48,8 +58,8 @@ class HuggingFaceReranker:
                 hub model comes from the Hugging Face cache, or is downloaded into it
                 unless `HF_HUB_OFFLINE` is set.
             device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
-            batch_size: How many question-text pairs the model scores at once.
-            max_length: The most tokens the model reads of each pair, the question and
+            batch_size: How many query-text pairs the model scores at once.
+            max_length: The most tokens the model reads of each pair, the query and
                 the text together; at most the model's own limit. Each pair costs time
                 and memory in proportion to its length, so set it when the model's
                 limit is far longer than the texts. Left `None`, the model's own
@@ -79,11 +89,11 @@ class HuggingFaceReranker:
             _limit_length(self._model, max_length=max_length, model=model)
         self._batch_size = batch_size
 
-    def score(self, question: str, texts: Sequence[str]) -> list[float]:
+    def score(self, query: str, texts: Sequence[str]) -> list[float]:
         """Return one score per text in `texts`, in the same order.
 
         Args:
-            question: The question, as asked.
+            query: The query, as asked.
             texts: The passages to judge against it.
 
         Returns:
@@ -92,7 +102,7 @@ class HuggingFaceReranker:
         if not texts:
             return []
 
-        pairs = [(question, text) for text in texts]
+        pairs = [(query, text) for text in texts]
         # mypy sees CrossEncoder as Any, so nothing here is type-checked; the count and
         # each number are checked where the scores enter (score_texts).
         scores: list[float] = self._model.predict(

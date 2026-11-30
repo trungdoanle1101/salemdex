@@ -28,7 +28,7 @@ from salemdex_retrieval.rerankers.protocol import Reranker, score_texts
 
 MODEL = os.environ.get("KB_TEST_RERANKER_MODEL")
 
-QUESTION = "How many days of annual leave do I get?"
+QUERY = "How many days of annual leave do I get?"
 PASSAGES = [
     "Late payment of an invoice is charged interest of two percent per month.",
     "Annual leave is twelve working days for each full year of work.",
@@ -60,7 +60,7 @@ def test_it_is_a_reranker(tiny_reranker: HuggingFaceReranker) -> None:
 def test_each_text_gets_one_plain_float_between_zero_and_one(
     tiny_reranker: HuggingFaceReranker,
 ) -> None:
-    scores = tiny_reranker.score(QUESTION, PASSAGES)
+    scores = tiny_reranker.score(QUERY, PASSAGES)
 
     assert len(scores) == len(PASSAGES)
     assert all(type(score) is float and 0.0 <= score <= 1.0 for score in scores)
@@ -69,20 +69,20 @@ def test_each_text_gets_one_plain_float_between_zero_and_one(
 def test_scores_come_back_in_the_order_of_the_texts(
     tiny_reranker: HuggingFaceReranker,
 ) -> None:
-    together = tiny_reranker.score(QUESTION, PASSAGES)
-    one_by_one = [tiny_reranker.score(QUESTION, [text])[0] for text in PASSAGES]
+    together = tiny_reranker.score(QUERY, PASSAGES)
+    one_by_one = [tiny_reranker.score(QUERY, [text])[0] for text in PASSAGES]
 
     assert together == pytest.approx(one_by_one, rel=1e-4)
 
 
 def test_no_texts_give_no_scores(tiny_reranker: HuggingFaceReranker) -> None:
-    assert tiny_reranker.score(QUESTION, []) == []
+    assert tiny_reranker.score(QUERY, []) == []
 
 
 def test_its_scores_pass_the_checks_where_they_enter(
     tiny_reranker: HuggingFaceReranker,
 ) -> None:
-    scores = score_texts(QUESTION, PASSAGES, reranker=tiny_reranker)
+    scores = score_texts(QUERY, PASSAGES, reranker=tiny_reranker)
 
     assert len(scores) == len(PASSAGES)
 
@@ -94,7 +94,7 @@ def test_words_past_max_length_are_never_read_and_without_it_the_model_reads_the
     _build_cross_encoder(folder, labels=1)
     short = HuggingFaceReranker(folder, device="cpu", batch_size=2, max_length=8)
     full = HuggingFaceReranker(folder, device="cpu", batch_size=2)
-    # With the question, the pair passes 8 tokens before the texts differ
+    # With the query, the pair passes 8 tokens before the texts differ
     start = "annual leave days annual leave days"
     texts = [f"{start} annual", f"{start} interest"]
 
@@ -145,16 +145,16 @@ def reranker() -> HuggingFaceReranker:
     return HuggingFaceReranker(MODEL, device="cpu", batch_size=2)
 
 
-def test_the_passage_that_answers_the_question_scores_highest(
+def test_the_passage_that_answers_the_query_scores_highest(
     reranker: HuggingFaceReranker,
 ) -> None:
-    scores = score_texts(QUESTION, PASSAGES, reranker=reranker)
+    scores = score_texts(QUERY, PASSAGES, reranker=reranker)
 
     assert max(range(len(scores)), key=scores.__getitem__) == 1
 
 
 def test_a_real_model_gives_one_score_per_text(reranker: HuggingFaceReranker) -> None:
-    assert len(reranker.score(QUESTION, PASSAGES)) == len(PASSAGES)
+    assert len(reranker.score(QUERY, PASSAGES)) == len(PASSAGES)
 
 
 def _build_cross_encoder(folder: Path, *, labels: int) -> None:

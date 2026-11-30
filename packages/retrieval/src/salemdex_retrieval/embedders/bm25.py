@@ -1,6 +1,6 @@
 """BM25 as a sparse embedder: term weights counted from the text, with no model.
 
-BM25 scores a passage by the question's terms it holds, each by how often it appears,
+BM25 scores a passage by the query's terms it holds, each by how often it appears,
 damped by repetition and by the passage's length, and by how rare the term is across
 the index. The embedder gives the first part; the index gives the rarity, as IDF, so
 bind it to a `Sparse(modifier="idf")` vector:
@@ -28,7 +28,7 @@ class BM25Embedder:
 
     A passage weighs each distinct term `t` by BM25's term-frequency part,
     `tf × (k1 + 1) / (tf + k1 × (1 − b + b × length / average_length))`, where `tf` is
-    how often `t` appears and `length` how many terms the passage has. A question weighs
+    how often `t` appears and `length` how many terms the passage has. A query weighs
     each distinct term 1, however often it appears. The index multiplies in each term's
     IDF, so the two together score as BM25.
 
@@ -97,10 +97,10 @@ class BM25Embedder:
         return result
 
     def embed_queries(self, texts: Sequence[str]) -> list[dict[int, float]]:
-        """Return each question's terms, each weighing 1, by term id.
+        """Return each query's terms, each weighing 1, by term id.
 
         Args:
-            texts: The questions, as asked.
+            texts: The queries, as asked.
 
         Returns:
             One mapping per text, in order; empty for a text without terms.

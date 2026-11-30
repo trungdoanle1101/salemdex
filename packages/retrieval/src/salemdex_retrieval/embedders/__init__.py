@@ -1,4 +1,4 @@
-"""Embedders: the models turning chunks and questions into vector values.
+"""Embedders: the models turning chunks and queries into vector values.
 
 `BM25Embedder` needs no extra, so it's exported here with its helpers. Adapters needing
 an optional extra (Hugging Face) aren't imported here; import them from their own

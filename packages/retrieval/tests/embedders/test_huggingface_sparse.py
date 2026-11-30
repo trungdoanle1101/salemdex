@@ -39,7 +39,7 @@ WORDS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "annual", "leave", "days"
 
 TEXTS = ["annual leave", "days", "leave days annual"]
 
-# Prepended to questions only, so a query's weights differ from a passage's
+# Prepended to queries only, so a query's weights differ from a passage's
 QUERY_PROMPT = "days "
 
 
@@ -96,7 +96,7 @@ def test_a_passage_gets_the_weights_the_model_gives_its_document(
     _assert_close(tiny_embedder.embed_passages(TEXTS), expected)
 
 
-def test_a_question_gets_the_weights_the_model_gives_its_query(
+def test_a_query_gets_the_weights_the_model_gives_it(
     tiny_embedder: HuggingFaceSparseEmbedder, encoder: SparseEncoder
 ) -> None:
     expected = _nonzero_by_row(encoder.encode_query(TEXTS))
@@ -104,13 +104,13 @@ def test_a_question_gets_the_weights_the_model_gives_its_query(
     _assert_close(tiny_embedder.embed_queries(TEXTS), expected)
 
 
-def test_a_question_and_a_passage_are_encoded_each_their_own_way(
+def test_a_query_and_a_passage_are_encoded_each_their_own_way(
     tiny_embedder: HuggingFaceSparseEmbedder,
 ) -> None:
-    [question] = tiny_embedder.embed_queries(["leave"])
+    [query] = tiny_embedder.embed_queries(["leave"])
     [passage] = tiny_embedder.embed_passages(["leave"])
 
-    assert question != pytest.approx(passage)
+    assert query != pytest.approx(passage)
 
 
 def test_mappings_come_back_in_the_order_of_the_texts(
@@ -192,7 +192,7 @@ def embedder() -> HuggingFaceSparseEmbedder:
     return HuggingFaceSparseEmbedder(MODEL, device="cpu", batch_size=2)
 
 
-def test_a_search_finds_the_passage_that_answers_the_question(
+def test_a_search_finds_the_passage_that_matches_the_query(
     embedder: HuggingFaceSparseEmbedder,
 ) -> None:
     class Docs(Schema):
