@@ -22,7 +22,7 @@ from salemdex_retrieval.engine.sources import (
     VectorScan,
 )
 from salemdex_retrieval.engine.stages import Retrieve, Rrf, Take, scan
-from salemdex_retrieval.engine.statements import Statement, search
+from salemdex_retrieval.engine.statements import Statement, search, union
 from salemdex_retrieval.engine.validity import AlwaysValid, Validity
 from salemdex_retrieval.errors import SchemaMismatchError, StatementError
 from salemdex_retrieval.filters import Everything, Filter, and_, not_
@@ -886,6 +886,184 @@ def test_take_fills_its_limit_past_a_chunk_the_final_gate_drops() -> None:
     )
 
     assert ids(passages) == [B.id, C.id]
+
+
+# Union: branches side by side
+
+
+def test_a_union_of_one_scan_branches_ranks_as_one_retrieve_of_both_scans() -> None:
+    engine = build_engine(scripted(dense=[A, B], title=[C, A]))
+    chunks = search("chunks")
+
+    by_union = run(
+        union(chunks.retrieve(DENSE), chunks.retrieve(TITLE)).merge(Rrf()).take(),
+        engine=engine,
+    )
+    by_retrieve = run(chunks.retrieve(DENSE, TITLE).merge(Rrf()).take(), engine=engine)
+
+    assert by_union == by_retrieve
+
+
+def test_a_branch_of_unmerged_lists_adds_each_of_them_to_the_union() -> None:
+    # dense [A, B], title [B], title [B]: B gets three votes
+    passages = run(
+        union(search("chunks").retrieve(DENSE, TITLE), search("chunks").retrieve(TITLE))
+        .merge(Rrf(k=60))
+        .take(),
+        engine=build_engine(scripted(dense=[A, B], title=[B])),
+    )
+
+    assert ids(passages) == [B.id, A.id]
+    assert passages[0].score == pytest.approx(1 / 62 + 1 / 61 + 1 / 61)
+
+
+def test_merging_inside_a_branch_makes_it_one_list_of_the_union() -> None:
+    # (dense, title) merged to [B, A], then title [B]: B gets two votes
+    passages = run(
+        union(
+            search("chunks").retrieve(DENSE, TITLE).merge(Rrf(k=60)),
+            search("chunks").retrieve(TITLE),
+        )
+        .merge(Rrf(k=60))
+        .take(),
+        engine=build_engine(scripted(dense=[A, B], title=[B])),
+    )
+
+    assert ids(passages) == [B.id, A.id]
+    assert passages[0].score == pytest.approx(1 / 61 + 1 / 61)
+
+
+def test_a_nested_union_ranks_as_one_union_of_all_its_branches() -> None:
+    engine = build_engine(
+        scripted(dense=[A, B], title=[C, A]), rerankers={"spy": SpyReranker()}
+    )
+    dense = search("chunks").retrieve(DENSE)
+    title = search("chunks").retrieve(TITLE)
+    reranked = search("chunks").retrieve(DENSE).rerank("spy")
+
+    nested = run(
+        union(union(dense, title), reranked).merge(Rrf()).take(), engine=engine
+    )
+    flat = run(union(dense, title, reranked).merge(Rrf()).take(), engine=engine)
+
+    assert nested == flat
+
+
+def test_a_rerank_inside_a_branch_scores_only_that_branchs_candidates() -> None:
+    reranker = SpyReranker()
+    engine = build_engine(
+        scripted(dense=[A, B], title=[C]), rerankers={"spy": reranker}
+    )
+
+    run(
+        union(
+            search("chunks").retrieve(DENSE).rerank("spy"),
+            search("chunks").retrieve(TITLE),
+        )
+        .merge(Rrf())
+        .take(),
+        engine=engine,
+    )
+
+    assert reranker.texts == [[A.embedded_text, B.embedded_text]]
+
+
+def test_a_stale_chunk_is_never_reranked_inside_a_branch() -> None:
+    reranker = SpyReranker()
+    engine = build_engine(
+        scripted(dense=[A, B], title=[C]),
+        validity=SpyValidity(B),
+        rerankers={"spy": reranker},
+    )
+
+    passages = run(
+        union(
+            search("chunks").retrieve(DENSE).rerank("spy"),
+            search("chunks").retrieve(TITLE),
+        )
+        .merge(Rrf())
+        .take(),
+        engine=engine,
+    )
+
+    assert reranker.texts == [[A.embedded_text]]
+    assert B.id not in ids(passages)
+
+
+def test_each_branchs_retrieve_asks_validity_once_then_take_asks_again() -> None:
+    validity = SpyValidity()
+    engine = build_engine(scripted(dense=[A, B], title=[C]), validity=validity)
+
+    run(
+        union(search("chunks").retrieve(DENSE), search("chunks").retrieve(TITLE))
+        .merge(Rrf())
+        .take(),
+        engine=engine,
+    )
+
+    assert validity.calls == [[A.id, B.id], [C.id], [A.id, C.id, B.id]]
+
+
+@pytest.mark.parametrize(
+    ("branch", "message"),
+    [
+        pytest.param(
+            search("chunks").retrieve(scan("sparse", depth=10)),
+            "scan 'sparse' was not registered on index 'chunks'",
+            id="a scan",
+        ),
+        pytest.param(
+            search("chunks").retrieve(DENSE).rerank("missing"),
+            "reranker 'missing' was not registered",
+            id="a reranker",
+        ),
+    ],
+)
+def test_a_name_the_engine_didnt_register_is_refused_inside_a_branch(
+    branch: Any, message: str
+) -> None:
+    statement = union(search("chunks").retrieve(TITLE), branch).merge(Rrf()).take()
+
+    with pytest.raises(StatementError, match=message):
+        build_engine(scripted()).prepare(statement)
+
+
+def test_one_vector_searched_twice_in_a_branchs_retrieve_is_refused() -> None:
+    statement = (
+        union(
+            search("chunks").retrieve(TITLE),
+            search("chunks")
+            .retrieve(DENSE, scan("dense_again", depth=10))
+            .merge(Rrf()),
+        )
+        .merge(Rrf())
+        .take()
+    )
+    engine = engine_on(
+        scripted(),
+        {
+            "dense": vector_scan(Chunks.dense),
+            "dense_again": vector_scan(Chunks.dense),
+            "title": vector_scan(Chunks.title),
+        },
+    )
+
+    with pytest.raises(StatementError, match="search vector 'dense'"):
+        engine.prepare(statement)
+
+
+def test_two_branches_may_each_search_the_same_vector() -> None:
+    # Different retrieves; only identical branches are refused
+    statement = (
+        union(
+            search("chunks").retrieve(DENSE),
+            search("chunks").retrieve(scan("dense", depth=3)),
+        )
+        .merge(Rrf())
+        .take()
+    )
+
+    assert build_engine(scripted()).prepare(statement).statement == statement
 
 
 # Sparse scans: the same frame, a sparse binding

@@ -10,7 +10,7 @@ from salemdex_retrieval.engine.engine import Engine, PreparedStatement
 from salemdex_retrieval.engine.results import Found, Fused, Reranked
 from salemdex_retrieval.engine.sources import SearchableIndex, VectorScan
 from salemdex_retrieval.engine.stages import Rrf, Window, scan
-from salemdex_retrieval.engine.statements import Statement, search
+from salemdex_retrieval.engine.statements import Statement, search, union
 from salemdex_retrieval.engine.validity import AlwaysValid
 from salemdex_retrieval.evaluation.questions import KeyPoint, Question, Quote
 from salemdex_retrieval.evaluation.runs import ReturnedPassage, Run, run_statement
@@ -125,6 +125,15 @@ BODY_AND_TITLE = (
 BODY_THEN_RERANK = (
     search("chunks").retrieve(scan("body", depth=4)).rerank("cross_encoder").take()
 )
+# Each branch reranks to its own depth, so the union can hold every one of them
+BODY_OR_TITLE = (
+    union(
+        search("chunks").retrieve(scan("body", depth=2)).rerank("cross_encoder"),
+        search("chunks").retrieve(scan("title", depth=3)),
+    )
+    .merge(Rrf())
+    .take()
+)
 BODY_WITH_WINDOW = (
     search("chunks")
     .retrieve(scan("body", depth=2))
@@ -158,8 +167,8 @@ def test_no_questions_give_an_empty_run() -> None:
 
 @pytest.mark.parametrize(
     ("statement", "candidates"),
-    [(BODY_ONLY, 2), (BODY_AND_TITLE, 4), (BODY_THEN_RERANK, 4)],
-    ids=["one source", "a merge", "a rerank"],
+    [(BODY_ONLY, 2), (BODY_AND_TITLE, 4), (BODY_THEN_RERANK, 4), (BODY_OR_TITLE, 5)],
+    ids=["one source", "a merge", "a rerank", "a union"],
 )
 def test_a_run_keeps_every_candidate_the_statement_finds(
     statement: Statement, candidates: int
@@ -171,8 +180,8 @@ def test_a_run_keeps_every_candidate_the_statement_finds(
 
 @pytest.mark.parametrize(
     "statement",
-    [BODY_ONLY, BODY_AND_TITLE, BODY_THEN_RERANK, BODY_WITH_WINDOW],
-    ids=["one source", "a merge", "a rerank", "a window"],
+    [BODY_ONLY, BODY_AND_TITLE, BODY_THEN_RERANK, BODY_WITH_WINDOW, BODY_OR_TITLE],
+    ids=["one source", "a merge", "a rerank", "a window", "a union"],
 )
 def test_a_run_keeps_the_order_windows_and_trails_the_statement_returned(
     statement: Statement,

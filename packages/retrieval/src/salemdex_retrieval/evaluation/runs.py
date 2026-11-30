@@ -22,7 +22,7 @@ from typing import assert_never
 
 from salemdex_retrieval.engine import PreparedStatement, Statement
 from salemdex_retrieval.engine.results import Trail
-from salemdex_retrieval.engine.stages import Merge, Rerank, Retrieve, Take
+from salemdex_retrieval.engine.stages import Merge, Rerank, Retrieve, Stage, Take, Union
 from salemdex_retrieval.evaluation.questions import Question
 from salemdex_retrieval.filters import Filter
 
@@ -120,7 +120,7 @@ def run_statement(
             where=Everything(),
         )
     """
-    every_candidate = _count_candidates(prepared.statement)
+    every_candidate = _count_candidates(prepared.statement.stages)
     record: dict[str, tuple[ReturnedPassage, ...]] = {}
     for question in questions:
         search_result = prepared.execute(
@@ -141,16 +141,22 @@ def run_statement(
     )
 
 
-def _count_candidates(statement: Statement) -> int:
-    """Return the most candidates `statement` can find: its scans' depths, summed."""
+def _count_candidates(stages: Iterable[Stage]) -> int:
+    """Return the most candidates `stages` can find: their scans' depths, summed.
+
+    A union's branches count too, every scan in each.
+    """
     count = 0
-    for stage in statement.stages:
+    for stage in stages:
         match stage:
             case Retrieve(scans=scans):
                 # A merge's union can exceed any one depth, never their sum
                 count += sum(scan.depth for scan in scans)
             case Merge() | Rerank() | Take():
                 continue
+            case Union(branches=branches):
+                for branch in branches:
+                    count += _count_candidates(branch)
             case _:
                 assert_never(stage)
 

@@ -8,6 +8,7 @@ from salemdex_retrieval.engine.stages import (
     Retrieve,
     Rrf,
     Take,
+    Union,
     Window,
     scan,
 )
@@ -18,6 +19,7 @@ from salemdex_retrieval.engine.statements import (
     Statement,
     replay,
     search,
+    union,
 )
 from salemdex_retrieval.errors import StatementError
 from salemdex_retrieval.schema import One, Schema
@@ -25,6 +27,7 @@ from salemdex_retrieval.schema import One, Schema
 DENSE = scan("dense", depth=50)
 TITLE = scan("title", depth=50)
 RERANKER = "cross_encoder"
+SPARSE = scan("sparse", depth=50)
 
 
 class Chunks(Schema):
@@ -213,6 +216,93 @@ def test_a_complete_statement_takes_no_further_step() -> None:
         complete.rerank(RERANKER)  # type: ignore[attr-defined]
 
 
+# A union: branches side by side
+
+
+def test_a_union_gives_lists_to_merge_holding_each_branchs_stages() -> None:
+    dense = search("chunks").retrieve(DENSE).rerank(RERANKER)
+    sparse = search("chunks").retrieve(SPARSE)
+
+    lists = union(dense, sparse)
+
+    assert isinstance(lists, CandidateLists)
+    assert lists.index == "chunks"
+    assert lists.stages == (Union(branches=(dense.stages, sparse.stages)),)
+
+
+def test_a_union_takes_more_than_two_branches_in_order() -> None:
+    branches = [search("chunks").retrieve(scan(name, depth=5)) for name in "abc"]
+
+    [stage] = union(*branches).stages
+
+    assert stage == Union(branches=tuple(branch.stages for branch in branches))
+
+
+def test_a_union_takes_a_branch_of_unmerged_lists() -> None:
+    lists = search("chunks").retrieve(DENSE, TITLE)
+
+    [stage] = union(lists, search("chunks").retrieve(SPARSE)).stages
+
+    assert isinstance(stage, Union)
+    assert stage.branches[0] == lists.stages
+
+
+def test_a_union_can_be_a_branch_of_another() -> None:
+    inner = union(search("chunks").retrieve(DENSE), search("chunks").retrieve(SPARSE))
+
+    outer = union(inner, search("chunks").retrieve(TITLE))
+
+    [stage] = outer.stages
+    assert isinstance(stage, Union)
+    assert stage.branches[0] == inner.stages
+
+
+def test_a_union_is_merged_like_any_lists() -> None:
+    lists = union(search("chunks").retrieve(DENSE), search("chunks").retrieve(SPARSE))
+
+    statement = lists.merge(Rrf()).rerank(RERANKER).take()
+
+    assert statement.stages[1:] == (
+        Merge(fusion=Rrf()),
+        Rerank(reranker=RERANKER),
+        Take(),
+    )
+
+
+def test_a_union_refuses_branches_searching_different_indexes() -> None:
+    with pytest.raises(
+        ValueError, match=r"branches\[0\] uses 'chunks', while branches\[1\] uses 'faq'"
+    ):
+        union(search("chunks").retrieve(DENSE), search("faq").retrieve(DENSE))
+
+
+@pytest.mark.parametrize(
+    "not_a_branch",
+    [
+        pytest.param(search("chunks").retrieve(DENSE).take(), id="a statement"),
+        pytest.param(search("chunks"), id="a question"),
+        pytest.param("chunks", id="a str"),
+    ],
+)
+@pytest.mark.parametrize("position", [0, 1])
+def test_a_union_refuses_a_branch_that_isnt_candidates_or_lists(
+    not_a_branch: Any, position: int
+) -> None:
+    # Checked before anything is read from it: a str has an `index` method
+    branches: list[Any] = [search("chunks").retrieve(DENSE)]
+    branches.insert(position, not_a_branch)
+
+    with pytest.raises(TypeError, match="Candidates or CandidateLists"):
+        union(*branches)
+
+
+def test_a_union_refuses_two_identical_branches() -> None:
+    dense = search("chunks").retrieve(DENSE)
+
+    with pytest.raises(ValueError, match="identical"):
+        union(dense, search("chunks").retrieve(SPARSE), dense)
+
+
 # Statements built at run time are replayed through the steps
 
 
@@ -232,6 +322,27 @@ def test_a_complete_statement_takes_no_further_step() -> None:
             .rerank(RERANKER)
             .take(),
             id="retrieve, merge, rerank twice, take",
+        ),
+        pytest.param(
+            union(
+                search("chunks").retrieve(DENSE).rerank(RERANKER),
+                search("chunks").retrieve(DENSE, TITLE),
+            )
+            .merge(Rrf())
+            .take(),
+            id="a union, then merge and take",
+        ),
+        pytest.param(
+            union(
+                union(
+                    search("chunks").retrieve(DENSE),
+                    search("chunks").retrieve(TITLE),
+                ),
+                search("chunks").retrieve(SPARSE),
+            )
+            .merge(Rrf())
+            .take(),
+            id="a union nested in a union",
         ),
     ],
 )
@@ -312,6 +423,86 @@ def test_replaying_refuses_stages_that_stop_before_a_take(
         replay(Statement(index="chunks", stages=stages))
 
 
+def test_replaying_a_union_built_by_hand_gives_it_as_the_steps_would() -> None:
+    # Branches as config might give them: a list of stages, inside the tuple a Union needs
+    by_hand = Statement(
+        index="chunks",
+        stages=[  # type: ignore[arg-type]
+            Union(branches=((Retrieve(scans=(DENSE,)),), (Retrieve(scans=(SPARSE,)),))),
+            Merge(fusion=Rrf()),
+            Take(),
+        ],
+    )
+
+    assert replay(by_hand) == (
+        union(search("chunks").retrieve(DENSE), search("chunks").retrieve(SPARSE))
+        .merge(Rrf())
+        .take()
+    )
+
+
+def by_hand(*branches: tuple[Any, ...]) -> Statement:
+    """Return a statement built by hand: a union of `branches`, merged and taken."""
+    return Statement(
+        index="chunks",
+        stages=(Union(branches=branches), Merge(fusion=Rrf()), Take()),
+    )
+
+
+GOOD_BRANCH = (Retrieve(scans=(DENSE,)),)
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        pytest.param(
+            by_hand(GOOD_BRANCH, (Rerank(reranker=RERANKER),)),
+            r"stages\[0\]\.branches\[1\]\[0\] is a Rerank, which can't follow Question",
+            id="a branch out of order",
+        ),
+        pytest.param(
+            by_hand(GOOD_BRANCH, (Retrieve(scans=(SPARSE,)), Take())),
+            r"stages\[0\]\.branches\[1\] ends at Statement; a branch ends before a Take",
+            id="a branch ending at a take",
+        ),
+        pytest.param(
+            by_hand(GOOD_BRANCH, ()),
+            r"stages\[0\]\.branches\[1\] ends at Question; a branch ends before",
+            id="a branch finding nothing",
+        ),
+        pytest.param(
+            by_hand(
+                GOOD_BRANCH,
+                (
+                    Union(
+                        branches=(GOOD_BRANCH, (Take(),)),
+                    ),
+                ),
+            ),
+            r"stages\[0\]\.branches\[1\]\[0\]\.branches\[1\]\[0\] is a Take",
+            id="a mistake in a nested union, by its full path",
+        ),
+        pytest.param(
+            Statement(
+                index="chunks",
+                stages=(
+                    Retrieve(scans=(DENSE,)),
+                    Union(branches=(GOOD_BRANCH, (Retrieve(scans=(SPARSE,)),))),
+                    Take(),
+                ),
+            ),
+            r"stages\[1\] is a Union, which can't follow Candidates",
+            id="a union after the first stage",
+        ),
+    ],
+)
+def test_replaying_refuses_a_union_whose_branches_are_wrong(
+    statement: Statement, message: str
+) -> None:
+    with pytest.raises(StatementError, match=message):
+        replay(statement)
+
+
 def test_replaying_refuses_an_index_name_without_text() -> None:
     # A statement built by hand skipped `search`, so its index is checked here
     with pytest.raises(ValueError, match="index"):
@@ -375,6 +566,46 @@ def test_a_window_of_several_fields_or_none_is_written_as_python_writes_a_tuple(
 def test_a_statement_part_way_through_is_written_up_to_its_last_step() -> None:
     assert str(search("chunks").retrieve(DENSE)) == (
         "search('chunks').retrieve(scan('dense', depth=50))"
+    )
+
+
+def test_a_union_is_written_from_union_each_branch_from_its_own_search() -> None:
+    statement = (
+        union(
+            search("chunks").retrieve(DENSE).rerank(RERANKER),
+            search("chunks").retrieve(SPARSE),
+        )
+        .merge(Rrf(k=30))
+        .take()
+    )
+
+    assert str(statement) == (
+        "union("
+        "search('chunks').retrieve(scan('dense', depth=50)).rerank('cross_encoder'), "
+        "search('chunks').retrieve(scan('sparse', depth=50))"
+        ").merge(Rrf(k=30)).take()"
+    )
+
+
+def test_a_nested_union_is_written_inside_the_outer_one() -> None:
+    inner = union(search("chunks").retrieve(DENSE), search("chunks").retrieve(TITLE))
+
+    assert str(union(inner, search("chunks").retrieve(SPARSE))) == (
+        "union(union(search('chunks').retrieve(scan('dense', depth=50)), "
+        "search('chunks').retrieve(scan('title', depth=50))), "
+        "search('chunks').retrieve(scan('sparse', depth=50)))"
+    )
+
+
+def test_a_union_after_the_first_stage_is_written_as_it_is() -> None:
+    # Replay refuses it; the log line still prints
+    misplaced = Union(branches=(GOOD_BRANCH, (Retrieve(scans=(SPARSE,)),)))
+    statement = Statement(
+        index="chunks", stages=(Retrieve(scans=(DENSE,)), misplaced, Take())
+    )
+
+    assert str(statement) == (
+        f"search('chunks').retrieve(scan('dense', depth=50)).<{misplaced!r}>.take()"
     )
 
 

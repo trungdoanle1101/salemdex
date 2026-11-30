@@ -37,7 +37,7 @@ from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
 from salemdex_retrieval.engine.engine import Engine
 from salemdex_retrieval.engine.sources import LookupScan, SearchableIndex, VectorScan
 from salemdex_retrieval.engine.stages import Rrf, Window, scan
-from salemdex_retrieval.engine.statements import search
+from salemdex_retrieval.engine.statements import search, union
 from salemdex_retrieval.filters import Everything, and_, not_, or_
 from salemdex_retrieval.schema import Many, One, Schema
 from salemdex_retrieval.vectors import Dense, Sparse
@@ -62,4 +62,5 @@ __all__ = [
     "or_",
     "scan",
     "search",
+    "union",
 ]

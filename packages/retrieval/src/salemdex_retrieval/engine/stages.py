@@ -24,7 +24,7 @@ from salemdex_retrieval.schema import Field, One
 
 # Every kind of stage. A closed union: the engine's `match` over it ends in
 # `assert_never`, so mypy points at every place that hasn't learned a new kind.
-type Stage = Retrieve | Merge | Rerank | Take
+type Stage = Retrieve | Merge | Rerank | Take | Union
 
 # Every way of fusing ranked lists, closed like `Stage`.
 type Fusion = Rrf
@@ -330,3 +330,44 @@ class Take:
         """
         if not (self.window is None or type(self.window) is Window):
             raise TypeError("window must be of type Window or None")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Union:
+    """A first stage putting the candidate lists of several chains side by side.
+
+    SQL's `UNION ALL`: nothing is deduplicated, since a chunk several lists found is
+    evidence, which `merge` combines. Each branch adds the lists it ends with. Every
+    branch searches the statement's index, so the stage names none (`union()` refuses
+    branches on different indexes). Built by `union()`.
+
+    Attributes:
+        branches: Each branch's stages, in order; at least two, no two identical.
+    """
+
+    branches: tuple[tuple[Stage, ...], ...]
+
+    def __post_init__(self) -> None:
+        """Check the branches: at least two, each a tuple, no two identical.
+
+        Raises:
+            ValueError: There are fewer than two branches, or two are identical: the
+                same lists twice would count double in RRF.
+            TypeError: A branch isn't a `tuple`.
+        """
+        if len(self.branches) < 2:
+            raise ValueError("union requires at least two statement branches")
+
+        seen: dict[tuple[Stage, ...], int] = {}
+        for position, branch in enumerate(self.branches):
+            if type(branch) is not tuple:
+                raise TypeError(
+                    f"branches[{position}] is a {type(branch).__name__}; "
+                    "expected a tuple[Stage, ...]"
+                )
+            if branch in seen:
+                raise ValueError(
+                    f"branches[{seen[branch]}] and branches[{position}] are identical; "
+                    "the same lists twice would count double in RRF"
+                )
+            seen[branch] = position

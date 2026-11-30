@@ -13,6 +13,7 @@ next, so mypy checks the order:
     CandidateLists.merge(…)     → Candidates
     Candidates.rerank(…)        → Candidates
     Candidates.take(…)          → Statement        (complete: what the engine prepares)
+    union(a, b, …)              → CandidateLists   (branches' lists side by side)
 
 Statements are immutable data: a step never changes the statement it starts from, so
 one statement can branch into several. A statement built at run time, without these
@@ -30,6 +31,7 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import overload
 
@@ -42,6 +44,7 @@ from salemdex_retrieval.engine.stages import (
     Scan,
     Stage,
     Take,
+    Union,
     Window,
 )
 from salemdex_retrieval.errors import StatementError
@@ -67,14 +70,16 @@ class _State:
     def __str__(self) -> str:
         """The statement written as the steps that build it, e.g. for a log line.
 
-        Fields print by name, so a window reads `order_by=position`. The dataclass
-        `repr` stays the exact form, for debugging.
+        Fields print by name, so a window reads `order_by=position`. A statement
+        starting with a union is written from `union(…)`, each branch from its own
+        `search(…)`. The dataclass `repr` stays the exact form, for debugging.
 
         Example:
             search('chunks').retrieve(scan('dense', depth=50)).rerank('bge').take()
+            union(search('chunks').retrieve(scan('dense', depth=50)),
+                search('chunks').retrieve(scan('sparse', depth=50))).merge(Rrf(k=60)).take()
         """
-        steps = (_written_as_step(stage) for stage in self.stages)
-        return f"search({self.index!r})" + "".join(steps)
+        return _written_as_chain(self.stages, index=self.index)
 
     def _add[S: _State](self, stage: Stage, *, becomes: type[S]) -> S:
         """Return this statement with `stage` added, as the state `becomes`."""
@@ -200,6 +205,63 @@ class Statement(_State):
     """
 
 
+def union(
+    first: Candidates | CandidateLists,
+    second: Candidates | CandidateLists,
+    /,
+    *more: Candidates | CandidateLists,
+) -> CandidateLists:
+    """Return a statement holding every branch's candidate lists side by side.
+
+    SQL's `UNION ALL` (SQLAlchemy's `union_all`): each branch is a chain of its own,
+    started by `search(…)`, and nothing is deduplicated; a chunk several lists found is
+    evidence, which `merge` combines. Each branch adds the lists it ends with: one for
+    `Candidates`, all of them, unmerged, for `CandidateLists`. So merging inside a
+    branch is how it's weighed: below, `union(both, sparse)` would count the sparse
+    scan twice, as two lists, and `union(both.merge(Rrf()), sparse)` once.
+
+    Args:
+        first: The first branch.
+        second: The second branch.
+        more: Further branches.
+
+    Returns:
+        The branches' lists, in branch order, ready to merge; on the branches' index.
+
+    Raises:
+        TypeError: A branch is neither `Candidates` nor `CandidateLists` (a
+            `Statement` can't be one: `take` ends a statement).
+        ValueError: The branches search different indexes, or two are identical
+            (see `Union`).
+
+    Example:
+        chunks = search("chunks")
+        dense = chunks.retrieve(scan("dense", depth=50)).rerank("cross_encoder")
+        sparse = chunks.retrieve(scan("sparse", depth=50))
+        statement = union(dense, sparse).merge(Rrf()).take()
+    """
+    branches = (first, second, *more)
+    for position, branch in enumerate(branches):
+        if not isinstance(branch, Candidates | CandidateLists):
+            raise TypeError(
+                "arguments to union() must be of type Candidates or CandidateLists"
+            )
+        if branch.index != first.index:
+            raise ValueError(
+                "all statement branches inside union() must use the same index: "
+                f"branches[0] uses {first.index!r}, while branches[{position}] uses {branch.index!r}"
+            )
+
+    return CandidateLists(
+        index=first.index,
+        stages=(
+            Union(
+                branches=tuple(b.stages for b in branches),
+            ),
+        ),
+    )
+
+
 def replay(statement: Statement) -> Statement:
     """Return `statement` built again through the steps, checking the order of its stages.
 
@@ -207,6 +269,11 @@ def replay(statement: Statement) -> Statement:
     steps, so mypy never saw its order. Replaying takes the step each stage stands for,
     in order: every stage must be a step the state so far offers, and the last state
     must be a `Statement`. The order rules thus live only in the steps.
+
+    A chain starts from `search(index)`, or from `union(…)` when its first stage is a
+    `Union`. Each branch is replayed the same way, from the statement's index, and must
+    end before a `Take`. An error names the stage's path, e.g.
+    `stages[0].branches[1][2]`.
 
     Args:
         statement: The statement to check, however it was built.
@@ -216,14 +283,30 @@ def replay(statement: Statement) -> Statement:
 
     Raises:
         StatementError: A stage isn't one the state before it offers (or isn't a stage
-            at all), or the stages stop before a `Take`.
+            at all), the stages stop before a `Take`, or a union's branch doesn't end
+            at `Candidates` or `CandidateLists`.
         ValueError: The index's name is empty, or a stage's settings are wrong,
             found as its step builds it again (see the steps).
         TypeError: The index's name isn't a `str`, a scan isn't a `Scan`, or a
             reranker's name isn't a `str`.
     """
-    state: _State = search(statement.index)
-    for position, stage in enumerate(statement.stages):
+    state = _replay_stages(statement.stages, index=statement.index, at="stages")
+    if not isinstance(state, Statement):
+        raise StatementError(
+            f"the statement ends at {type(state).__name__}; end with a Take"
+        )
+    return state
+
+
+def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
+    """Return the state `stages` reach, replayed from the start of their chain.
+
+    Raises:
+        StatementError: A stage isn't one the state before it offers, or a union's
+            branch is wrong (see `_replay_branch`).
+    """
+    state, rest = _replay_start(stages, index=index, at=f"{at}[0]")
+    for position, stage in rest:
         match state, stage:
             case Question(), Retrieve(scans=scans):
                 state = state.retrieve(*scans)
@@ -235,14 +318,62 @@ def replay(statement: Statement) -> Statement:
                 state = state.take(window=window)
             case _:
                 raise StatementError(
-                    f"stages[{position}] is a {type(stage).__name__}, "
+                    f"{at}[{position}] is a {type(stage).__name__}, "
                     f"which can't follow {type(state).__name__}"
                 )
-    if not isinstance(state, Statement):
+    return state
+
+
+def _replay_branch(
+    stages: Sequence[Stage], *, index: str, at: str
+) -> Candidates | CandidateLists:
+    """Return one of a union's branches replayed: a chain ending before a `Take`.
+
+    Raises:
+        StatementError: A stage isn't one the state before it offers, or the branch
+            ends at `Question` (it finds nothing) or at `Statement`.
+    """
+    state = _replay_stages(stages, index=index, at=at)
+    if not isinstance(state, Candidates | CandidateLists):
         raise StatementError(
-            f"the statement ends at {type(state).__name__}; end with a Take"
+            f"{at} ends at {type(state).__name__}; a branch ends before a Take"
         )
     return state
+
+
+def _replay_start(
+    stages: Sequence[Stage], *, index: str, at: str
+) -> tuple[_State, Iterator[tuple[int, Stage]]]:
+    """Return the state a chain starts from, and the stages left to take, by position.
+
+    A first stage that's a `Union` is the start: its branches are replayed and joined
+    by `union(…)`. Otherwise the chain starts at `search(index)`, every stage left.
+
+    Raises:
+        StatementError: A branch is wrong (see `_replay_branch`).
+    """
+    match stages:
+        case (Union(branches=branches), *_):
+            replayed_branches = [
+                _replay_branch(branch, index=index, at=f"{at}.branches[{position}]")
+                for position, branch in enumerate(branches)
+            ]
+            return union(*replayed_branches), enumerate(stages[1:], start=1)
+        case _:
+            return search(index), enumerate(stages)
+
+
+def _written_as_chain(stages: Sequence[Stage], *, index: str) -> str:
+    """Return `stages` written as the steps that build them, from their chain's start."""
+    match stages:
+        case (Union(branches=branches), *rest):
+            written = ", ".join(
+                _written_as_chain(branch, index=index) for branch in branches
+            )
+            start = f"union({written})"
+        case _:
+            start, rest = f"search({index!r})", list(stages)
+    return start + "".join(_written_as_step(stage) for stage in rest)
 
 
 def _written_as_step(stage: object) -> str:

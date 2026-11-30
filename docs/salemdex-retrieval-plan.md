@@ -127,6 +127,13 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `graded_unit`, and `mean_chunks_delivered_at` says how much text was read. Next: the
   server doesn't use windows yet, and `limit=3, window=1` against `limit=9` waits for
   the real question set.
+- **Designed** (2026-11-30): **branches and rewrites** (section 5, "Branches and
+  rewrites"), the first LLM techniques (HyDE, multi-query, a clarifying rewrite):
+  branches are ordinary chains, joined by a top-level `union(…)`;
+  `.with_question(rewritten_by=…)`, `.with_questions(…)` and
+  `rerank(…, question_rewritten_by=…)`. Build order: `union` over chains on the question
+  as asked, then rewriters (tested with a fake), then the LLM protocol under them
+  (section 11), then evaluation.
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
   it (expand, migrate, contract; section 10, "Migration"). Nothing else in the framework
   imports `document_processor.retrieval` or `integrations.{huggingface,qdrant}`: only the
@@ -382,7 +389,9 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
     is then a check that copies agree, and the statement never says what it searches.
 - **Preparing checks once, against the engine.** `prepare` replays the statement (below),
   then checks that the index, every source on it and every reranker it names are
-  registered, and that no vector is searched twice, even under two names. Every
+  registered, and that no vector is searched twice, even under two names (with
+  rewrites: the same inside every branch of a union, and no two identical branches;
+  "Branches and rewrites"). Every
   failure is a `StatementError`. Why once: a wrong statement fails at startup, before any
   model is called, and each run then checks only its own inputs.
 - **Only `prepare` builds a `PreparedStatement`** (parse, don't validate: holding one proves
@@ -413,15 +422,17 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
   Candidates     → .rerank(name) (later .expand() .prune()) → Candidates
   Candidates     → .take(window=None)                → Statement   (complete)
 
-  later, with query transforms:
-  Question       → .rewrite()                        → Question
-  Question       → .split()                          → Queries
-  Queries        → .retrieve(sources…)               → CandidateLists (always)
+  designed, with rewrites ("Branches and rewrites" below):
+  Question       → .with_question(rewritten_by=…)   → Question (its scans read the rewrite)
+  Question       → .with_questions(rewritten_by=…)  → several texts, then only .retrieve,
+                                                       giving CandidateLists (always;
+                                                       state name to settle)
+  union(a, b, …), each Candidates | CandidateLists  → CandidateLists (one index)
   ```
 
   - **A state is named after what it guarantees,** so later steps only add. `Question` means
-    exactly one question flows, which is why one source gives one list; `Queries` (several)
-    arrives with `split`, and its `retrieve` always gives lists to merge.
+    exactly one question flows, which is why one source gives one list; several texts
+    arrive with `with_questions`, and its `retrieve` always gives lists to merge.
   - **Several lists must be merged before anything else.** `CandidateLists` offers only
     `merge`, so mypy refuses `retrieve(a, b).rerank(…)`.
   - **The complete state is `Statement`, the only state `prepare` accepts.** SQL's word for
@@ -456,19 +467,204 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
 - **Each run checks its inputs where they enter:** the question is stripped and refused when
   empty, the limit must be a positive `int`, and the filter must be a `Filter` fitting every
   searched schema; all before any model is called or any index is read.
-- **Query transforms keep the same split (later):** the statement holds the transforms
-  (`rewrite`, `split`), the run holds the queries they produce, and the result returns those
-  queries, each `Found` naming which one found the candidate. Why: a rewritten question is
-  per-run data, like the question itself.
+- **Rewrites keep the same split (designed, "Branches and rewrites" below):** the
+  statement names the rewrites, the run holds the texts they produce, and the result
+  returns those texts, each `Found` naming which text found the candidate. Why: a
+  rewritten question is per-run data, like the question itself.
 - **Immutable and generative:** each method returns a new statement. Statements are data: they
   can be inspected, logged as provenance and replayed.
 - **The question never enters a statement,** so a logged statement can't reveal what an
   asker is after. Auditing questions is the app's choice: it stores them under its own rules
   (access, retention). The trace (planned: plain data per stage, ranked ids and scores, drop
   counts, durations), like the trail, holds no text.
-- **Composite stages:** a stage can contain stages (a merge over several sources). That gives a
+- **Composite stages:** a stage can contain stages (a merge over several sources, a union
+  holding its branches' chains). That gives a
   tree, which covers fan-out and fan-in. There is no free-form graph of untyped nodes. Why: it
   would lose strict typing and make the guarantees hard to prove.
+
+### Branches and rewrites (designed 2026-11-30)
+
+People ask in everyday words, and regulations answer in legal ones: "can the company fire
+me while I'm pregnant?" against "người sử dụng lao động không được đơn phương chấm dứt
+hợp đồng lao động với lao động nữ mang thai". BM25 misses, and the dense model only partly
+bridges the gap. An LLM can write the search another text: a passage in the corpus's style
+(HyDE), several rewordings (multi-query), or a clearer question. The question as asked
+should still be searched beside it, so a bad rewrite only adds candidates.
+
+A rewrite added to the chain (`.retrieve(…).rewrite("hyde").retrieve(…)`) reads as a
+sequence but means parallel branches, and suggests the rewrite reads the first retrieve's
+results. So branches are visible at the call site, and each branch is an ordinary chain:
+
+```python
+chunks = search("chunks")  # states are immutable: name the start once, reuse it
+asked = chunks.retrieve(scan("dense", depth=50), scan("sparse", depth=50))
+clarified = chunks.with_question(rewritten_by="clarify").retrieve(scan("dense", depth=50))
+hyde = chunks.with_question(rewritten_by="hyde").retrieve(scan("dense", depth=50))
+
+statement = (
+    union(asked, clarified, hyde)  # every branch's lists, side by side
+    .merge(Rrf())
+    .rerank("cross_encoder", question_rewritten_by="clarify")
+    .take()
+)
+
+# a branch is a statement on its own: the linear form needs no union
+chunks.with_question(rewritten_by="hyde").retrieve(scan("dense", depth=50)).rerank("cross_encoder").take()
+
+# merging inside a branch weighs it: the question as asked counts once here, not twice
+union(asked.merge(Rrf()), hyde).merge(Rrf())
+
+# multi-query: several texts, one list per text per scan
+chunks.with_questions(rewritten_by="rewordings").retrieve(scan("dense", depth=30))
+
+# retrieve with the words as asked, judge against a clearer question
+(chunks.retrieve(scan("dense", depth=50), scan("sparse", depth=50)).merge(Rrf())
+    .rerank("cross_encoder", question_rewritten_by="clarify").take())
+```
+
+```text
+union(
+ ├─ search("chunks")                        ┬─ dense  (50) ─┐
+ │                                          └─ sparse (50) ─┤
+ ├─ search("chunks").with_question(clarify) ── dense  (50) ─┤
+ └─ search("chunks").with_question(hyde) ───── dense  (50) ─┤
+)                                                           └─ merge(Rrf()) → rerank (against clarify) → take
+```
+
+- **A rewrite is registered by role, and named by statements,** as a reranker is:
+  `Engine(…, rewriters={"hyde": …, "clarify": …})`, with an empty default so every
+  `Engine(…)` call written before keeps working. The prompts are the app's, in its
+  language; the framework knows a question in, texts out.
+- **Each rewriter runs at most once per `execute`,** however many branches and reranks
+  name it: the run computes the texts of every rewriter the statement names, and every
+  stage reads them from there, beside the question as asked. Why: several branches
+  naming `"clarify"` share one LLM call and one text, and the result has one text per
+  name to report. A text first needed at a rerank can be computed while the scans run.
+- **A branch is an ordinary chain:** any chain ending in `Candidates` or `CandidateLists`,
+  started by `search(…)`, with any stage a chain may have (merge, rerank). A branch alone
+  is a statement; a union can be a branch of another union, its lists joining the outer
+  one. A `Statement` is not a branch: `take` ends a statement, and `union` doesn't accept
+  one. Why: composition with nothing doubled; every step exists once, and `union` arrives
+  at the existing `CandidateLists`, so its `merge` is the one already there.
+  - Rejected (earlier the same day): a branch limited to one text and one retrieve, with
+    its own states (`with_question()` as a top-level function → `BranchQuestion`,
+    `.retrieve` → `Branch`, which only `union` took). Every step allowed in a branch
+    needed a twin signature returning the branch's state, so the design only looked
+    composable, and allowing a rerank in a branch would have doubled every method.
+  - The cost: a stage inside a branch runs per branch. Three branches reranking 50
+    candidates each score 150 pairs before the union merges. The caller chooses it, and
+    the call site shows it.
+- **`with_question(*, rewritten_by)`, a method on `Question`, returning `Question`:** the
+  chain's scans read the rewrite's text instead of the question as asked. A chain without
+  the step reads the question as asked.
+  - It can return `Question`, the same state, because `union` is not a method: nothing
+    meaningless (`.with_question(…).union(…)`) can follow it.
+  - One text per chain: a second `with_question` (or a `with_questions` after it) is
+    refused when the chain is built, since `self.stages` shows a text was chosen. Why:
+    "HyDE on the clarified text" is a possible meaning, but `question_rewritten_by=`
+    would then be ambiguous. Allowed later if a use appears.
+  - Inside, the text is a closed union, `AsAsked | Rewritten(name)`, which `Found`
+    records for every candidate.
+  - `rewritten_by` names what was done to the question; `rewrite=` would read as an
+    action ("rewrite into hyde").
+  - `with_` also reads as SQL's `WITH`: a branch is close to a common table expression.
+    In Python `with_` can mean "a copy with one thing changed" (`Path.with_name`); the
+    docstring settles it.
+  - Rejected: `rewrite="as_asked"`, a magic name in the rewriters' namespace that reads as
+    a rewrite which doesn't happen; `question()`, which clashes with the `Question` state;
+    two functions (`as_asked()`, `rewrite(name)`), passed over for one entry point.
+- **`with_questions(*, rewritten_by)` for a rewrite giving several texts** (multi-query),
+  returning a state whose `retrieve` always gives `CandidateLists` (name to settle). Why:
+  one text and one scan give one list (`Candidates`, so `rerank` may follow) and several
+  texts give several (`CandidateLists`, so `merge` must). The statement holds only a
+  name, so the type-state can't tell which unless the statement says it. `prepare` checks
+  that the registered rewriter gives one text or several, as the statement says.
+- **`union(first, second, /, *more) → CandidateLists`, a top-level function** taking
+  `Candidates | CandidateLists`, as SQLAlchemy's `union_all(s1, s2)`; each branch names
+  its own `FROM`, as in SQL.
+  - **Each branch adds the lists it ends with:** a `Candidates` branch one, a
+    `CandidateLists` branch all of its lists, unmerged. So merging inside a branch is how
+    it's weighed: `asked` with two scans adds two lists (two votes in RRF), and
+    `asked.merge(Rrf())` adds one. No `weights=` parameter; the docstring must say it,
+    since it's easy to miss.
+  - **At least two branches:** a union of one reads wrong, and one branch is a statement
+    on its own.
+  - **One index:** `union` refuses branches searching different indexes when it's built
+    (`ValueError`), and its result carries that index. Why: four things assume one.
+    `merge` keys candidates by chunk id, unique only within an index (two indexes chunked
+    differently give the same `uuid5(document_id, "version:position")` to different
+    texts, and RRF would fuse them, keeping one text and both scores); `take`'s window
+    reads one index; `where` is checked against one schema; the state holds one index.
+    The uses of several indexes have other homes (section 6, "Several indexes"); lifting
+    the rule is federated search.
+  - **`union`, not `union_all`:** a deduplicating union would have no use. A chunk in
+    several lists is evidence, which RRF rewards; combining duplicates is `merge`'s job
+    (`GROUP BY` chunk id, RRF the aggregate). In SQL terms each branch is a subquery and
+    `union` a `UNION ALL`; the docstring says the lists are kept as they are.
+  - **No two identical branches** (the same text and the same stages): the same list
+    twice would count double in RRF. Today's check inside a retrieve (no vector searched
+    twice) stays, applied in every branch. Leaning: nothing narrower, since with stages
+    in branches `dense → rerank A` beside `dense → rerank B` can be meant.
+- **`rerank(name, *, question_rewritten_by=None)`: which question the reranker judges
+  against,** named; as asked by default, so `rerank("cross_encoder")` keeps its meaning.
+  Why: a search text (HyDE's passage, rewordings) isn't a question to judge relevance
+  against, but a question rewrite (clarifying, correcting) is a better one when the
+  question as asked is badly phrased. Scope comes from the name, not the step's position.
+  - **The default is the question as asked everywhere,** inside a rewritten branch too:
+    `chunks.with_question(rewritten_by="hyde").retrieve(…).rerank("cross_encoder")` judges
+    against the question as asked, not HyDE's passage. Why: a default meaning "the chain's
+    current text" would change with what's upstream, failing the call-site test, and would
+    have no single meaning after a union or a `with_questions`. The docstring names this
+    case, since it's where a reader would guess wrong.
+  - **A rerank may read a rewrite no branch retrieves with.** The rewriter runs because
+    the statement names it, and the reranker scores (rewritten question, chunk) pairs.
+    Why: retrieval needs recall, and the words as asked (an article number, a term the
+    sparse scan matches) are often safer to search with; reranking needs a clear question
+    to judge against. Requiring a branch to read the rewrite would force a scan nobody
+    asked for, adding latency and a list to the RRF.
+  - `prepare` checks every rerank, inside branches too: it refuses a rewrite that isn't
+    registered or that gives several texts (a cross-encoder scores one question against
+    each passage). It allows reranking against HyDE's passage: defined, though a
+    cross-encoder trained on (question, passage) pairs probably does worse on (passage,
+    passage); evaluation judges.
+  - Rejected: a boolean, original or rewritten, which is ambiguous once a union holds
+    several rewrites; a separate statement-level step for question rewrites, which would
+    be the same idea under two names.
+  - The cost of a question rewrite: what reads it has no fallback, so a misread question
+    misleads the rerank (and later the answer). Keep a branch on the question as asked,
+    and compare on questions tagged as badly phrased (`for_tag`).
+- **Texts on the result, names in the trail.** The rewrites' texts, by name, are on
+  `SearchResult` beside the question as asked, including a text only a rerank read. The
+  trail holds names, ranks and scores so it can always be logged: `Found` records which
+  text found a candidate, and the rerank's entry which question it read.
+- **Each retrieve gates its own chunks, inside a branch as anywhere** ("The guarantee
+  slots"), so no chunk reaches a rerank ungated. A union of three branches makes three
+  validity calls, small indexed reads beside seconds of models. Why not one call per
+  union: it forces a two-phase union (search every branch, gate, then finish each
+  branch), and execution would be shaped by the gate instead of the statement; as it is,
+  a union executes as each branch's lists side by side, one `case` in the loop
+  (decided 2026-11-30). One call per union stays a possible optimisation inside the
+  engine, if profiling shows the calls matter: the API doesn't show it.
+- **Every branch searches the statement's index:** `union` refuses others, so execution
+  reads the index from the statement, and a `Union` stage carries none. Lifting the rule
+  (federated search) changes that lookup, and the stage would carry each branch's index.
+- **Branches can run in parallel:** none waits on another, so the slowest (a rewrite
+  waiting on an LLM) sets the time. The engine's concern; the syntax allows it.
+- **`prepare` and `replay` walk the tree:** a `Union` stage holds its branches' chains,
+  each replayed and checked as a statement would be, without the `take`. A statement
+  starting with a union replays from `union(…)`; `str()` writes it the same way, each
+  branch with its own `search(…)`.
+- **Not in a statement:** condensing a conversation (its input is the history: the app
+  passes the condensed question to `execute`, where it is the question as asked) and
+  decomposition (passages per sub-question: the controller runs a statement for each,
+  section 8).
+- **Open, with the rewriter protocol (section 11):** what a rewrite that fails (output
+  that doesn't parse, a timeout) does. Leaning: the chains reading it give no lists (a
+  whole branch can come back empty, and the union simply has fewer), the branches on the
+  question as asked still run, a rerank reading it falls back to the question as asked,
+  and the result records that it failed, so a search never does worse than without the
+  rewrite. Also open: the name of `Found`'s new field, and the name of `with_questions`'
+  state.
 
 ### Candidates: what flows between stages
 
@@ -1522,8 +1718,9 @@ entries index inside it, so a statement's `FROM` stays the chunks (section 5).
 ### Several indexes
 
 **A statement's candidates are chunks of one index.** Other indexes may lead to them (a
-join) or narrow them (a semi-join); only a union of complete statements returns rows of
-several indexes. This is a design rule, not a limit for now (decided 2026-11-27). Why:
+join) or narrow them (a semi-join); only a union across indexes (federated search, below,
+later if ever) would return rows of several. `union(…)` of chains on one index is designed
+(section 5, "Branches and rewrites"), and refuses branches on different indexes. This is a design rule, not a limit for now (decided 2026-11-27). Why:
 everything that assumes one index holds whenever no other index's rows enter the
 candidates: the chunk id as the key of fusion, validity and the trail; one `where` per
 run; one validity port; one kind of passage; one index for the window (and later
@@ -1537,7 +1734,8 @@ are the table's **indexes**, its access paths:
 | `SELECT … FROM table`, the planner combining several of its indexes (a bitmap OR, an index merge) | the table's | a `Retrieve`: several sources (dense, sparse, lookup) reaching one index's chunks, fused by RRF |
 | a join through a side table (`entries JOIN chunks ON entry.chunk_id = chunk.id`) | the chunks, ranked by the side table | a resolving source ("Generated entries"): searches the entries, returns chunks of its target |
 | a semi-join, a subquery in `WHERE` (`document_id IN (SELECT …)`) | the chunks, ranked by their own sources | a scope step before `retrieve` (below) |
-| `UNION` of two complete `SELECT`s | rows of several tables | a union of prepared statements (below, later if ever) |
+| `UNION ALL` of two `SELECT`s from one table | the table's | `union(…)` of chains on one index (section 5, "Branches and rewrites"; designed) |
+| `UNION` of two complete `SELECT`s from different tables | rows of several tables | a union across indexes (below, later if ever) |
 
 - **The statement names the index (`search("chunks")`, its `FROM`; section 5),** and
   sources are registered under the index whose chunks they return, a resolving source
@@ -1579,9 +1777,10 @@ Not designed yet; what it must get right:
 - Open: whether validity checks the shortlist. A stale summary could take a place in it;
   the main search's gates still catch stale chunks.
 
-**A union of statements: how federated search would come, if ever.** Fusing indexes that
-hold different things (regulations and an FAQ) inside one `Retrieve` stays rejected: chunk
-ids would need `(index, id)` in fusion, validity and the trail; one `where` would have to fit
+**A union across indexes: how federated search would come, if ever.** It would lift the
+one-index rule of `union(…)` (section 5), keeping the word: rows of several statements side
+by side, one idea. Fusing indexes that hold different things (regulations and an FAQ)
+inside one `Retrieve` stays rejected: chunk ids would need `(index, id)` in fusion, validity and the trail; one `where` would have to fit
 every schema; validity would mean something different per schema; passages would come with
 different fields, and the window would read several indexes. As a union, each side is a
 prepared statement, run with its own `where`, validity and window, untouched; only the union
@@ -1600,7 +1799,7 @@ Patterns that use several indexes, and where each belongs:
 | Small-to-big, parent document, neighbours | Fetches the chunks around each hit returned | A `Take`'s `Window` (section 6, "Windows"), with validity on what it adds |
 | Citation following | Follows a references field to the cited articles ("theo quy định tại Điều 5 …") | An `expand` variant over a field |
 | Pseudo-relevance feedback, iterative retrieval | Reads the top hits and forms a better query | The controller, running two statements (section 8) |
-| Federated search (corpora with different schemas) | Fuses rows of several indexes | A union of prepared statements (above), later if ever |
+| Federated search (corpora with different schemas) | Fuses rows of several indexes | A union across indexes (above), later if ever |
 
 ### The guarantee slots
 
@@ -1686,7 +1885,9 @@ engine = Engine(validity=ServedVersionsOnly(session_factory), indexes=…, reran
     list keeps the wrong chunk), one chunk per call (N+1), verdicts with reasons (no need yet).
   - Synchronous for now; an async port comes with an async `execute`.
 - **Where a run calls it:**
-  - **where candidates enter:** after `Retrieve` (later after `expand` too), so no stale chunk
+  - **where candidates enter:** after `Retrieve`, inside a union's branches too (each
+    retrieve gates its own; one call per union is a possible later optimisation,
+    section 5), and later after `expand` too, so no stale chunk
     costs a reranker call and every later stage works on valid candidates. After a retrieve with
     several sources, the chunks of every list go in one call, then each list is filtered: the
     ranks fusion reads stay the sources' own.
@@ -2116,6 +2317,33 @@ in its trace (planned, section 5).
 - **Still to design:** score scales for thresholds (a prune needs to know whose score it
   cuts on), multi-vector bindings for bge-m3's dense, sparse and multi-vector outputs from
   one model call (for now an adapter's concern: "Embedders"), adapter error types, and deadlines between stages.
+- **The rewriter protocol and the LLM protocol under it** (next, for "Branches and
+  rewrites", section 5):
+  - **Where the LLM protocol lives.** Section 12 lists rewrites as retrieval techniques
+    over an LLM protocol, while section 10 puts LLM providers in the later agents
+    package, which retrieval mustn't import. Leaning: a small protocol in
+    `salemdex_retrieval`, as the embedders' are, with adapters behind extras.
+  - **Adapters, provider-neutral:** OpenAI-compatible HTTP covers the local servers
+    (Ollama, vLLM, llama.cpp, LM Studio); an Anthropic adapter covers Claude. The
+    protocol asks only what every supported model can do, or adapters declare what they
+    support (JSON schemas, system prompts). Multi-query's list of rewordings likely needs
+    structured output: a small model is more reliable with a schema.
+  - **Correct with a bad model:** every failure has a defined path (output that doesn't
+    parse, too few texts, a timeout, a prompt longer than the model's window), pinned by
+    a fake LLM that returns broken output, as `FakeDenseEmbedder` pins the embedders.
+    Model quality is evaluation's concern, not the framework's tests'.
+  - **What identifies a model** in runs and provenance: an Ollama tag can move after a
+    `pull`, so its digest; a cloud model's dated id. Generated texts vary across model
+    versions even at temperature 0, so runs record the texts and the model.
+- **Remote models and restricted text (the app's policy):** one model setting per role
+  (query rewrites, answers, the judge, indexing), local by default. A model says whether
+  it's remote, and a role that reads document text refuses a remote model unless a
+  separate setting allows it, so a configuration typo can't send documents to a cloud
+  service. Questions alone carry no document text but may hold personal details, and
+  evaluating with a remote model sends the whole question set: whether that counts as
+  approved is to decide. For testing, `qwen3:4b-instruct` on Ollama fits the question
+  rewrites; a larger model (local, or remote with approval) reads documents: answers,
+  the judge, contextual retrieval.
 
 ## 12. Techniques to come, and where they belong
 
@@ -2138,13 +2366,13 @@ manuals instead? If not, it's the app's.
 |---|---|---|
 | Hybrid dense + sparse | a `Sparse` vector on the schema, `SparseEmbedder` and `SparseBinding`, Qdrant sparse vectors, RRF merge, the BM25 and `SparseEncoder` adapters (all built) | the model, e.g. a SPLADE model or bge-m3's lexical weights; BM25's tokenizer |
 | Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
-| Normalizing and expanding the question | a query transform taking a function or a glossary | diacritics restoration, abbreviations (NLĐ → người lao động), the domain's terms |
-| Rewrite, multi-query, HyDE, decomposition | query transforms over an LLM protocol | prompts in the domain's language |
+| Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
+| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_question`, `with_questions`, joined by `union`) and by the rerank (`question_rewritten_by`), over an LLM protocol (section 5, "Branches and rewrites"; designed) | the prompts in the domain's language, the model |
 | Generated entries | the resolving source (section 6), an entries schema, a generator protocol | what to generate, the prompts |
 | Small-to-big | a `Take`'s `Window`: the chunks around each hit by position, in the partition of fields the hit shares (designed); a step arranging passages for display (later) | the fields (document, Điều, a recipe's step list), the window's size, set from evaluation |
 | Following links | expand over a field of ids, with the kinds of link as data | extracting references from text; the kinds (amends, replaces) |
 | Coarse to fine | a step on `Question` producing a scope from a coarse index (section 6, "Several indexes") | what the coarse entries are |
-| Prune | dedupe near-identical text, MMR diversity, cut at a score gap or threshold | the thresholds, set from evaluation |
+| Prune | dedupe near-identical text, MMR diversity, cut at a score gap or threshold. Deferred (2026-11-30): worth little until windows are measured; `mean_chunks_delivered_at(k)` against `k × (2·chunks_each_side + 1)` shows how often windows overlap. Leaning: `take(distinct=…)`, since it must run between `Take`'s gate and its cut and reads its window, first with one rule: skip a candidate whose chunk is inside a kept passage's window | the thresholds, set from evaluation |
 | Time scope | nothing new: a filter on date fields, and the validity slot | effective dates, what "in force" means |
 | LLM rerank | a reranker adapter over the LLM protocol | the model |
 | Evaluation | question types, runs, judges (quote, LLM), scorecards and comparisons (section 13) | the question sets, under `data/`; the corpus; the LLM judge's model and prompts |
@@ -2153,11 +2381,11 @@ manuals instead? If not, it's the app's.
 
 | Technique | Framework piece | The app supplies |
 |---|---|---|
-| LLM providers | a protocol with local adapters (Ollama), like the embedders | the model |
+| LLM providers | a protocol with adapters, like the embedders: OpenAI-compatible HTTP for local servers (Ollama), Anthropic for Claude; where the protocol lives is open (section 11) | the model per role, and which roles may use a remote one |
 | The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output (section 8) | the budgets |
 | Corrective retrieval (CRAG) | grade → rewrite → retry, or abstain | the grading prompt, thresholds |
 | Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from | — |
-| Routing | classify the question, pick a statement | the categories and their statements |
+| Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router | the categories and their statements |
 | Conversation | condensing a follow-up question with the history | how many turns |
 | Tools for an agent | tools over prepared statements, run with the user's filter: search, expand, get by field, a document's outline; handles (`p2`) instead of ids (section 11) | which tools, the field names |
 | Browsing structure | an outline as a tree over a path field on chunks; opening a node | the levels (Chương, Điều) |

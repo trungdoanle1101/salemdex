@@ -27,6 +27,7 @@ TOP_LEVEL = [
     "or_",
     "scan",
     "search",
+    "union",
 ]
 
 

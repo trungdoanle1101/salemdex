@@ -66,6 +66,7 @@ from salemdex_retrieval.engine.stages import (
     Scan,
     Stage,
     Take,
+    Union,
     Window,
 )
 from salemdex_retrieval.engine.statements import Statement, replay
@@ -236,6 +237,15 @@ class Engine:
                     schema = searchable_index.index.schema
                     for declared_field in (window.order_by, *window.partition_by):
                         schema.check_declares(declared_field)
+            case Union(branches=branches):
+                for branch in branches:
+                    for branch_stage in branch:
+                        self._check_stage(
+                            branch_stage,
+                            searchable_index=searchable_index,
+                            index_name=index_name,
+                        )
+
             case _:
                 assert_never(stage)
 
@@ -305,9 +315,42 @@ class PreparedStatement:
         question = to_stripped_str(question, name="question")
         check_positive_int(limit, name="limit")
         self._check_filter(where)
-        lists: list[list[Candidate]] = []
         searchable_index = self._engine._indexes[self._statement.index]
-        for stage in self.statement.stages:
+        *stages, last = self.statement.stages
+        [candidates] = self._execute_stages(stages, question=question, where=where)
+        match last:
+            case Take(window=window):
+                passages = _take(
+                    candidates,
+                    where=where,
+                    window=window,
+                    index=searchable_index.index,
+                    validity=self._engine._validity,
+                    limit=limit,
+                )
+                return SearchResult(
+                    passages=tuple(passages),
+                    stretches=arrange_stretches(passages, window=window),
+                )
+            case _:
+                raise AssertionError("replay guarantees a Take ends every statement")
+
+    def _execute_stages(
+        self, stages: Iterable[Stage], *, question: str, where: Filter
+    ) -> list[list[Candidate]]:
+        """Return the candidate lists `stages` leave, a union's branches' side by side.
+
+        Each retrieve gates its own chunks, inside a branch too, so no stage after it
+        spends work on a stale one.
+
+        Raises:
+            ValueError: An embedder or a reranker returned the wrong number of rows or
+                scores, or a number that doesn't fit (see `execute`).
+        """
+        lists: list[list[Candidate]] = []
+        # Every branch searches the statement's index: `union()` refuses others
+        searchable_index = self._engine._indexes[self.statement.index]
+        for stage in stages:
             match stage:
                 case Retrieve(scans=scans):
                     lists = _retrieve(
@@ -317,6 +360,14 @@ class PreparedStatement:
                         searchable_index=searchable_index,
                         validity=self._engine._validity,
                     )
+                case Union(branches=branches):
+                    lists = [
+                        candidates
+                        for branch in branches
+                        for candidates in self._execute_stages(
+                            branch, question=question, where=where
+                        )
+                    ]
 
                 case Merge(fusion=fusion):
                     lists = [_fuse(lists, fusion=fusion)]
@@ -329,23 +380,11 @@ class PreparedStatement:
                         )
                         for candidates in lists
                     ]
-                case Take(window=window):
-                    [candidates] = lists
-                    passages = _take(
-                        candidates,
-                        where=where,
-                        window=window,
-                        index=searchable_index.index,
-                        validity=self._engine._validity,
-                        limit=limit,
-                    )
-                    return SearchResult(
-                        passages=tuple(passages),
-                        stretches=arrange_stretches(passages, window=window),
-                    )
+                case Take():
+                    raise AssertionError("replay puts Take only at the end")
                 case _:
                     assert_never(stage)
-        raise AssertionError("replay guarantees a Take ends every statement")
+        return lists
 
     def _check_filter(self, where: Filter) -> None:
         """Check that `where` is a filter fitting the statement's index.

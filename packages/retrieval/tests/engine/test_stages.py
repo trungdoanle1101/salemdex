@@ -14,6 +14,7 @@ from salemdex_retrieval.engine.stages import (
     Rrf,
     Scan,
     Take,
+    Union,
     Window,
     scan,
 )
@@ -197,6 +198,49 @@ def test_a_take_refuses_a_window_that_isnt_a_window() -> None:
     # Found here, not when the statement is prepared or run
     with pytest.raises(TypeError, match="window"):
         Take(window=(Chunks.document,))  # type: ignore[arg-type]
+
+
+# Union
+
+DENSE_BRANCH = (Retrieve(scans=(scan("dense", depth=50),)),)
+SPARSE_BRANCH = (Retrieve(scans=(scan("sparse", depth=50),)),)
+
+
+def test_a_union_keeps_its_branches_in_order() -> None:
+    union = Union(branches=(DENSE_BRANCH, SPARSE_BRANCH))
+
+    assert union.branches == (DENSE_BRANCH, SPARSE_BRANCH)
+
+
+@pytest.mark.parametrize(
+    "branches",
+    [pytest.param((), id="none"), pytest.param((DENSE_BRANCH,), id="one")],
+)
+def test_a_union_refuses_fewer_than_two_branches(
+    branches: tuple[tuple[Retrieve, ...], ...],
+) -> None:
+    with pytest.raises(ValueError, match="at least two"):
+        Union(branches=branches)
+
+
+def test_a_union_refuses_two_identical_branches_naming_both() -> None:
+    # The same lists twice would count double in RRF
+    with pytest.raises(
+        ValueError, match=r"branches\[0\] and branches\[2\] are identical"
+    ):
+        Union(branches=(DENSE_BRANCH, SPARSE_BRANCH, DENSE_BRANCH))
+
+
+def test_a_union_allows_branches_differing_only_in_a_depth() -> None:
+    deeper = (Retrieve(scans=(scan("dense", depth=30),)),)
+
+    assert Union(branches=(DENSE_BRANCH, deeper)).branches[1] == deeper
+
+
+def test_a_union_refuses_a_branch_that_isnt_a_tuple() -> None:
+    # As config might give it; a list can't be compared for duplicates by hashing
+    with pytest.raises(TypeError, match=r"branches\[1\] is a list"):
+        Union(branches=(DENSE_BRANCH, list(SPARSE_BRANCH)))  # type: ignore[arg-type]
 
 
 # Window
