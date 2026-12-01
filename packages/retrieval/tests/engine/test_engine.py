@@ -824,9 +824,9 @@ def test_a_rerank_orders_by_its_scores_and_adds_them_to_the_trail() -> None:
 
     assert ids(passages) == [C.id, A.id, B.id]
     assert [passage.trail[-1] for passage in passages] == [
-        Reranked(rank=1, score=0.95),
-        Reranked(rank=2, score=0.5),
-        Reranked(rank=3, score=0.0),
+        Reranked(rank=1, score=0.95, query=AsAsked()),
+        Reranked(rank=2, score=0.5, query=AsAsked()),
+        Reranked(rank=3, score=0.0, query=AsAsked()),
     ]
 
 

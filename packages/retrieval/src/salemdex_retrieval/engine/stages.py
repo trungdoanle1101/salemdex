@@ -191,23 +191,42 @@ class Rerank:
     With one scan that's the scan's `depth`; after a merge, the union of the scans'
     lists.
 
+    The reranker judges against the query as asked, unless the stage names a
+    rewrite, wherever the stage sits: a rerank in a chain searching with a rewrite
+    still reads the query as asked. If the rewrite it names fails, it falls back to
+    the query as asked. That the rewriter is registered, and gives one text, is
+    checked when the statement is prepared.
+
     Attributes:
         reranker: The name of the reranker, as the engine registered it, that scores
             each candidate against the query; stripped of whitespace at either end.
+        query_rewritten_by: The name of the rewriter whose text the reranker judges
+            against, e.g. "clarify"; `None` for the query as asked. Stripped of
+            whitespace at either end.
     """
 
     reranker: str
+    query_rewritten_by: str | None = None
 
     def __post_init__(self) -> None:
-        """Strip the reranker's name, and check it.
+        """Strip the reranker's and the rewriter's names, and check them.
 
         Raises:
-            TypeError: `reranker` isn't a `str`.
-            ValueError: `reranker` is empty or only whitespace.
+            TypeError: `reranker` isn't a `str`, or `query_rewritten_by` is neither a
+                `str` nor `None`.
+            ValueError: `reranker` or `query_rewritten_by` is empty or only
+                whitespace.
         """
         # The dataclass is frozen; this is the one place its name is set
         object.__setattr__(
             self, "reranker", to_stripped_str(self.reranker, name="reranker")
+        )
+        object.__setattr__(
+            self,
+            "query_rewritten_by",
+            to_stripped_str(self.query_rewritten_by, name="query_rewritten_by")
+            if self.query_rewritten_by is not None
+            else None,
         )
 
 

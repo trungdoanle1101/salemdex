@@ -44,7 +44,9 @@ def test_a_found_entry_keeps_its_scan_rank_and_score() -> None:
             id="found",
         ),
         pytest.param(lambda rank: Fused(rank=rank, score=0.5), id="fused"),
-        pytest.param(lambda rank: Reranked(rank=rank, score=0.5), id="reranked"),
+        pytest.param(
+            lambda rank: Reranked(rank=rank, score=0.5, query=AsAsked()), id="reranked"
+        ),
     ],
 )
 def test_every_entry_refuses_a_rank_that_isnt_a_positive_int(
@@ -68,7 +70,7 @@ def test_a_candidate_just_found_scores_as_its_scan_scored_it() -> None:
 
 def test_following_adds_the_entry_to_a_new_candidate() -> None:
     found = Candidate(chunk=CHUNK, trail=(FOUND,))
-    reranked = Reranked(rank=1, score=0.97)
+    reranked = Reranked(rank=1, score=0.97, query=AsAsked())
 
     followed = found.followed_by(reranked)
 
@@ -97,7 +99,7 @@ def test_a_passage_refuses_an_empty_trail() -> None:
 
 def test_a_passage_from_a_candidate_keeps_its_chunk_trail_and_score() -> None:
     candidate = Candidate(chunk=CHUNK, trail=(FOUND,)).followed_by(
-        Reranked(rank=1, score=0.97)
+        Reranked(rank=1, score=0.97, query=AsAsked())
     )
 
     passage = Passage.from_candidate(candidate, window_chunks=(CHUNK,))

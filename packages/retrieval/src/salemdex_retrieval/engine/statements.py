@@ -208,21 +208,46 @@ class CandidateLists(_State):
 class Candidates(_State):
     """A statement whose candidates are in one ranked list, ready to refine or take."""
 
-    def rerank(self, reranker: str) -> Candidates:
+    def rerank(
+        self, reranker: str, *, query_rewritten_by: str | None = None
+    ) -> Candidates:
         """Return the statement with a stage reranking every candidate.
+
+        The reranker judges against the query as asked by default, even in a chain
+        that searches with a rewrite (`with_query`): a search text such as HyDE's
+        passage isn't a question to judge against. Name a rewrite that is a better
+        question, such as a clarified one, to judge against it instead. It may be a
+        rewrite no chain searches with; it runs once per search all the same. If it
+        fails, the reranker judges against the query as asked, and the trail says so.
 
         Args:
             reranker: The name of the reranker, as the engine registered it, scoring
                 each candidate against the query.
+            query_rewritten_by: The name of a rewriter giving one text, whose text
+                the reranker judges against; `None`, the default, for the query as
+                asked.
 
         Returns:
             The statement with its candidates reordered by the reranker's scores.
 
         Raises:
-            TypeError: `reranker` isn't a `str`.
-            ValueError: `reranker` is empty or only whitespace.
+            TypeError: `reranker` isn't a `str`, or `query_rewritten_by` is neither a
+                `str` nor `None`.
+            ValueError: `reranker` or `query_rewritten_by` is empty or only
+                whitespace.
+
+        Example:
+            chunks = search("chunks")
+            statement = (
+                chunks.retrieve(scan("dense", depth=50))
+                .rerank("cross_encoder", query_rewritten_by="clarify")
+                .take()
+            )
         """
-        return self._add_stage(Rerank(reranker=reranker), becomes=Candidates)
+        return self._add_stage(
+            Rerank(reranker=reranker, query_rewritten_by=query_rewritten_by),
+            becomes=Candidates,
+        )
 
     def take(self, *, window: Window | None = None) -> Statement:
         """Return the complete statement, ending in a stage keeping the best candidates.
@@ -357,8 +382,8 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
                 state = state.retrieve(*scans)
             case CandidateLists(), Merge(fusion=fusion):
                 state = state.merge(fusion)
-            case Candidates(), Rerank(reranker=reranker):
-                state = state.rerank(reranker)
+            case Candidates(), Rerank(reranker=reranker, query_rewritten_by=rewriter):
+                state = state.rerank(reranker, query_rewritten_by=rewriter)
             case Candidates(), Take(window=window):
                 state = state.take(window=window)
             case _:
@@ -433,8 +458,11 @@ def _written_as_step(stage: object) -> str:
             return f".retrieve({written})"
         case Merge(fusion=fusion):
             return f".merge({fusion!r})"
-        case Rerank(reranker=reranker):
-            return f".rerank({reranker!r})"
+        case Rerank(reranker=reranker, query_rewritten_by=rewriter):
+            rewriter_arg = (
+                f", query_rewritten_by={rewriter!r}" if rewriter is not None else ""
+            )
+            return f".rerank({reranker!r}{rewriter_arg})"
         case Take(window=None):
             return ".take()"
         case Take(window=Window() as window):

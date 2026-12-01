@@ -247,7 +247,7 @@ class Engine:
             case WithQuery(rewritten_by=rewriter):
                 if rewriter not in self._query_rewriters:
                     raise StatementError(
-                        f"query rewriter {rewriter!r} was not registered in the engine; "
+                        f"rewriter {rewriter!r} was not registered in the engine; "
                         f"registered: {_names(self._query_rewriters)}"
                     )
             case Retrieve(scans=scans):
@@ -275,11 +275,16 @@ class Engine:
                             pass
                         case _:
                             assert_never(registered_scan)
-            case Rerank(reranker=name):
-                if name not in self._rerankers:
+            case Rerank(reranker=reranker, query_rewritten_by=rewriter):
+                if reranker not in self._rerankers:
                     raise StatementError(
-                        f"reranker {name!r} was not registered in the engine; "
+                        f"reranker {reranker!r} was not registered in the engine; "
                         f"registered: {_names(self._rerankers)}"
+                    )
+                if rewriter is not None and rewriter not in self._query_rewriters:
+                    raise StatementError(
+                        f"rewriter {rewriter!r} was not registered in the engine; "
+                        f"registered: {_names(self._query_rewriters)}"
                     )
 
             case Merge():
@@ -445,15 +450,15 @@ class PreparedStatement:
 
         # the text this chain's retrieves search with, and its label for Found;
         # None once its rewrite failed
-        searched: _SearchedText | None = _SearchedText(text=query, label=AsAsked())
+        searched: _QueryText | None = _QueryText(text=query, label=AsAsked())
         for stage in stages:
             match stage:
-                case WithQuery(rewritten_by=name):
-                    text = rewrites[name]
+                case WithQuery(rewritten_by=rewriter):
+                    text = rewrites[rewriter]
                     searched = (
                         None
                         if text is None
-                        else _SearchedText(text=text, label=Rewritten(rewriter=name))
+                        else _QueryText(text=text, label=Rewritten(rewriter=rewriter))
                     )
                 case Retrieve(scans=scans):
                     if searched is None:
@@ -477,12 +482,23 @@ class PreparedStatement:
                     ]
                 case Merge(fusion=fusion):
                     lists = [_fuse(lists, fusion=fusion)]
-                case Rerank(reranker=name):
+                case Rerank(reranker=reranker, query_rewritten_by=rewriter):
+                    # The rewrite it names, or the query as asked when it names none
+                    # or its rewrite failed; never the text this chain searched with
+                    if (
+                        rewriter is not None
+                        and (text := rewrites[rewriter]) is not None
+                    ):
+                        judged = _QueryText(
+                            text=text, label=Rewritten(rewriter=rewriter)
+                        )
+                    else:
+                        judged = _QueryText(text=query, label=AsAsked())
                     lists = [
                         _rerank(
                             candidates,
-                            query=query,
-                            reranker=self._engine._rerankers[name],
+                            query=judged,
+                            reranker=self._engine._rerankers[reranker],
                         )
                         for candidates in lists
                     ]
@@ -544,15 +560,19 @@ class PreparedStatement:
 
 
 @dataclass(frozen=True, kw_only=True)
-class _SearchedText:
-    """The text a chain's retrieves search with, and its label for `Found`."""
+class _QueryText:
+    """A text a stage reads in place of the query, and its label for the trail.
+
+    A retrieve searches with it and labels `Found` with it; a rerank judges against it
+    and labels `Reranked` with it.
+    """
 
     text: str
     label: AsAsked | Rewritten
 
 
 def _retrieve(
-    searched: _SearchedText,
+    searched: _QueryText,
     scans: Sequence[Scan],
     *,
     where: Filter,
@@ -712,12 +732,16 @@ def _rrf(group: list[Candidate], *, k: int) -> float:
 
 
 def _rerank(
-    candidates: list[Candidate], *, query: str, reranker: Reranker
+    candidates: list[Candidate],
+    *,
+    query: _QueryText,
+    reranker: Reranker,
 ) -> list[Candidate]:
     """Return `candidates` scored by `reranker` and sorted by its scores, best first.
 
-    The reranker reads each chunk's `embedded_text`, the text the index embedded,
-    context included. Ties keep their earlier order.
+    The reranker judges `query.text` against each chunk's `embedded_text`, the text
+    the index embedded, context included, and each `Reranked` entry is labelled with
+    `query.label`. Ties keep their earlier order.
 
     Raises:
         ValueError: The reranker returned a score count other than the texts', or a
@@ -725,14 +749,14 @@ def _rerank(
         TypeError: A score isn't a real number.
     """
     texts = [candidate.chunk.embedded_text for candidate in candidates]
-    scores = score_texts(query, texts, reranker=reranker)
+    scores = score_texts(query.text, texts, reranker=reranker)
 
     reranked = sorted(
         zip(scores, candidates, strict=True), key=lambda pair: pair[0], reverse=True
     )
 
     return [
-        candidate.followed_by(Reranked(rank=rank, score=score))
+        candidate.followed_by(Reranked(rank=rank, score=score, query=query.label))
         for rank, (score, candidate) in enumerate(reranked, start=1)
     ]
 
@@ -882,10 +906,13 @@ def _rewriters_used(stages: Iterable[Stage]) -> set[str]:
         match stage:
             case WithQuery(rewritten_by=rewriter):
                 rewriters.add(rewriter)
+            case Rerank(query_rewritten_by=rewriter):
+                if rewriter is not None:
+                    rewriters.add(rewriter)
             case Union(branches=branches):
                 for branch in branches:
                     rewriters.update(_rewriters_used(branch))
-            case Retrieve() | Merge() | Rerank() | Take():
+            case Retrieve() | Merge() | Take():
                 pass
             case _:
                 assert_never(stage)

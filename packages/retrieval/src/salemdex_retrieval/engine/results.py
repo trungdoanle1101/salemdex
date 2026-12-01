@@ -279,4 +279,10 @@ class Reranked(_TrailEntry):
     Attributes:
         rank: Its place among the candidates reranked.
         score: The reranker's score.
+        query: Which text the reranker judged against: the query as asked, or a
+            rewrite of it, by the rewriter's name. What was read, not what the
+            statement named: a rerank whose rewrite failed read the query as asked.
+            Never the text itself, so a trail can be logged.
     """
+
+    query: AsAsked | Rewritten

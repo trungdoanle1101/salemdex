@@ -274,7 +274,7 @@ def test_the_passage_keeps_its_chunk_and_trail() -> None:
     assert passage.chunk.text == "a.1.3"
     assert passage.trail == (
         Found(scan="lookup", query=AsAsked(), rank=1, score=1.0),
-        Reranked(rank=1, score=1.0),
+        Reranked(rank=1, score=1.0, query=AsAsked()),
     )
 
 

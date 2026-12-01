@@ -5,9 +5,15 @@ from collections.abc import Mapping, Sequence
 import pytest
 
 from salemdex_retrieval.engine.engine import Engine
-from salemdex_retrieval.engine.results import AsAsked, Found, Rewritten
+from salemdex_retrieval.engine.results import (
+    AsAsked,
+    Found,
+    Reranked,
+    Rewritten,
+    SearchResult,
+)
 from salemdex_retrieval.engine.sources import SearchableIndex
-from salemdex_retrieval.engine.stages import Retrieve, Rrf, Take, WithQuery
+from salemdex_retrieval.engine.stages import Rerank, Retrieve, Rrf, Take, WithQuery
 from salemdex_retrieval.engine.statements import Statement, search, union
 from salemdex_retrieval.engine.validity import AlwaysValid
 from salemdex_retrieval.errors import RewriteError, StatementError
@@ -27,6 +33,7 @@ from tests.engine.test_engine import (
 
 QUERY = "thủ tục cấp lại giấy phép"
 HYDE_TEXT = "Hồ sơ đề nghị cấp lại giấy phép gồm đơn và bản sao giấy phép cũ."
+CLARIFIED = "Thủ tục cấp lại giấy phép kinh doanh gồm những bước nào?"
 
 chunks = search("chunks")
 
@@ -102,6 +109,16 @@ def run(statement: Statement, *, engine: Engine) -> list[Found]:
     ]
 
 
+def reranked_entries(result: SearchResult) -> list[Reranked]:
+    """Return each passage's `Reranked` entries, in order."""
+    return [
+        entry
+        for passage in result.passages
+        for entry in passage.trail
+        if isinstance(entry, Reranked)
+    ]
+
+
 HYDE_BRANCH = chunks.with_query(rewritten_by="hyde").retrieve(DENSE)
 ASKED_BRANCH = chunks.retrieve(DENSE)
 
@@ -147,9 +164,158 @@ def test_a_rerank_after_a_rewrite_judges_against_the_query_as_asked() -> None:
         query_rewriters={"hyde": ScriptedRewriter()}, reranker=reranker
     )
 
-    run(HYDE_BRANCH.rerank("spy").take(), engine=engine)
+    result = engine.prepare(HYDE_BRANCH.rerank("spy").take()).execute(
+        QUERY, limit=5, where=PUBLIC
+    )
 
     assert reranker.queries == [QUERY]
+    assert {reranked.query for reranked in reranked_entries(result)} == {AsAsked()}
+
+
+# Reranking against a rewrite
+
+
+def test_a_rerank_judges_against_the_rewrite_it_names() -> None:
+    reranker = QuerySpyReranker()
+    engine = rewriting_engine(
+        query_rewriters={"clarify": ScriptedRewriter(CLARIFIED)}, reranker=reranker
+    )
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert reranker.queries == [CLARIFIED]
+    assert {entry.query for entry in reranked_entries(result)} == {
+        Rewritten(rewriter="clarify")
+    }
+
+
+def test_a_rerank_may_read_a_rewrite_no_branch_searches_with() -> None:
+    embedder = SpyEmbedder()
+    engine = rewriting_engine(
+        query_rewriters={"clarify": ScriptedRewriter(CLARIFIED)},
+        embedder=embedder,
+        reranker=QuerySpyReranker(),
+    )
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    # The scans searched with the query as asked; the rerank read the rewrite
+    assert embedder.calls == [("queries", [QUERY])]
+    assert result.rewrites == {"clarify": CLARIFIED}
+
+
+def test_a_rewrite_read_by_a_branch_and_a_rerank_runs_once() -> None:
+    rewriter = ScriptedRewriter(CLARIFIED)
+    engine = rewriting_engine(
+        query_rewriters={"clarify": rewriter}, reranker=QuerySpyReranker()
+    )
+    clarified = chunks.with_query(rewritten_by="clarify").retrieve(DENSE)
+    statement = (
+        union(ASKED_BRANCH, clarified)
+        .merge(Rrf())
+        .rerank("spy", query_rewritten_by="clarify")
+        .take()
+    )
+
+    engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert rewriter.queries == [QUERY]
+
+
+def test_a_rerank_whose_rewrite_failed_judges_against_the_query_as_asked() -> None:
+    reranker = QuerySpyReranker()
+    engine = rewriting_engine(
+        query_rewriters={"clarify": ScriptedRewriter(error=RewriteError("timed out"))},
+        reranker=reranker,
+    )
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert reranker.queries == [QUERY]
+    # The trail says what was read; failed_rewrites says why
+    assert {entry.query for entry in reranked_entries(result)} == {AsAsked()}
+    assert result.failed_rewrites == {"clarify"}
+
+
+def test_a_rerank_reading_a_rewriter_the_engine_didnt_register_is_refused() -> None:
+    engine = rewriting_engine(
+        query_rewriters={"hyde": ScriptedRewriter()}, reranker=QuerySpyReranker()
+    )
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
+
+    with pytest.raises(StatementError, match="'clarify'.*registered: 'hyde'"):
+        engine.prepare(statement)
+
+
+def test_a_rerank_cant_read_a_multi_query_rewriter() -> None:
+    # A cross-encoder judges one query against each passage
+    engine = rewriting_engine(
+        query_rewriters={},
+        multi_query_rewriters={"rewordings": ScriptedMultiRewriter()},
+        reranker=QuerySpyReranker(),
+    )
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="rewordings").take()
+
+    with pytest.raises(StatementError, match="'rewordings'"):
+        engine.prepare(statement)
+
+
+def test_a_rerank_inside_a_union_branch_is_checked_when_prepared() -> None:
+    engine = rewriting_engine(query_rewriters={}, reranker=QuerySpyReranker())
+    reranked = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify")
+    statement = union(reranked, chunks.retrieve(TITLE)).merge(Rrf()).take()
+
+    with pytest.raises(StatementError, match="'clarify'"):
+        engine.prepare(statement)
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_a_rerank_needs_a_rewriter_name_when_it_names_one(name: str) -> None:
+    with pytest.raises(ValueError, match="query_rewritten_by"):
+        ASKED_BRANCH.rerank("spy", query_rewritten_by=name)
+
+
+def test_a_reranks_rewriter_name_is_stripped() -> None:
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by=" clarify ")
+
+    assert statement.stages[-1] == Rerank(reranker="spy", query_rewritten_by="clarify")
+
+
+def test_a_rerank_without_a_rewrite_is_written_as_before() -> None:
+    assert str(ASKED_BRANCH.rerank("spy").take()) == (
+        "search('chunks').retrieve(scan('dense', depth=10)).rerank('spy').take()"
+    )
+
+
+def test_a_rerank_reading_a_rewrite_is_written_with_it() -> None:
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
+
+    assert str(statement) == (
+        "search('chunks').retrieve(scan('dense', depth=10))"
+        ".rerank('spy', query_rewritten_by='clarify').take()"
+    )
+
+
+def test_a_rerank_reading_a_rewrite_built_by_hand_prepares_as_the_steps_would() -> None:
+    engine = rewriting_engine(
+        query_rewriters={"clarify": ScriptedRewriter(CLARIFIED)},
+        reranker=QuerySpyReranker(),
+    )
+    by_hand = Statement(
+        index="chunks",
+        stages=(
+            Retrieve(scans=(DENSE,)),
+            Rerank(reranker="spy", query_rewritten_by="clarify"),
+            Take(),
+        ),
+    )
+
+    assert engine.prepare(by_hand).statement == (
+        ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
+    )
 
 
 # Running each rewriter once, and only those named
