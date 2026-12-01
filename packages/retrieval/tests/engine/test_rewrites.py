@@ -26,7 +26,7 @@ from tests.engine.test_engine import (
     B,
     Chunks,
     SpyEmbedder,
-    ids,
+    SpyValidity,
     scripted,
     vector_scan,
 )
@@ -354,14 +354,60 @@ def test_a_failed_rewrite_leaves_its_branch_empty_and_the_others_still_run() -> 
     assert {entry.query for entry in found} == {AsAsked()}
 
 
-def test_a_single_chain_whose_rewrite_fails_returns_no_passages() -> None:
-    engine = rewriting_engine(
-        query_rewriters={"hyde": ScriptedRewriter(error=RewriteError("timed out"))}
+HYDE = chunks.with_query(rewritten_by="hyde")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        pytest.param(HYDE.retrieve(DENSE).take(), id="one scan"),
+        pytest.param(HYDE.retrieve(DENSE).rerank("spy").take(), id="rerank"),
+        pytest.param(
+            HYDE.retrieve(DENSE).rerank("spy", query_rewritten_by="hyde").take(),
+            id="rerank against the failed rewrite",
+        ),
+        pytest.param(HYDE.retrieve(DENSE, TITLE).merge(Rrf()).take(), id="two scans"),
+        pytest.param(
+            union(HYDE.retrieve(DENSE), HYDE.retrieve(TITLE))
+            .merge(Rrf())
+            .rerank("spy")
+            .take(),
+            id="every branch on the rewrite",
+        ),
+    ],
+)
+def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
+    statement: Statement,
+) -> None:
+    embedder = SpyEmbedder()
+    reranker = QuerySpyReranker()
+    validity = SpyValidity()
+    index = scripted(dense=[A, B], title=[B])
+    engine = Engine(
+        validity=validity,
+        indexes={
+            "chunks": SearchableIndex(
+                index=index,
+                scans={
+                    "dense": vector_scan(embedder=embedder),
+                    "title": vector_scan(Chunks.title, embedder=embedder),
+                },
+            )
+        },
+        rerankers={"spy": reranker},
+        query_rewriters={"hyde": ScriptedRewriter(error=RewriteError("timed out"))},
     )
 
-    result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert ids(result.passages) == []
+    # Nothing to search with: an empty result, and no work spent on getting it
+    assert result.passages == ()
+    assert result.stretches == ()
+    assert result.failed_rewrites == {"hyde"}
+    assert embedder.calls == []
+    assert index.searches == []
+    assert validity.calls == []
+    assert reranker.queries == []
 
 
 def test_a_rewriter_error_other_than_a_rewrite_error_passes_through() -> None:

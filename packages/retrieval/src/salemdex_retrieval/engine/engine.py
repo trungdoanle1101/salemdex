@@ -348,8 +348,10 @@ class PreparedStatement:
         The inputs are checked before any model is called or any index is read. Each
         rewriter the statement names runs once, before the stages. One that fails
         (`RewriteError`) is skipped: the chains searching with its text find nothing,
-        and the rest of the statement runs, so a search never does worse than without
-        the rewrite.
+        and the rest of the statement runs, so a statement with a chain on the query
+        as asked never does worse than without the rewrite. A statement whose every
+        chain reads a failed rewrite returns no passages, with the rewrite in
+        `failed_rewrites`.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.

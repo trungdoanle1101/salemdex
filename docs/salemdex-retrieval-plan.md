@@ -702,9 +702,17 @@ union(
   one empty list per scan (a whole branch can come back empty, and the union simply
   has nothing from it), the branches on the query as asked still run, a rerank reading
   it falls back to the query as asked, and the result records that it failed, so a
-  search never does worse than without the rewrite. Why empty lists, not none: every
-  state keeps what it promises (`Candidates` is one list), so a single chain whose
-  rewrite failed returns no passages instead of breaking `merge`, `rerank` or `take`.
+  statement with a chain on the query as asked never does worse than without the
+  rewrite. Why empty lists, not none: every state keeps what it promises
+  (`Candidates` is one list), so a single chain whose rewrite failed returns no
+  passages instead of breaking `merge`, `rerank` or `take`.
+  - **A statement whose every chain reads a failed rewrite returns no passages**
+    (checked 2026-12-01), calling no embedder, reranker or validity check and reading
+    no index. Accepted: such a statement says to search with the rewrite only (an
+    experiment, e.g. HyDE alone), and silently searching with the query as asked
+    instead would make the result disagree with the statement and its trail.
+    `failed_rewrites` tells the app, which can retry or answer that search is
+    unavailable. A serving statement keeps a branch on the query as asked.
   - **A rewriter breaking its contract raises** (decided 2026-12-01): an empty text, or
     later no queries or two alike, is a `ValueError`, a text that isn't a `str` a
     `TypeError`. Why not fall back: an adapter that never works would only make every
