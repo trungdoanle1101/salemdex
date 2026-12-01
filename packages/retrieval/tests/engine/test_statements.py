@@ -299,7 +299,7 @@ def test_a_union_refuses_a_branch_that_isnt_candidates_or_lists(
 def test_a_union_refuses_two_identical_branches() -> None:
     dense = search("chunks").retrieve(DENSE)
 
-    with pytest.raises(ValueError, match="identical"):
+    with pytest.raises(StatementError, match="identical"):
         union(dense, search("chunks").retrieve(SPARSE), dense)
 
 

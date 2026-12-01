@@ -13,7 +13,7 @@ and it answers "why is this passage here?" stage by stage.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 
 from salemdex_retrieval.checks import check_positive_int
@@ -116,10 +116,19 @@ class SearchResult:
             each passage's chunk sits in exactly one stretch. Without a window, one
             stretch per passage, in rank order. How they're arranged:
             `engine.stretches.arrange_stretches`.
+        rewrites: The text each rewriter the statement names gave, by its name,
+            including one only a rerank read. The trail names a rewrite; its text is
+            only here. It is built from the asker's query and may quote it, so log
+            the names, not the texts.
+        failed_rewrites: The names of the rewriters that failed (`RewriteError`),
+            none of them in `rewrites`: the chains searching with their text found
+            nothing.
     """
 
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
+    rewrites: Mapping[str, str]
+    failed_rewrites: frozenset[str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -226,11 +235,31 @@ class Found(_TrailEntry):
 
     Attributes:
         scan: The scan's name, as given to `scan`.
+        query: Which text the scan searched with: the query as asked, or a rewrite
+            of it, by the rewriter's name. Never the text itself, so a trail can be
+            logged.
         rank: Its place in the scan's list.
         score: The index's score for the query, e.g. cosine similarity.
     """
 
     scan: str
+    query: AsAsked | Rewritten
+
+
+@dataclass(frozen=True)
+class AsAsked:
+    """The query as the person asked it, unchanged."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class Rewritten:
+    """A rewrite of the query, named by the rewriter that gave it.
+
+    Attributes:
+        rewriter: The name the rewriter is registered under, e.g. "hyde".
+    """
+
+    rewriter: str
 
 
 @dataclass(frozen=True, kw_only=True)

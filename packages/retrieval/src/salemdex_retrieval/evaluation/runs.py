@@ -22,7 +22,15 @@ from typing import assert_never
 
 from salemdex_retrieval.engine import PreparedStatement, Statement
 from salemdex_retrieval.engine.results import Trail
-from salemdex_retrieval.engine.stages import Merge, Rerank, Retrieve, Stage, Take, Union
+from salemdex_retrieval.engine.stages import (
+    Merge,
+    Rerank,
+    Retrieve,
+    Stage,
+    Take,
+    Union,
+    WithQuery,
+)
 from salemdex_retrieval.evaluation.questions import Question
 from salemdex_retrieval.filters import Filter
 
@@ -152,7 +160,7 @@ def _count_candidates(stages: Iterable[Stage]) -> int:
             case Retrieve(scans=scans):
                 # A merge's union can exceed any one depth, never their sum
                 count += sum(scan.depth for scan in scans)
-            case Merge() | Rerank() | Take():
+            case Merge() | Rerank() | Take() | WithQuery():
                 continue
             case Union(branches=branches):
                 for branch in branches:

@@ -18,6 +18,7 @@ from salemdex_retrieval.engine.stages import (
     Window,
     scan,
 )
+from salemdex_retrieval.errors import StatementError
 from salemdex_retrieval.schema import Many, One, Schema
 from salemdex_retrieval.vectors import Dense
 
@@ -226,7 +227,7 @@ def test_a_union_refuses_fewer_than_two_branches(
 def test_a_union_refuses_two_identical_branches_naming_both() -> None:
     # The same lists twice would count double in RRF
     with pytest.raises(
-        ValueError, match=r"branches\[0\] and branches\[2\] are identical"
+        StatementError, match=r"branches\[0\] and branches\[2\] are identical"
     ):
         Union(branches=(DENSE_BRANCH, SPARSE_BRANCH, DENSE_BRANCH))
 

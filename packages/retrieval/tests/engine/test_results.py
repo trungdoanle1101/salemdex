@@ -5,6 +5,7 @@ import pytest
 
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.engine.results import (
+    AsAsked,
     Candidate,
     Found,
     Fused,
@@ -16,7 +17,7 @@ TEXT = "Hồ sơ nộp trong thời hạn 15 ngày."
 CHUNK = Chunk(id=uuid.uuid4(), text=TEXT, field_values=[])
 BEFORE = Chunk(id=uuid.uuid4(), text="Trước.", field_values=[])
 AFTER = Chunk(id=uuid.uuid4(), text="Sau.", field_values=[])
-FOUND = Found(scan="dense", rank=3, score=0.81)
+FOUND = Found(scan="dense", query=AsAsked(), rank=3, score=0.81)
 
 
 # Trail entries
@@ -39,7 +40,8 @@ def test_a_found_entry_keeps_its_scan_rank_and_score() -> None:
     "build",
     [
         pytest.param(
-            lambda rank: Found(scan="dense", rank=rank, score=0.5), id="found"
+            lambda rank: Found(scan="dense", query=AsAsked(), rank=rank, score=0.5),
+            id="found",
         ),
         pytest.param(lambda rank: Fused(rank=rank, score=0.5), id="fused"),
         pytest.param(lambda rank: Reranked(rank=rank, score=0.5), id="reranked"),
@@ -78,7 +80,7 @@ def test_following_adds_the_entry_to_a_new_candidate() -> None:
 def test_a_candidate_scores_as_the_last_stage_scored_it() -> None:
     candidate = (
         Candidate(chunk=CHUNK, trail=(FOUND,))
-        .followed_by(Found(scan="sparse", rank=1, score=12.4))
+        .followed_by(Found(scan="sparse", query=AsAsked(), rank=1, score=12.4))
         .followed_by(Fused(rank=2, score=0.032))
     )
 

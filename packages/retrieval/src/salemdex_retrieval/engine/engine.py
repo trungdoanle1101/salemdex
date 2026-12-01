@@ -44,11 +44,13 @@ from salemdex_retrieval.checks import check_positive_int, to_stripped_str
 from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders import DenseBinding, SparseBinding, VectorBinding
 from salemdex_retrieval.engine.results import (
+    AsAsked,
     Candidate,
     Found,
     Fused,
     Passage,
     Reranked,
+    Rewritten,
     SearchResult,
 )
 from salemdex_retrieval.engine.sources import (
@@ -68,16 +70,21 @@ from salemdex_retrieval.engine.stages import (
     Take,
     Union,
     Window,
+    WithQuery,
 )
 from salemdex_retrieval.engine.statements import Statement, replay
 from salemdex_retrieval.engine.stretches import arrange_stretches
 from salemdex_retrieval.engine.validity import Validity
-from salemdex_retrieval.errors import StatementError
+from salemdex_retrieval.errors import RewriteError, StatementError
 from salemdex_retrieval.filters import Filter, and_, check_is_filter, or_
 from salemdex_retrieval.index import Index
 from salemdex_retrieval.index.protocol import check_filter_matches_schema
 from salemdex_retrieval.rerankers import Reranker
 from salemdex_retrieval.rerankers.protocol import score_texts
+from salemdex_retrieval.rewriters import (
+    MultiQueryRewriter,
+    QueryRewriter,
+)
 from salemdex_retrieval.vectors import Vector, VectorQuery
 
 # Every lookup hit's score: a chunk matches the parsed filter or it doesn't
@@ -86,7 +93,7 @@ _LOOKUP_SCORE = 1.0
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class Engine:
-    """A search engine: the indexes, rerankers and validity check statements run with.
+    """A search engine: the indexes, models and validity check statements run with.
 
     Built once, for the whole life of the app. It's frozen and keeps read-only copies
     of the mappings it's given, so nothing registered can change under a statement
@@ -102,6 +109,7 @@ class Engine:
                 ),
             },
             rerankers={"bge": reranker},
+            query_rewriters={"hyde": hyde},
         )
 
     Args:
@@ -109,21 +117,37 @@ class Engine:
         indexes: What each index name a statement may use stands for: the index,
             with the scans a statement may run on it.
         rerankers: The reranker each name a statement may use stands for.
+        query_rewriters: The rewriter giving one text each name a statement may use
+            stands for (`with_query`); none by default.
+        multi_query_rewriters: The rewriter giving several queries each name a
+            statement may use stands for; none by default. Kept apart from
+            `query_rewriters` so a rewriter's kind is the one it was registered as,
+            and a statement reading the wrong kind is refused when prepared.
     """
 
     validity: InitVar[Validity]
     indexes: InitVar[Mapping[str, SearchableIndex]]
     rerankers: InitVar[Mapping[str, Reranker]]
+    query_rewriters: InitVar[Mapping[str, QueryRewriter]] = MappingProxyType({})
+    multi_query_rewriters: InitVar[Mapping[str, MultiQueryRewriter]] = MappingProxyType(
+        {}
+    )
 
     _validity: Validity = field(init=False, repr=False)
     _indexes: Mapping[str, SearchableIndex] = field(init=False, repr=False)
     _rerankers: Mapping[str, Reranker] = field(init=False, repr=False)
+    _query_rewriters: Mapping[str, QueryRewriter] = field(init=False, repr=False)
+    _multi_query_rewriters: Mapping[str, MultiQueryRewriter] = field(
+        init=False, repr=False
+    )
 
     def __post_init__(
         self,
         validity: Validity,
         indexes: Mapping[str, SearchableIndex],
         rerankers: Mapping[str, Reranker],
+        query_rewriters: Mapping[str, QueryRewriter],
+        multi_query_rewriters: Mapping[str, MultiQueryRewriter],
     ) -> None:
         """Check the registered names, and keep read-only copies of what's registered.
 
@@ -132,23 +156,42 @@ class Engine:
 
         Raises:
             TypeError: A name isn't a `str`.
-            ValueError: A name is empty, or has whitespace at either end.
+            ValueError: A name is empty, or has whitespace at either end; or a
+                rewriter's name is registered as both kinds, since a result and a
+                trail name a rewrite by its name alone.
         """
-        for name in indexes:
-            if name != to_stripped_str(name, name="index's name"):
-                raise ValueError(
-                    f"index's name must be stripped and not empty, got {name!r}"
-                )
+        to_check = (
+            ("index", indexes),
+            ("reranker", rerankers),
+            ("query rewriter", query_rewriters),
+            ("multi-query rewriter", multi_query_rewriters),
+        )
+        for key, registered in to_check:
+            for name in registered:
+                if name != to_stripped_str(name, name=f"{key}'s name"):
+                    raise ValueError(
+                        f"{key}'s name must be stripped and not empty, got {name!r}"
+                    )
 
-        for name in rerankers:
-            if name != to_stripped_str(name, name="reranker's name"):
-                raise ValueError(
-                    f"reranker's name must be stripped and not empty, got {name!r}"
-                )
+        registered_both = query_rewriters.keys() & multi_query_rewriters.keys()
+        if registered_both:
+            names = _names(registered_both)
+            raise ValueError(
+                f"rewriters {names} are registered both as "
+                "a query rewriter and a multi-query rewriter"
+            )
 
         object.__setattr__(self, "_validity", validity)
         object.__setattr__(self, "_indexes", MappingProxyType(dict(indexes)))
         object.__setattr__(self, "_rerankers", MappingProxyType(dict(rerankers)))
+        object.__setattr__(
+            self, "_query_rewriters", MappingProxyType(dict(query_rewriters))
+        )
+        object.__setattr__(
+            self,
+            "_multi_query_rewriters",
+            MappingProxyType(dict(multi_query_rewriters)),
+        )
 
     def prepare(self, statement: Statement) -> PreparedStatement:
         """Return `statement` checked against this engine, ready to run for any query.
@@ -167,7 +210,8 @@ class Engine:
         Raises:
             StatementError: The stages come in an order the steps don't allow; the
                 index isn't registered, a scan isn't registered on it, or a reranker
-                isn't registered; or two scans of a retrieve search one vector.
+                or a query rewriter isn't registered; or two scans of a retrieve
+                search one vector.
             SchemaMismatchError: A window's field isn't one of the index's schema.
             ValueError: The index's name is empty, or a stage's settings are wrong
                 (see `replay`).
@@ -185,7 +229,9 @@ class Engine:
                 searchable_index=self._indexes[statement.index],
                 index_name=statement.index,
             )
-        return PreparedStatement._create(statement, engine=self)
+        return PreparedStatement._create(
+            statement, engine=self, rewriters_used=_rewriters_used(statement.stages)
+        )
 
     def _check_stage(
         self, stage: Stage, *, searchable_index: SearchableIndex, index_name: str
@@ -198,6 +244,12 @@ class Engine:
             SchemaMismatchError: A window's field isn't one of the index's schema.
         """
         match stage:
+            case WithQuery(rewritten_by=rewriter):
+                if rewriter not in self._query_rewriters:
+                    raise StatementError(
+                        f"query rewriter {rewriter!r} was not registered in the engine; "
+                        f"registered: {_names(self._query_rewriters)}"
+                    )
             case Retrieve(scans=scans):
                 seen_vectors: set[Vector] = set()
                 for scan in scans:
@@ -265,9 +317,10 @@ class PreparedStatement:
         statement: The statement it runs, as replayed when it was prepared.
     """
 
-    __slots__ = ("_engine", "_statement")
+    __slots__ = ("_engine", "_rewriters_used", "_statement")
 
     _statement: Statement
+    _rewriters_used: frozenset[str]
     _engine: Engine
 
     def __init__(self) -> None:
@@ -287,7 +340,11 @@ class PreparedStatement:
     def execute(self, query: str, *, limit: int, where: Filter) -> SearchResult:
         """Run the statement for `query`, and return its best passages, arranged too.
 
-        The inputs are checked before any model is called or any index is read.
+        The inputs are checked before any model is called or any index is read. Each
+        rewriter the statement names runs once, before the stages. One that fails
+        (`RewriteError`) is skipped: the chains searching with its text find nothing,
+        and the rest of the statement runs, so a search never does worse than without
+        the rewrite.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
@@ -303,11 +360,14 @@ class PreparedStatement:
 
         Raises:
             TypeError: `query` isn't a `str`, `where` isn't a filter, a score or
-                a vector number isn't a real number, or a lookup's parser returned
-                something other than a filter or `None`.
+                a vector number isn't a real number, a lookup's parser returned
+                something other than a filter or `None`, or a rewriter returned
+                something other than a `str`.
             ValueError: `query` is empty or only whitespace, or `limit` isn't a
                 positive `int`; or an embedder or a reranker returned the wrong number
-                of rows or scores, or a number that doesn't fit.
+                of rows or scores, or a number that doesn't fit; or a rewriter
+                returned an empty text. A rewriter's errors other than
+                `RewriteError` pass through.
             SchemaMismatchError: `where` uses a field that isn't in the schema of the
                 statement's index, or a lookup's parsed filter does. An error from a
                 lookup's parser passes through.
@@ -317,7 +377,13 @@ class PreparedStatement:
         self._check_filter(where)
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
-        [candidates] = self._execute_stages(stages, query=query, where=where)
+        rewrites = self._rewrite(query)
+        [candidates] = self._execute_stages(
+            stages,
+            query=query,
+            rewrites=rewrites,
+            where=where,
+        )
         match last:
             case Take(window=window):
                 passages = _take(
@@ -331,17 +397,43 @@ class PreparedStatement:
                 return SearchResult(
                     passages=tuple(passages),
                     stretches=arrange_stretches(passages, window=window),
+                    rewrites=MappingProxyType(
+                        {
+                            rewriter: rewritten_query
+                            for rewriter, rewritten_query in rewrites.items()
+                            if rewritten_query is not None
+                        }
+                    ),
+                    failed_rewrites=frozenset(
+                        {
+                            rewriter
+                            for rewriter, rewritten_query in rewrites.items()
+                            if rewritten_query is None
+                        }
+                    ),
                 )
             case _:
                 raise AssertionError("replay guarantees a Take ends every statement")
 
     def _execute_stages(
-        self, stages: Iterable[Stage], *, query: str, where: Filter
+        self,
+        stages: Iterable[Stage],
+        *,
+        query: str,
+        rewrites: Mapping[str, str | None],
+        where: Filter,
     ) -> list[list[Candidate]]:
         """Return the candidate lists `stages` leave, a union's branches' side by side.
 
         Each retrieve gates its own chunks, inside a branch too, so no stage after it
-        spends work on a stale one.
+        spends work on a stale one. Each call runs one chain, which starts on the query
+        as asked; a union's branches each get their own call.
+
+        Args:
+            stages: The chain's stages, without the final `Take`.
+            query: The query as asked; reranks judge against it.
+            rewrites: Each named rewriter's text, or `None` if its rewrite failed.
+            where: The run's filter, applied inside every read of the index.
 
         Raises:
             ValueError: An embedder or a reranker returned the wrong number of rows or
@@ -350,25 +442,39 @@ class PreparedStatement:
         lists: list[list[Candidate]] = []
         # Every branch searches the statement's index: `union()` refuses others
         searchable_index = self._engine._indexes[self.statement.index]
+
+        # the text this chain's retrieves search with, and its label for Found;
+        # None once its rewrite failed
+        searched: _SearchedText | None = _SearchedText(text=query, label=AsAsked())
         for stage in stages:
             match stage:
-                case Retrieve(scans=scans):
-                    lists = _retrieve(
-                        query,
-                        scans,
-                        where=where,
-                        searchable_index=searchable_index,
-                        validity=self._engine._validity,
+                case WithQuery(rewritten_by=name):
+                    text = rewrites[name]
+                    searched = (
+                        None
+                        if text is None
+                        else _SearchedText(text=text, label=Rewritten(rewriter=name))
                     )
+                case Retrieve(scans=scans):
+                    if searched is None:
+                        # the rewrite failed: one empty list per scan keeps the chain's shape
+                        lists = [[] for _ in scans]
+                    else:
+                        lists = _retrieve(
+                            searched,
+                            scans,
+                            where=where,
+                            searchable_index=searchable_index,
+                            validity=self._engine._validity,
+                        )
                 case Union(branches=branches):
                     lists = [
                         candidates
                         for branch in branches
                         for candidates in self._execute_stages(
-                            branch, query=query, where=where
+                            branch, query=query, rewrites=rewrites, where=where
                         )
                     ]
-
                 case Merge(fusion=fusion):
                     lists = [_fuse(lists, fusion=fusion)]
                 case Rerank(reranker=name):
@@ -386,6 +492,25 @@ class PreparedStatement:
                     assert_never(stage)
         return lists
 
+    def _rewrite(self, query: str) -> Mapping[str, str | None]:
+        """Return each rewriter the statement names with its text; `None` if it failed.
+
+        Raises:
+            TypeError: A rewriter returned something other than a `str`.
+            ValueError: A rewriter returned an empty text, breaking its contract.
+        """
+        result: dict[str, str | None] = {}
+        for name in self._rewriters_used:
+            rewriter = self._engine._query_rewriters[name]
+            try:
+                rewritten = to_stripped_str(
+                    rewriter.rewrite(query), name=f"the text of query rewriter {name!r}"
+                )
+                result[name] = rewritten
+            except RewriteError:
+                result[name] = None
+        return result
+
     def _check_filter(self, where: Filter) -> None:
         """Check that `where` is a filter fitting the statement's index.
 
@@ -398,11 +523,14 @@ class PreparedStatement:
         check_filter_matches_schema(where, schema=schema)
 
     @classmethod
-    def _create(cls, statement: Statement, *, engine: Engine) -> PreparedStatement:
+    def _create(
+        cls, statement: Statement, *, engine: Engine, rewriters_used: AbstractSet[str]
+    ) -> PreparedStatement:
         """Return `statement` prepared for `engine`; only `Engine.prepare` calls it."""
         # `__new__` skips `__init__`, which refuses every other caller
         prepared = cls.__new__(cls)
         object.__setattr__(prepared, "_statement", statement)
+        object.__setattr__(prepared, "_rewriters_used", frozenset(rewriters_used))
         object.__setattr__(prepared, "_engine", engine)
         return prepared
 
@@ -415,8 +543,16 @@ class PreparedStatement:
         raise AttributeError(f"a PreparedStatement can't be changed ({name})")
 
 
+@dataclass(frozen=True, kw_only=True)
+class _SearchedText:
+    """The text a chain's retrieves search with, and its label for `Found`."""
+
+    text: str
+    label: AsAsked | Rewritten
+
+
 def _retrieve(
-    query: str,
+    searched: _SearchedText,
     scans: Sequence[Scan],
     *,
     where: Filter,
@@ -425,10 +561,11 @@ def _retrieve(
 ) -> list[list[Candidate]]:
     """Return one ranked list of valid candidates per scan, each found by it.
 
-    Every scan reads the index with the `where` filter; the chunks of all lists are
-    checked in one call, then each list keeps its valid ones. A candidate's `Found`
-    rank is its place in what the scan returned, so a dropped chunk doesn't move the
-    others up.
+    Every scan searches with `searched.text`, labelling its `Found` entries with
+    `searched.label`, and reads the index with the `where` filter; the chunks of all
+    lists are checked in one call, then each list keeps its valid ones. A candidate's
+    `Found` rank is its place in what the scan returned, so a dropped chunk doesn't
+    move the others up.
 
     Raises:
         ValueError: An embedder returned other than one row for the query.
@@ -437,7 +574,7 @@ def _retrieve(
         (
             scan.name,
             _search(
-                query,
+                searched.text,
                 scan,
                 where=where,
                 index=searchable_index.index,
@@ -454,7 +591,14 @@ def _retrieve(
         [
             Candidate(
                 chunk=hit.chunk,
-                trail=(Found(scan=scan_name, rank=rank, score=hit.score),),
+                trail=(
+                    Found(
+                        scan=scan_name,
+                        rank=rank,
+                        score=hit.score,
+                        query=searched.label,
+                    ),
+                ),
             )
             for rank, hit in enumerate(hits, start=1)
             if hit.chunk.id in valid_ids
@@ -729,3 +873,20 @@ def _check_one_row(rows: Sized, *, vector: Vector) -> None:
 def _names(registered: Iterable[str]) -> str:
     """Return the names `registered`, quoted and sorted, for a message; "none" if none."""
     return ", ".join(repr(name) for name in sorted(registered)) or "none"
+
+
+def _rewriters_used(stages: Iterable[Stage]) -> set[str]:
+    """Return the names of the rewriters `stages` read."""
+    rewriters: set[str] = set()
+    for stage in stages:
+        match stage:
+            case WithQuery(rewritten_by=rewriter):
+                rewriters.add(rewriter)
+            case Union(branches=branches):
+                for branch in branches:
+                    rewriters.update(_rewriters_used(branch))
+            case Retrieve() | Merge() | Rerank() | Take():
+                pass
+            case _:
+                assert_never(stage)
+    return rewriters

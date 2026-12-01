@@ -36,6 +36,7 @@ from salemdex_retrieval.engine import (
     SearchResult,
     Validity,
 )
+from salemdex_retrieval.engine.results import AsAsked
 from salemdex_retrieval.errors import SchemaMismatchError
 from salemdex_retrieval.filters import Filter, and_, not_, or_
 from salemdex_retrieval.index.in_memory import InMemoryIndex
@@ -272,7 +273,7 @@ def test_the_passage_keeps_its_chunk_and_trail() -> None:
 
     assert passage.chunk.text == "a.1.3"
     assert passage.trail == (
-        Found(scan="lookup", rank=1, score=1.0),
+        Found(scan="lookup", query=AsAsked(), rank=1, score=1.0),
         Reranked(rank=1, score=1.0),
     )
 

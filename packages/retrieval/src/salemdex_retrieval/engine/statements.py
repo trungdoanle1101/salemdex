@@ -46,6 +46,7 @@ from salemdex_retrieval.engine.stages import (
     Take,
     Union,
     Window,
+    WithQuery,
 )
 from salemdex_retrieval.errors import StatementError
 
@@ -81,7 +82,7 @@ class _State:
         """
         return _written_as_chain(self.stages, index=self.index)
 
-    def _add[S: _State](self, stage: Stage, *, becomes: type[S]) -> S:
+    def _add_stage[S: _State](self, stage: Stage, *, becomes: type[S]) -> S:
         """Return this statement with `stage` added, as the state `becomes`."""
         return becomes(index=self.index, stages=(*self.stages, stage))
 
@@ -109,8 +110,8 @@ def search(index: str) -> Query:
 class Query(_State):
     """A statement where exactly one query flows, with nothing retrieved yet.
 
-    One query is what makes a single scan give a single list. Query transforms
-    (rewrite, split into several queries) will start from this state too.
+    One query is what makes a single scan give a single list. It is the query as asked,
+    or the text one rewriter gives for it (`with_query`).
     """
 
     @overload
@@ -138,8 +139,50 @@ class Query(_State):
         """
         stage = Retrieve(scans=scans)
         if len(scans) == 1:
-            return self._add(stage, becomes=Candidates)
-        return self._add(stage, becomes=CandidateLists)
+            return self._add_stage(stage, becomes=Candidates)
+        return self._add_stage(stage, becomes=CandidateLists)
+
+    def with_query(self, *, rewritten_by: str) -> Query:
+        """Return the statement with its retrieves searching with a rewritten query.
+
+        "With" as in a copy with one thing changed (`Path.with_name`): the chain's
+        scans read the text the rewriter registered as `rewritten_by` gives, instead
+        of the query as asked. A chain without this step reads the query as asked.
+        A rerank later in the chain still judges against the query as asked: name
+        the rewrite on the rerank for that. The rewriter runs once per search, however
+        many branches name it; if it fails, this chain finds nothing, and a union's
+        other branches still run.
+
+        Args:
+            rewritten_by: The name a rewriter giving one text is registered under,
+                e.g. "hyde"; stripped of whitespace at either end.
+
+        Returns:
+            The statement, its chain now reading the rewrite.
+
+        Raises:
+            StatementError: The chain already chose its text: one rewrite per chain.
+            TypeError: `rewritten_by` isn't a `str`.
+            ValueError: `rewritten_by` is empty or only whitespace.
+
+        Example:
+            chunks = search("chunks")
+            asked = chunks.retrieve(scan("dense", depth=50))
+            hyde = chunks.with_query(rewritten_by="hyde").retrieve(
+                scan("dense", depth=50)
+            )
+            statement = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
+        """
+        # Only a text chosen before can come before it: nothing else stays a Query
+        if self.stages:
+            raise StatementError(
+                "this chain already searches with a rewrite; "
+                "to search with another, add a branch with union(...)"
+            )
+        return self._add_stage(
+            WithQuery(rewritten_by=to_stripped_str(rewritten_by, name="rewritten_by")),
+            becomes=Query,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -158,7 +201,7 @@ class CandidateLists(_State):
         Returns:
             The statement with one ranked list of candidates.
         """
-        return self._add(Merge(fusion=fusion), becomes=Candidates)
+        return self._add_stage(Merge(fusion=fusion), becomes=Candidates)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -179,7 +222,7 @@ class Candidates(_State):
             TypeError: `reranker` isn't a `str`.
             ValueError: `reranker` is empty or only whitespace.
         """
-        return self._add(Rerank(reranker=reranker), becomes=Candidates)
+        return self._add_stage(Rerank(reranker=reranker), becomes=Candidates)
 
     def take(self, *, window: Window | None = None) -> Statement:
         """Return the complete statement, ending in a stage keeping the best candidates.
@@ -193,7 +236,7 @@ class Candidates(_State):
         Returns:
             The complete statement, ready to be prepared.
         """
-        return self._add(Take(window=window), becomes=Statement)
+        return self._add_stage(Take(window=window), becomes=Statement)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -231,8 +274,8 @@ def union(
     Raises:
         TypeError: A branch is neither `Candidates` nor `CandidateLists` (a
             `Statement` can't be one: `take` ends a statement).
-        ValueError: The branches search different indexes, or two are identical
-            (see `Union`).
+        StatementError: The branches search different indexes, or two are
+            identical (see `Union`).
 
     Example:
         chunks = search("chunks")
@@ -247,7 +290,7 @@ def union(
                 "arguments to union() must be of type Candidates or CandidateLists"
             )
         if branch.index != first.index:
-            raise ValueError(
+            raise StatementError(
                 "all statement branches inside union() must use the same index: "
                 f"branches[0] uses {first.index!r}, while branches[{position}] uses {branch.index!r}"
             )
@@ -308,6 +351,8 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
     state, rest = _replay_start(stages, index=index, at=f"{at}[0]")
     for position, stage in rest:
         match state, stage:
+            case Query(), WithQuery(rewritten_by=name):
+                state = state.with_query(rewritten_by=name)
             case Query(), Retrieve(scans=scans):
                 state = state.retrieve(*scans)
             case CandidateLists(), Merge(fusion=fusion):
@@ -381,6 +426,8 @@ def _written_as_step(stage: object) -> str:
     # `object`, not `Stage`: a statement built by hand may hold anything until it's
     # replayed, and printing it must never fail
     match stage:
+        case WithQuery(rewritten_by=name):
+            return f".with_query(rewritten_by={name!r})"
         case Retrieve(scans=scans):
             written = ", ".join(f"scan({s.name!r}, depth={s.depth})" for s in scans)
             return f".retrieve({written})"

@@ -8,7 +8,7 @@ from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
-from salemdex_retrieval.engine.results import Found
+from salemdex_retrieval.engine.results import AsAsked, Found
 from salemdex_retrieval.engine.sources import SearchableIndex, VectorScan
 from salemdex_retrieval.engine.stages import scan
 from salemdex_retrieval.engine.statements import search
@@ -346,7 +346,7 @@ def run_of(
                 ReturnedPassage(
                     chunk_id=chunk_id,
                     window_chunk_ids=tuple(windows.get(chunk_id, (chunk_id,))),
-                    trail=(Found(scan="body", rank=rank, score=0.5),),
+                    trail=(Found(scan="body", query=AsAsked(), rank=rank, score=0.5),),
                 )
                 for rank, chunk_id in enumerate(chunk_ids, start=1)
             )

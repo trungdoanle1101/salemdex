@@ -8,7 +8,7 @@ appear in tests.
 import uuid
 from collections.abc import Sequence
 
-from salemdex_retrieval.engine.results import Found
+from salemdex_retrieval.engine.results import AsAsked, Found
 from salemdex_retrieval.engine.stages import scan
 from salemdex_retrieval.engine.statements import search
 from salemdex_retrieval.evaluation.judges.protocol import Grade, Judgment
@@ -138,7 +138,7 @@ def passage_of(
         returned=ReturnedPassage(
             chunk_id=ranked_chunk_id,
             window_chunk_ids=tuple(judgment.chunk_id for judgment in window_judgments),
-            trail=(Found(scan="body", rank=rank, score=0.5),),
+            trail=(Found(scan="body", query=AsAsked(), rank=rank, score=0.5),),
         ),
         window_judgments=tuple(window_judgments),
     )

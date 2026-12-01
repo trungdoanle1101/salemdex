@@ -12,10 +12,12 @@ a statement, so none runs without being prepared.
 
 from salemdex_retrieval.engine.engine import PreparedStatement
 from salemdex_retrieval.engine.results import (
+    AsAsked,
     Found,
     Fused,
     Passage,
     Reranked,
+    Rewritten,
     SearchResult,
     Stretch,
     TrailEntry,
@@ -27,11 +29,13 @@ from salemdex_retrieval.engine.validity import AlwaysValid, Validity
 
 __all__ = [
     "AlwaysValid",
+    "AsAsked",
     "Found",
     "Fused",
     "Passage",
     "PreparedStatement",
     "Reranked",
+    "Rewritten",
     "SearchResult",
     "SearchableIndex",
     "Statement",

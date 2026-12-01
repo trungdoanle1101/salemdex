@@ -20,14 +20,32 @@ from typing import Any
 
 from salemdex_retrieval.checks import check_positive_int, to_stripped_str
 from salemdex_retrieval.chunks import Chunk
+from salemdex_retrieval.errors import StatementError
 from salemdex_retrieval.schema import Field, One
 
 # Every kind of stage. A closed union: the engine's `match` over it ends in
 # `assert_never`, so mypy points at every place that hasn't learned a new kind.
-type Stage = Retrieve | Merge | Rerank | Take | Union
+type Stage = WithQuery | Retrieve | Merge | Rerank | Take | Union
 
 # Every way of fusing ranked lists, closed like `Stage`.
 type Fusion = Rrf
+
+
+@dataclass(frozen=True, kw_only=True)
+class WithQuery:
+    """A stage choosing the text its chain's retrieves search with: a rewrite's.
+
+    It finds nothing itself. The retrieves after it, in its chain only, search with the
+    text the rewriter gave instead of the query as asked; a rerank still judges against
+    the query as asked. If the rewrite fails, those retrieves find nothing. That the
+    rewriter is registered, and gives one text, is checked when the statement is
+    prepared.
+
+    Attributes:
+        rewritten_by: The name the rewriter is registered under, e.g. "hyde".
+    """
+
+    rewritten_by: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -351,8 +369,9 @@ class Union:
         """Check the branches: at least two, each a tuple, no two identical.
 
         Raises:
-            ValueError: There are fewer than two branches, or two are identical: the
-                same lists twice would count double in RRF.
+            StatementError: Two branches are identical: the same lists twice would
+                count double in RRF.
+            ValueError: There are fewer than two branches.
             TypeError: A branch isn't a `tuple`.
         """
         if len(self.branches) < 2:
@@ -366,7 +385,7 @@ class Union:
                     "expected a tuple[Stage, ...]"
                 )
             if branch in seen:
-                raise ValueError(
+                raise StatementError(
                     f"branches[{seen[branch]}] and branches[{position}] are identical; "
                     "the same lists twice would count double in RRF"
                 )

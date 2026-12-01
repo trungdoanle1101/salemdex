@@ -133,7 +133,13 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `.with_query(rewritten_by=…)`, `.with_queries(…)` and
   `rerank(…, query_rewritten_by=…)`. Build order: `union` over chains on the question
   as asked, then rewriters (tested with a fake), then the LLM protocol under them
-  (section 11), then evaluation.
+  (section 11), then evaluation. **Built** (2026-12-01): `union`; the two rewriter
+  protocols (`QueryRewriter`, `MultiQueryRewriter`); `with_query`, from statement to
+  result: the `WithQuery` stage, `Engine(query_rewriters=…, multi_query_rewriters=…)`,
+  each named rewriter run once per search, `Found.query`, and `SearchResult.rewrites`
+  and `failed_rewrites`. Tested in `tests/engine/test_rewrites.py`. Next:
+  `rerank(…, query_rewritten_by=…)`, then `with_queries` (with `multi_rewrites` on
+  the result).
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
   it (expand, migrate, contract; section 10, "Migration"). Nothing else in the framework
   imports `document_processor.retrieval` or `integrations.{huggingface,qdrant}`: only the
@@ -537,14 +543,25 @@ union(
 ```
 
 - **A rewrite is registered by role, and named by statements,** as a reranker is:
-  `Engine(…, rewriters={"hyde": …, "clarify": …})`, with an empty default so every
-  `Engine(…)` call written before keeps working. The prompts are the app's, in its
-  language; the framework knows a question in, texts out.
+  `Engine(…, query_rewriters={"hyde": …}, multi_query_rewriters={"rewordings": …})`,
+  each with an empty default so every `Engine(…)` call written before keeps working.
+  The prompts are the app's, in its language; the framework knows a question in, texts
+  out.
+  - **Two mappings, one per protocol** (decided 2026-12-01): a rewriter's kind is the
+    one it was registered as, and `prepare` refuses a statement reading the wrong kind.
+    Why not one mapping told apart by `isinstance`: a runtime-checkable protocol checks
+    only that a method's name exists, one adapter may offer both methods, and mypy
+    couldn't check a registration.
+  - **One namespace across both:** the engine refuses a name registered as both kinds.
+    Why: the result and the trail name a rewrite by its name alone.
 - **Each rewriter runs at most once per `execute`,** however many branches and reranks
   name it: the run computes the texts of every rewriter the statement names, and every
   stage reads them from there, beside the question as asked. Why: several branches
   naming `"clarify"` share one LLM call and one text, and the result has one text per
   name to report. A text first needed at a rerank can be computed while the scans run.
+  `prepare` collects the names, walking union branches, and the prepared statement
+  keeps them: they depend on the statement only, never on the query, and a rewriter
+  registered but not named never runs.
 - **A branch is an ordinary chain:** any chain ending in `Candidates` or `CandidateLists`,
   started by `search(…)`, with any stage a chain may have (merge, rerank). A branch alone
   is a statement; a union can be a branch of another union, its lists joining the outer
@@ -565,11 +582,17 @@ union(
   - It can return `Query`, the same state, because `union` is not a method: nothing
     meaningless (`.with_query(…).union(…)`) can follow it.
   - One text per chain: a second `with_query` (or a `with_queries` after it) is
-    refused when the chain is built, since `self.stages` shows a text was chosen. Why:
-    "HyDE on the clarified text" is a possible meaning, but `query_rewritten_by=`
-    would then be ambiguous. Allowed later if a use appears.
-  - Inside, the text is a closed union, `AsAsked | Rewritten(name)`, which `Found`
-    records for every candidate.
+    refused when the chain is built (`StatementError`: a wrong order, not a wrong
+    value), since `self.stages` shows a text was chosen. Why: two meanings, and both
+    break something. "The last one wins" leaves a step that still calls its LLM and
+    is logged but does nothing; "HyDE on the clarified text" gives one name two texts
+    in a run, so the result, the trail and `query_rewritten_by=` would be ambiguous.
+    Refusing can be lifted later without changing a working statement; allowing can't
+    be narrowed.
+  - It adds a stage, `WithQuery(rewritten_by)`, which finds nothing itself: everything a
+    step says must be in `stages`, or `replay`, `str()` and `prepare` can't see it.
+  - Inside, the text is a closed union, `AsAsked | Rewritten(rewriter)`, which `Found`
+    records for every candidate as `Found.query` (settled 2026-12-01).
   - `rewritten_by` names what was done to the question; `rewrite=` would read as an
     action ("rewrite into hyde").
   - `with_` also reads as SQL's `WITH`: a branch is close to a common table expression.
@@ -595,7 +618,7 @@ union(
   - **At least two branches:** a union of one reads wrong, and one branch is a statement
     on its own.
   - **One index:** `union` refuses branches searching different indexes when it's built
-    (`ValueError`), and its result carries that index. Why: four things assume one.
+    (`StatementError`, like identical branches: the statement is wrong as a whole), and its result carries that index. Why: four things assume one.
     `merge` keys candidates by chunk id, unique only within an index (two indexes chunked
     differently give the same `uuid5(document_id, "version:position")` to different
     texts, and RRF would fuse them, keeping one text and both scores); `take`'s window
@@ -642,6 +665,14 @@ union(
   `SearchResult` beside the question as asked, including a text only a rerank read. The
   trail holds names, ranks and scores so it can always be logged: `Found` records which
   text found a candidate, and the rerank's entry which question it read.
+  - Built as `rewrites` (name → text), `failed_rewrites` (names, of either kind) and,
+    with `with_queries`, `multi_rewrites` (name → texts). A failed name is in no
+    mapping. Why apart: a reader of the texts gets a plain `str`; a reader of the
+    failures (logging, counting) gets one set whatever the kind, which one namespace
+    allows. The cost: "each name in exactly one of them" holds by construction (all are
+    built from one value per run) and by a test, not by type.
+  - The texts come from the asker's query and may quote it: log the names, not the
+    texts.
 - **Each retrieve gates its own chunks, inside a branch as anywhere** ("The guarantee
   slots"), so no chunk reaches a rerank ungated. A union of three branches makes three
   validity calls, small indexed reads beside seconds of models. Why not one call per
@@ -667,12 +698,19 @@ union(
   adapters raise it for the failures a search should survive (a timeout, output that
   doesn't parse, too few texts, a prompt longer than the model's window), with the
   model's error chained; any other error is a bug and passes
-  through. The engine then goes on without the rewrite: the chains reading it give no
-  lists (a whole branch can come back empty, and the union simply has fewer), the
-  branches on the query as asked still run, a rerank reading it falls back to the query
-  as asked, and the result records that it failed, so a search never does worse than
-  without the rewrite. Still open: the name of `Found`'s new field, and the name of
-  `with_queries`' state.
+  through. The engine then goes on without the rewrite: the retrieves reading it give
+  one empty list per scan (a whole branch can come back empty, and the union simply
+  has nothing from it), the branches on the query as asked still run, a rerank reading
+  it falls back to the query as asked, and the result records that it failed, so a
+  search never does worse than without the rewrite. Why empty lists, not none: every
+  state keeps what it promises (`Candidates` is one list), so a single chain whose
+  rewrite failed returns no passages instead of breaking `merge`, `rerank` or `take`.
+  - **A rewriter breaking its contract raises** (decided 2026-12-01): an empty text, or
+    later no queries or two alike, is a `ValueError`, a text that isn't a `str` a
+    `TypeError`. Why not fall back: an adapter that never works would only make every
+    search fall back, unnoticed. The adapter should turn its model's empty output into
+    `RewriteError` itself; the engine's check is the backstop.
+  - Still open: the name of `with_queries`' state.
 
 ### Candidates: what flows between stages
 

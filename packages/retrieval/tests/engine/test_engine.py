@@ -15,7 +15,7 @@ from salemdex_retrieval.embedders.protocol import (
     embed_chunks,
 )
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
-from salemdex_retrieval.engine.results import Found, Fused, Passage, Reranked
+from salemdex_retrieval.engine.results import AsAsked, Found, Fused, Passage, Reranked
 from salemdex_retrieval.engine.sources import (
     RegisteredScan,
     SearchableIndex,
@@ -665,9 +665,9 @@ def test_one_scan_gives_its_hits_in_order_each_found_by_it() -> None:
 
     assert ids(passages) == [A.id, B.id, C.id]
     assert [passage.trail for passage in passages] == [
-        (Found(scan="dense", rank=1, score=0.9),),
-        (Found(scan="dense", rank=2, score=0.8),),
-        (Found(scan="dense", rank=3, score=0.7),),
+        (Found(scan="dense", query=AsAsked(), rank=1, score=0.9),),
+        (Found(scan="dense", query=AsAsked(), rank=2, score=0.8),),
+        (Found(scan="dense", query=AsAsked(), rank=3, score=0.7),),
     ]
 
 
@@ -680,7 +680,9 @@ def test_the_trail_names_each_scan_as_the_engine_registered_it() -> None:
         search("chunks").retrieve(scan("semantic", depth=10)).take(), engine=engine
     )
 
-    assert passage.trail == (Found(scan="semantic", rank=1, score=0.9),)
+    assert passage.trail == (
+        Found(scan="semantic", query=AsAsked(), rank=1, score=0.9),
+    )
 
 
 # Validity: where candidates enter, and again before take
@@ -786,8 +788,8 @@ def test_a_merged_trail_holds_each_scan_that_found_it_then_the_fusion() -> None:
     )
 
     assert first.trail == (
-        Found(scan="dense", rank=1, score=0.9),
-        Found(scan="title", rank=2, score=0.8),
+        Found(scan="dense", query=AsAsked(), rank=1, score=0.9),
+        Found(scan="title", query=AsAsked(), rank=2, score=0.8),
         # Summed as the engine does, in list order, so the floats match exactly
         Fused(rank=1, score=1 / 61 + 1 / 62),
     )

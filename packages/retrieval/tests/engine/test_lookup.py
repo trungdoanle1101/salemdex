@@ -28,6 +28,7 @@ from salemdex_retrieval import (
 from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import AlwaysValid, Found, Passage, Validity
+from salemdex_retrieval.engine.results import AsAsked
 from salemdex_retrieval.errors import SchemaMismatchError, StatementError
 from salemdex_retrieval.filters import Filter, and_
 from salemdex_retrieval.index import InMemoryIndex
@@ -183,7 +184,7 @@ def test_a_lookup_hit_is_found_by_the_lookup_in_the_order_of_chunk_ids() -> None
 
     by_id = sorted([LEAVE, LEAVE_MORE], key=lambda embedded: embedded.chunk.id)
     assert [passage.trail for passage in passages] == [
-        (Found(scan="lookup", rank=rank, score=1.0),)
+        (Found(scan="lookup", query=AsAsked(), rank=rank, score=1.0),)
         for rank, _ in enumerate(by_id, start=1)
     ]
     assert [passage.chunk.id for passage in passages] == [
