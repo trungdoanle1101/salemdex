@@ -6,6 +6,7 @@ import pytest
 
 from salemdex_retrieval.checks import (
     check_non_negative_int,
+    check_positive_float,
     check_positive_int,
     to_finite_float,
     to_stripped_str,
@@ -35,6 +36,31 @@ def test_anything_but_a_positive_int_is_refused_naming_the_value(
         ValueError, match=f"depth must be a positive integer, got {value!r}"
     ):
         check_positive_int(value, name="depth")
+
+
+@pytest.mark.parametrize("value", [0.001, 2.0, 1e9])
+def test_a_positive_float_passes(value: float) -> None:
+    check_positive_float(value, name="timeout_seconds")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(0.0, id="zero"),
+        pytest.param(-1.0, id="negative"),
+        pytest.param(2, id="an int, not converted first"),
+        pytest.param(True, id="a bool"),
+        pytest.param("2.0", id="a string"),
+        pytest.param(None, id="None"),
+    ],
+)
+def test_anything_but_a_positive_float_is_refused_naming_the_value(
+    value: object,
+) -> None:
+    with pytest.raises(
+        ValueError, match=f"timeout_seconds must be a positive float, got {value!r}"
+    ):
+        check_positive_float(value, name="timeout_seconds")
 
 
 @pytest.mark.parametrize("value", [0, 1, 2**63])

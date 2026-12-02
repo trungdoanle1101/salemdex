@@ -142,8 +142,11 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `with_multi_query`: the `MultiQuery` state, the `WithMultiQuery` stage,
   `MultiRewritten(rewriter, position)` in `Found.query`, `SearchResult.multi_rewrites`,
   the engine's cap `max_multi_queries`, and `PreparedStatement.max_candidates`, which
-  evaluation's runs now ask for. Next: the LLM protocol under the rewriters (section
-  11), then evaluation of HyDE and multi-query against the dense baseline. Rough shape
+  evaluation's runs now ask for. Next: the rewriters run at once with a deadline, in a
+  thread pool per engine whose `run_all` reports outcomes and leaves the policy to the
+  rewrites (section 11, gap 5, settled 2026-12-02), then the LLM protocol
+  under the rewriters (section 11), then evaluation of HyDE and multi-query against the
+  dense baseline. Rough shape
   (2026-12-01): parallel decomposition as
   `for_each_query(decomposed_by=…)`, each part searched as the query with a grouped
   result.
@@ -733,7 +736,10 @@ union(
   reads the index from the statement, and a `Union` stage carries none. Lifting the rule
   (federated search) changes that lookup, and the stage would carry each branch's index.
 - **Branches can run in parallel:** none waits on another, so the slowest (a rewrite
-  waiting on an LLM) sets the time. The engine's concern; the syntax allows it.
+  waiting on an LLM) sets the time. The engine's concern; the syntax allows it. The
+  rewriters run at once first (section 11, gap 5: sync, with threads inside the
+  engine); the branches themselves still run one after another, until profiling shows
+  the scans matter.
 - **`prepare` and `replay` walk the tree:** a `Union` stage holds its branches' chains,
   each replayed and checked as a statement would be, without the `take`. A statement
   starting with a union replays from `union(…)`; `str()` writes it the same way, each
@@ -2498,12 +2504,21 @@ in its trace (planned, section 5).
      that hangs stalls every search; a deadline ("rewrite within 2 s, else it failed")
      belongs in the engine, not each adapter. Per-stage durations on the result (numbers
      only, so they can be logged) serve latency work and evaluation's timing per
-     question. With the LLM adapter: it shapes the protocol.
+     question. With the LLM adapter: it shapes the protocol. The rewriters' deadline
+     comes with gap 5's thread pool (settled 2026-12-02): a rewrite past it counts as
+     failed; the adapter's own timeout bounds the work left behind. The mechanism is
+     the same for every model call; when embedders or rerankers are called remotely,
+     their stages get deadlines from it too, each with its own policy (gap 3).
   3. **Failure semantics only for rewriters.** The embedder, the index and the reranker
      raise. Decide per stage which degrade and which raise, e.g. a failed rerank keeps
      the fused order and is flagged as `failed_rewrites` is, and one failed scan of a
      hybrid search leaves the other; with it, the adapter error types. With the LLM
-     adapter.
+     adapter. Once these calls can be late too (a remote embedder or reranker hangs as
+     an LLM does), the same decision covers the deadline: each stage maps the call
+     pool's outcomes (late, refused, raised) to degrade or fail, as rewrites already
+     do (gap 5, "One mechanism, a policy per stage"). A remote embedder also makes
+     embedding every text of a multi-query in one call worth doing, since each call
+     costs money and a round trip.
   4. **Nothing ties an index to the model that filled it** (section 6, "Embedders"; the
      backend design's known gap). A model of the same size, or a new revision, silently
      ruins ranking until a re-index. Record the embedder's identity on the index when
@@ -2511,7 +2526,49 @@ in its trace (planned, section 5).
   5. **The engine is synchronous.** With rewriters and union branches a search takes the
      sum of its slow calls, not the slowest, and LLM calls over HTTP are I/O-bound.
      Running branches in parallel is invisible in the API, but a sync or `async`
-     `execute` is not, to an async server. Settle before the LLM adapter.
+     `execute` is not, to an async server. **Settled (2026-12-02): sync, with threads
+     inside the engine.** The rewriters a statement names run at once, in one bounded
+     thread pool per engine, created once and shut down in the server's lifespan (never
+     one pool per search: leaving a `with ThreadPoolExecutor()` block waits for every
+     thread, a hung call included, which would defeat the deadline). A rewrite past the
+     deadline, or one that can't get a thread at once, counts as failed, and the search
+     falls back to its as-asked branch (load shedding: a slower LLM makes answers a
+     little worse, never the server unavailable). Adapters set their own HTTP timeout
+     near the deadline, so work left behind ends soon after: a thread can't be
+     cancelled, and abandoned calls holding the LLM server's slots would slow it into
+     more timeouts. Search gets its own concurrency limit on the server and answers
+     `503` when full, so searches never take every thread the other routes need. Why
+     not async: the limits are the LLM server and the GPU, not threads, and async would
+     turn every protocol async, the local torch embedder and reranker included, for no
+     gain. Revisit for cancelling on disconnect or much higher concurrency: an async
+     `execute` can be added beside this one without changing any statement. Streaming
+     answers don't need it: an async route can run `execute` in a thread and stream
+     the LLM's answer itself.
+     - **One mechanism, a policy per stage** (decided 2026-12-02). Embedding, reranking
+       and rewriting are all model calls, and whether each runs locally or in the cloud
+       is the app's choice, so nothing here is tied to a role or to where a model runs.
+       The pool is a mechanism, named by what it does (e.g. `_CallPool`: run calls at
+       once, with one deadline, refusing calls when full), and `run_all` reports each
+       call's outcome (done with a value, late, refused, raised) without deciding what
+       it means. Each stage decides: a rewrite turns late, refused and `RewriteError`
+       into "failed, fall back to the query as asked"; the only scan of a search would
+       fail the search with a clear error; a rerank is gap 3's question. Why: mapping
+       outcomes inside the pool would build the rewriters' policy into the mechanism,
+       and the next stage to use it would have to rewrite it.
+     - **Built first for rewrites only:** the rewriters, and decomposers when
+       `for_each_query` arrives (they share the rewriters' namespace, failure type and
+       `failed_rewrites`), are the optional calls a search runs before its stages.
+       Embedders and rerankers join when a deployment calls them remotely or branches
+       run in parallel, with their own pool and their own policy (gap 3). Why not now:
+       they're local today, and their failure semantics aren't decided.
+     - **A bound per backend, not per role (bulkhead):** the bound exists so a slow
+       dependency can't starve the others, and the dependency is the backend (an
+       Ollama server, a provider's API and its rate limit). A pool per role stands in
+       for it while each role has its own backend: a slow LLM holding every rewrite
+       slot must never stop a search from embedding its query, so the calls a search
+       can't do without never share the rewrites' pool. When two roles share one
+       provider, and so one rate limit, that limit belongs in the adapter, which knows
+       the backend; the engine doesn't.
   6. **The cut counts passages, not text.** The reader is an LLM's context, and windows
      make passages vary in size: a `take` cutting at a word or token budget matches what
      the answer step must fit.

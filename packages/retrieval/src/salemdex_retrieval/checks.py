@@ -26,6 +26,23 @@ def check_positive_int(value: object, *, name: str) -> None:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
+def check_positive_float(value: object, *, name: str) -> None:
+    """Check that `value` is a `float` above 0.
+
+    The type is compared exactly, so an `int` is refused: convert it first, e.g. with
+    `to_finite_float`.
+
+    Args:
+        value: The value to check, e.g. a timeout in seconds.
+        name: What the value is called where it was given, named in the message.
+
+    Raises:
+        ValueError: `value` isn't a `float`, or isn't above 0.
+    """
+    if type(value) is not float or not value > 0:
+        raise ValueError(f"{name} must be a positive float, got {value!r}")
+
+
 def check_non_negative_int(value: object, *, name: str) -> None:
     """Check that `value` is an `int` of at least 0.
 
