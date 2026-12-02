@@ -18,19 +18,9 @@ import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import assert_never
 
 from salemdex_retrieval.engine import PreparedStatement, Statement
 from salemdex_retrieval.engine.results import Trail
-from salemdex_retrieval.engine.stages import (
-    Merge,
-    Rerank,
-    Retrieve,
-    Stage,
-    Take,
-    Union,
-    WithQuery,
-)
 from salemdex_retrieval.evaluation.questions import Question
 from salemdex_retrieval.filters import Filter
 
@@ -128,7 +118,7 @@ def run_statement(
             where=Everything(),
         )
     """
-    every_candidate = _count_candidates(prepared.statement.stages)
+    every_candidate = prepared.max_candidates
     record: dict[str, tuple[ReturnedPassage, ...]] = {}
     for question in questions:
         search_result = prepared.execute(
@@ -147,25 +137,3 @@ def run_statement(
         passages_by_question=MappingProxyType(record),
         evaluator_fingerprint=fingerprint,
     )
-
-
-def _count_candidates(stages: Iterable[Stage]) -> int:
-    """Return the most candidates `stages` can find: their scans' depths, summed.
-
-    A union's branches count too, every scan in each.
-    """
-    count = 0
-    for stage in stages:
-        match stage:
-            case Retrieve(scans=scans):
-                # A merge's union can exceed any one depth, never their sum
-                count += sum(scan.depth for scan in scans)
-            case Merge() | Rerank() | Take() | WithQuery():
-                continue
-            case Union(branches=branches):
-                for branch in branches:
-                    count += _count_candidates(branch)
-            case _:
-                assert_never(stage)
-
-    return count

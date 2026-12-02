@@ -25,7 +25,7 @@ from salemdex_retrieval.schema import Field, One
 
 # Every kind of stage. A closed union: the engine's `match` over it ends in
 # `assert_never`, so mypy points at every place that hasn't learned a new kind.
-type Stage = WithQuery | Retrieve | Merge | Rerank | Take | Union
+type Stage = WithQuery | WithMultiQuery | Retrieve | Merge | Rerank | Take | Union
 
 # Every way of fusing ranked lists, closed like `Stage`.
 type Fusion = Rrf
@@ -49,13 +49,31 @@ class WithQuery:
 
 
 @dataclass(frozen=True, kw_only=True)
+class WithMultiQuery:
+    """A stage choosing the texts its chain's retrieves search with: rewordings.
+
+    It finds nothing itself. The retrieves after it, in its chain only, run each scan
+    with every text the rewriter gave instead of the query as asked: one list per text
+    and scan. A rerank still judges against the query as asked. If the rewrite fails,
+    those retrieves find nothing. That the rewriter is registered, and gives several
+    texts, is checked when the statement is prepared.
+
+    Attributes:
+        rewritten_by: The name the rewriter is registered under, e.g. "rewordings".
+    """
+
+    rewritten_by: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class Retrieve:
     """A stage finding candidates for the query, one ranked list per scan.
 
     Each scan reads the statement's index for the query, with the run's filter
     (`where`). Several scans give several lists, which a `Merge` must fuse before any
-    other stage. Every scan reads the same index, so a candidate is known by its chunk
-    id, and one filter fits every scan.
+    other stage; after a `WithMultiQuery`, each scan gives one list per text. Every
+    scan reads the same index, so a candidate is known by its chunk id, and one filter
+    fits every scan.
 
     No two scans may share a name: each candidate's trail names the scans that found
     it. That is checked here; two rules need the registered scans, so they're checked

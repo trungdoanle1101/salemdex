@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 
-from salemdex_retrieval.checks import check_positive_int
+from salemdex_retrieval.checks import check_non_negative_int, check_positive_int
 from salemdex_retrieval.chunks import Chunk
 
 # Every kind of trail entry. A closed union, like `Stage`: a `match` over it ends in
@@ -120,14 +120,18 @@ class SearchResult:
             including one only a rerank read. The trail names a rewrite; its text is
             only here. It is built from the asker's query and may quote it, so log
             the names, not the texts.
-        failed_rewrites: The names of the rewriters that failed (`RewriteError`),
-            none of them in `rewrites`: the chains searching with their text found
-            nothing.
+        multi_rewrites: The texts each multi-query rewriter the statement names
+            gave, by its name, in the order the trail's positions count. Logged like
+            `rewrites`: the names, not the texts.
+        failed_rewrites: The names of the rewriters of either kind that failed
+            (`RewriteError`), none of them in `rewrites` or `multi_rewrites`: the
+            chains searching with their texts found nothing.
     """
 
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
     rewrites: Mapping[str, str]
+    multi_rewrites: Mapping[str, tuple[str, ...]]
     failed_rewrites: frozenset[str]
 
 
@@ -229,21 +233,24 @@ class _TrailEntry:
         check_positive_int(self.rank, name="rank")
 
 
+type QueryLabel = AsAsked | Rewritten | MultiRewritten
+
+
 @dataclass(frozen=True, kw_only=True)
 class Found(_TrailEntry):
     """A scan found the candidate: its place and score in that scan's list.
 
     Attributes:
         scan: The scan's name, as given to `scan`.
-        query: Which text the scan searched with: the query as asked, or a rewrite
-            of it, by the rewriter's name. Never the text itself, so a trail can be
-            logged.
+        query: Which text the scan searched with: the query as asked, a rewrite of
+            it by the rewriter's name, or one of a multi-query rewriter's texts by
+            its name and position. Never the text itself, so a trail can be logged.
         rank: Its place in the scan's list.
         score: The index's score for the query, e.g. cosine similarity.
     """
 
     scan: str
-    query: AsAsked | Rewritten
+    query: QueryLabel
 
 
 @dataclass(frozen=True)
@@ -260,6 +267,28 @@ class Rewritten:
     """
 
     rewriter: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class MultiRewritten:
+    """One of the texts a multi-query rewriter gave, by its name and place.
+
+    Attributes:
+        rewriter: The name the rewriter is registered under, e.g. "rewordings".
+        position: The text's place among the rewriter's texts, counted from 0:
+            `SearchResult.multi_rewrites[rewriter][position]` is the text.
+    """
+
+    rewriter: str
+    position: int
+
+    def __post_init__(self) -> None:
+        """Check the position.
+
+        Raises:
+            ValueError: `position` isn't an `int` of at least 0.
+        """
+        check_non_negative_int(self.position, name="position")
 
 
 @dataclass(frozen=True, kw_only=True)

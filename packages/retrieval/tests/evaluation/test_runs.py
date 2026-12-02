@@ -1,5 +1,6 @@
 import dataclasses
 import uuid
+from collections.abc import Sequence
 
 import pytest
 
@@ -77,6 +78,13 @@ def embed_note(document: str, body: str, title: str, *, position: int) -> Embedd
     )
 
 
+class FixedRewordings:
+    """A multi-query rewriter giving fixed texts, whatever the question."""
+
+    def rewrite_into_queries(self, query: str) -> Sequence[str]:
+        return ["rain in spring", "sun and wind", "a list of tools"]
+
+
 def prepare(statement: Statement, *, index: InMemoryIndex) -> PreparedStatement:
     engine = Engine(
         validity=AlwaysValid(),
@@ -94,6 +102,8 @@ def prepare(statement: Statement, *, index: InMemoryIndex) -> PreparedStatement:
             )
         },
         rerankers={"cross_encoder": FakeReranker()},
+        multi_query_rewriters={"rewordings": FixedRewordings()},
+        max_multi_queries=3,
     )
     return engine.prepare(statement)
 
@@ -134,6 +144,14 @@ BODY_OR_TITLE = (
     .merge(Rrf())
     .take()
 )
+# Three texts reaching two notes each: more than the scan's depth alone allows
+BODY_REWORDED = (
+    search("chunks")
+    .with_multi_query(rewritten_by="rewordings")
+    .retrieve(scan("body", depth=2))
+    .merge(Rrf())
+    .take()
+)
 BODY_WITH_WINDOW = (
     search("chunks")
     .retrieve(scan("body", depth=2))
@@ -167,7 +185,12 @@ def test_no_questions_give_an_empty_run() -> None:
 
 @pytest.mark.parametrize(
     ("statement", "candidates"),
-    [(BODY_ONLY, 2), (BODY_AND_TITLE, 4), (BODY_THEN_RERANK, 4), (BODY_OR_TITLE, 5)],
+    [
+        (BODY_ONLY, 2),
+        (BODY_AND_TITLE, 4),
+        (BODY_THEN_RERANK, 4),
+        (BODY_OR_TITLE, 5),
+    ],
     ids=["one source", "a merge", "a rerank", "a union"],
 )
 def test_a_run_keeps_every_candidate_the_statement_finds(
@@ -178,10 +201,27 @@ def test_a_run_keeps_every_candidate_the_statement_finds(
     assert len(result.passages_by_question["q-01"]) == candidates
 
 
+def test_a_run_keeps_every_candidate_each_text_of_a_multi_query_finds() -> None:
+    result, prepared = run(BODY_REWORDED, question("q-01"))
+    # A limit far above any depth: what the statement returns when nothing is cut
+    passages = prepared.execute("rain sun", limit=1000, where=Everything()).passages
+
+    # Counting the scan's depth once would cut the run at 2
+    assert len(passages) > 2
+    assert len(result.passages_by_question["q-01"]) == len(passages)
+
+
 @pytest.mark.parametrize(
     "statement",
-    [BODY_ONLY, BODY_AND_TITLE, BODY_THEN_RERANK, BODY_WITH_WINDOW, BODY_OR_TITLE],
-    ids=["one source", "a merge", "a rerank", "a window", "a union"],
+    [
+        BODY_ONLY,
+        BODY_AND_TITLE,
+        BODY_THEN_RERANK,
+        BODY_WITH_WINDOW,
+        BODY_OR_TITLE,
+        BODY_REWORDED,
+    ],
+    ids=["one source", "a merge", "a rerank", "a window", "a union", "several texts"],
 )
 def test_a_run_keeps_the_order_windows_and_trails_the_statement_returned(
     statement: Statement,

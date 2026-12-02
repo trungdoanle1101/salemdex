@@ -5,6 +5,7 @@ from fractions import Fraction
 import pytest
 
 from salemdex_retrieval.checks import (
+    check_non_negative_int,
     check_positive_int,
     to_finite_float,
     to_stripped_str,
@@ -34,6 +35,30 @@ def test_anything_but_a_positive_int_is_refused_naming_the_value(
         ValueError, match=f"depth must be a positive integer, got {value!r}"
     ):
         check_positive_int(value, name="depth")
+
+
+@pytest.mark.parametrize("value", [0, 1, 2**63])
+def test_a_non_negative_int_passes(value: int) -> None:
+    check_non_negative_int(value, name="position")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(-1, id="negative"),
+        pytest.param(False, id="a bool"),
+        pytest.param(0.0, id="a float"),
+        pytest.param("0", id="a string"),
+        pytest.param(None, id="None"),
+    ],
+)
+def test_anything_but_a_non_negative_int_is_refused_naming_the_value(
+    value: object,
+) -> None:
+    with pytest.raises(
+        ValueError, match=f"position must be a non-negative integer, got {value!r}"
+    ):
+        check_non_negative_int(value, name="position")
 
 
 @pytest.mark.parametrize(

@@ -57,10 +57,13 @@ class MultiQueryRewriter(Protocol):
 
         Returns:
             One or more queries, none empty and no two alike: the same query twice would
-            give the same lists twice, and count double when they are merged. Their
-            order carries no meaning.
+            give the same lists twice, and count double when they are merged. At most
+            the engine's `max_multi_queries`. Their order carries no meaning.
 
         Raises:
-            RewriteError: The model gave no usable queries.
+            RewriteError: The model gave no usable queries. Trimming, removing
+                duplicates and turning empty output into this error are the
+                adapter's job: the engine raises on a broken contract instead of
+                searching without the rewrite.
         """
         ...

@@ -46,6 +46,7 @@ from salemdex_retrieval.engine.stages import (
     Take,
     Union,
     Window,
+    WithMultiQuery,
     WithQuery,
 )
 from salemdex_retrieval.errors import StatementError
@@ -85,6 +86,19 @@ class _State:
     def _add_stage[S: _State](self, stage: Stage, *, becomes: type[S]) -> S:
         """Return this statement with `stage` added, as the state `becomes`."""
         return becomes(index=self.index, stages=(*self.stages, stage))
+
+    def _check_no_text_chosen(self) -> None:
+        """Check that this chain hasn't chosen its text yet: one rewrite per chain.
+
+        Raises:
+            StatementError: A stage came before: the chain already chose its text.
+        """
+        # Only a text chosen before can come before it: nothing else stays a Query
+        if self.stages:
+            raise StatementError(
+                "this chain already searches with a rewrite; "
+                "to search with another, add a branch with union(...)"
+            )
 
 
 def search(index: str) -> Query:
@@ -173,21 +187,89 @@ class Query(_State):
             )
             statement = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
         """
-        # Only a text chosen before can come before it: nothing else stays a Query
-        if self.stages:
-            raise StatementError(
-                "this chain already searches with a rewrite; "
-                "to search with another, add a branch with union(...)"
-            )
+        self._check_no_text_chosen()
         return self._add_stage(
             WithQuery(rewritten_by=to_stripped_str(rewritten_by, name="rewritten_by")),
             becomes=Query,
         )
 
+    def with_multi_query(self, *, rewritten_by: str) -> MultiQuery:
+        """Return the statement with its retrieves searching with several rewordings.
+
+        The chain's scans each search with every text the rewriter registered as
+        `rewritten_by` gives (multi-query), instead of the query as asked: one list
+        per text and scan, which a merge fuses, so a chunk several rewordings find
+        ranks higher. A rerank later in the chain still judges against the query as
+        asked. The rewriter runs once per search, however many branches name it; if
+        it fails, this chain finds nothing, and a union's other branches still run.
+
+        A lookup scan in this chain parses each text on its own, so texts naming
+        the same reference give the same list, counted once per text in a merge.
+        Put a lookup in a branch on the query as asked.
+
+        Args:
+            rewritten_by: The name a rewriter giving several texts is registered
+                under, e.g. "rewordings"; stripped of whitespace at either end.
+
+        Returns:
+            The statement, its chain now reading the rewordings; its retrieve always
+            gives several lists, even with one scan.
+
+        Raises:
+            StatementError: The chain already chose its text: one rewrite per chain.
+            TypeError: `rewritten_by` isn't a `str`.
+            ValueError: `rewritten_by` is empty or only whitespace.
+
+        Example:
+            chunks = search("chunks")
+            asked = chunks.retrieve(scan("dense", depth=50), scan("lookup", depth=10))
+            reworded = (
+                chunks.with_multi_query(rewritten_by="rewordings")
+                .retrieve(scan("dense", depth=30))
+                .merge(Rrf())
+            )
+            statement = union(asked, reworded).merge(Rrf()).rerank("bge").take()
+        """
+        self._check_no_text_chosen()
+        return self._add_stage(
+            WithMultiQuery(
+                rewritten_by=to_stripped_str(rewritten_by, name="rewritten_by")
+            ),
+            becomes=MultiQuery,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MultiQuery(_State):
+    """A statement where several texts flow, rewordings of the query, nothing retrieved.
+
+    Several texts are what make even a single scan give several lists, so the only
+    step is a retrieve, and a merge must follow it.
+    """
+
+    def retrieve(self, first: Scan, /, *more: Scan) -> CandidateLists:
+        """Return the statement with a stage running every scan for every text.
+
+        Each scan searches with each text: one ranked list per text and scan, text
+        by text, which a merge must fuse.
+
+        Args:
+            first: A scan to run, named as registered on the statement's index.
+            more: More scans to run; no two with the same name.
+
+        Returns:
+            `CandidateLists`, however many scans.
+
+        Raises:
+            ValueError: Two scans share a name (see `Retrieve`).
+            TypeError: An argument isn't a `Scan`.
+        """
+        return self._add_stage(Retrieve(scans=(first, *more)), becomes=CandidateLists)
+
 
 @dataclass(frozen=True, kw_only=True)
 class CandidateLists(_State):
-    """A statement whose candidates are in several ranked lists, one per scan.
+    """A statement whose candidates are in several ranked lists, one per text and scan.
 
     Nothing but a merge can follow: every later stage needs a single ranking.
     """
@@ -376,9 +458,13 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
     state, rest = _replay_start(stages, index=index, at=f"{at}[0]")
     for position, stage in rest:
         match state, stage:
-            case Query(), WithQuery(rewritten_by=name):
-                state = state.with_query(rewritten_by=name)
+            case Query(), WithQuery(rewritten_by=rewriter):
+                state = state.with_query(rewritten_by=rewriter)
+            case Query(), WithMultiQuery(rewritten_by=rewriter):
+                state = state.with_multi_query(rewritten_by=rewriter)
             case Query(), Retrieve(scans=scans):
+                state = state.retrieve(*scans)
+            case MultiQuery(), Retrieve(scans=scans):
                 state = state.retrieve(*scans)
             case CandidateLists(), Merge(fusion=fusion):
                 state = state.merge(fusion)
@@ -453,6 +539,8 @@ def _written_as_step(stage: object) -> str:
     match stage:
         case WithQuery(rewritten_by=name):
             return f".with_query(rewritten_by={name!r})"
+        case WithMultiQuery(rewritten_by=name):
+            return f".with_multi_query(rewritten_by={name!r})"
         case Retrieve(scans=scans):
             written = ", ".join(f"scan({s.name!r}, depth={s.depth})" for s in scans)
             return f".retrieve({written})"

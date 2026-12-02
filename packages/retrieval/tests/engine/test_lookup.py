@@ -28,7 +28,7 @@ from salemdex_retrieval import (
 from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import AlwaysValid, Found, Passage, Validity
-from salemdex_retrieval.engine.results import AsAsked
+from salemdex_retrieval.engine.results import AsAsked, MultiRewritten
 from salemdex_retrieval.errors import SchemaMismatchError, StatementError
 from salemdex_retrieval.filters import Filter, and_
 from salemdex_retrieval.index import InMemoryIndex
@@ -390,3 +390,54 @@ def test_an_error_in_the_parser_passes_through() -> None:
 
     with pytest.raises(RuntimeError, match="parser broke"):
         prepared.execute("article 12", limit=5, where=Everything())
+
+
+# Several texts
+
+
+class FixedRewordings:
+    """A multi-query rewriter giving fixed texts, whatever the query."""
+
+    def __init__(self, *texts: str) -> None:
+        self.texts = texts
+
+    def rewrite_into_queries(self, query: str) -> Sequence[str]:
+        return self.texts
+
+
+def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None:
+    # Accepted (2026-12-02): a weak statement, not a wrong one. Two texts naming one
+    # article give one list each, so the fusion counts the article twice; a lookup
+    # belongs in a branch on the query as asked.
+    index = stored_index()
+    engine = Engine(
+        validity=AlwaysValid(),
+        indexes={
+            "chunks": SearchableIndex(
+                index=index, scans={"lookup": LookupScan(parse_filter=parse_article)}
+            )
+        },
+        rerankers={},
+        multi_query_rewriters={
+            "rewordings": FixedRewordings(
+                "article 12 of book staff", "what article 12 of book staff says"
+            )
+        },
+    )
+    statement = (
+        search("chunks")
+        .with_multi_query(rewritten_by="rewordings")
+        .retrieve(LOOKUP)
+        .merge(Rrf())
+        .take()
+    )
+
+    result = engine.prepare(statement).execute("leave", limit=10, where=Everything())
+
+    assert index.find_calls == 2
+    assert ids(result.passages) == {LEAVE.chunk.id, LEAVE_MORE.chunk.id}
+    for passage in result.passages:
+        assert [entry.query for entry in passage.trail if isinstance(entry, Found)] == [
+            MultiRewritten(rewriter="rewordings", position=0),
+            MultiRewritten(rewriter="rewordings", position=1),
+        ]

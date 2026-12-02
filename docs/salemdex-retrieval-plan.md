@@ -138,8 +138,13 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   result: the `WithQuery` stage, `Engine(query_rewriters=…, multi_query_rewriters=…)`,
   each named rewriter run once per search, `Found.query`, and `SearchResult.rewrites`
   and `failed_rewrites`. Tested in `tests/engine/test_rewrites.py`. Then
-  `rerank(…, query_rewritten_by=…)` (`Reranked.query`). Next: `with_multi_query` (with
-  `multi_rewrites` on the result). Rough shape (2026-12-01): parallel decomposition as
+  `rerank(…, query_rewritten_by=…)` (`Reranked.query`). **Built** (2026-12-02):
+  `with_multi_query`: the `MultiQuery` state, the `WithMultiQuery` stage,
+  `MultiRewritten(rewriter, position)` in `Found.query`, `SearchResult.multi_rewrites`,
+  the engine's cap `max_multi_queries`, and `PreparedStatement.max_candidates`, which
+  evaluation's runs now ask for. Next: the LLM protocol under the rewriters (section
+  11), then evaluation of HyDE and multi-query against the dense baseline. Rough shape
+  (2026-12-01): parallel decomposition as
   `for_each_query(decomposed_by=…)`, each part searched as the query with a grouped
   result.
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
@@ -430,11 +435,10 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
   Candidates     → .rerank(name) (later .expand() .prune()) → Candidates
   Candidates     → .take(window=None)                → Statement   (complete)
 
-  designed, with rewrites ("Branches and rewrites" below):
+  built, with rewrites ("Branches and rewrites" below):
   Query          → .with_query(rewritten_by=…)      → Query (its scans read the rewrite)
-  Query          → .with_multi_query(rewritten_by=…) → several texts, then only .retrieve,
-                                                       giving CandidateLists (always;
-                                                       state name to settle)
+  Query          → .with_multi_query(rewritten_by=…) → MultiQuery (several texts)
+  MultiQuery     → .retrieve(a, …)                   → CandidateLists (always, even one scan)
   union(a, b, …), each Candidates | CandidateLists  → CandidateLists (one index)
   ```
 
@@ -603,12 +607,47 @@ union(
   - Rejected: `rewrite="as_asked"`, a magic name in the rewriters' namespace that reads as
     a rewrite which doesn't happen; `query()`, which clashes with the `Query` state;
     two functions (`as_asked()`, `rewrite(name)`), passed over for one entry point.
-- **`with_multi_query(*, rewritten_by)` for a rewrite giving several texts** (multi-query),
-  returning a state whose `retrieve` always gives `CandidateLists` (name to settle). Why:
-  one text and one scan give one list (`Candidates`, so `rerank` may follow) and several
-  texts give several (`CandidateLists`, so `merge` must). The statement holds only a
-  name, so the type-state can't tell which unless the statement says it. `prepare` checks
-  that the registered rewriter gives one text or several, as the statement says.
+- **`with_multi_query(*, rewritten_by)` for a rewrite giving several texts** (multi-query;
+  built 2026-12-02), returning `MultiQuery`, whose only step, `retrieve`, always gives
+  `CandidateLists`. Why: one text and one scan give one list (`Candidates`, so `rerank`
+  may follow) and several texts give several (`CandidateLists`, so `merge` must). The
+  statement holds only a name, so the type-state can't tell which unless the statement
+  says it. `prepare` checks that the registered rewriter gives one text or several, as
+  the statement says, and a refusal names the kind the rewriter was registered as
+  (`with_query` naming a multi-query rewriter is told it gives several texts).
+  - **The state is `MultiQuery`** (settled 2026-12-02): "multi", like the rest of the
+    step's names, and not `Queries`, one letter from `Query` (the reason `with_queries`
+    was dropped).
+  - **A retrieve gives one list per text and scan, text by text,** flat. Why flat:
+    `merge` weighs every list as one vote and `union` already sets lists side by side,
+    and `Found` records both the scan and the text, so nesting would only make every
+    reader flatten. All the texts' chunks are gated in one validity call per retrieve.
+  - **Each text is labelled `MultiRewritten(rewriter, position)` in `Found.query`,**
+    `position` counted from 0, so `multi_rewrites[rewriter][position]` is the text.
+    Why not `Rewritten` with a position: a single rewrite would carry a meaningless 0.
+    `Reranked.query` stays `AsAsked | Rewritten`: a rerank can't read several texts,
+    and the type says so (a type parameter on the engine's `_QueryText` keeps the two
+    apart).
+  - **A cap on texts, set on the engine:** `Engine(max_multi_queries=5)` by default.
+    Every text costs a search of each scan after it, and `max_candidates` (section 13,
+    "Rules") needs a bound known before any query runs. Why the engine and not the
+    statement (`with_multi_query(…, at_most=3)`): how many texts come back is the
+    prompt's choice, so a statement's cap could only cut texts the model already wrote,
+    and two branches naming one rewriter with different caps would contradict the one
+    run per search. For another count, register another adapter under another name.
+    A rewriter giving more raises `ValueError` rather than being cut: silent truncation
+    would hide a prompt asking for 8 under a cap of 5, wasting output on every search.
+  - **A lookup scan after `with_multi_query` is allowed** (decided 2026-12-02). It
+    parses each text, so texts naming the same reference give the same list, counted
+    once per text in a merge; texts naming different references give different lists,
+    real evidence. A weak statement, not a wrong one, like a rewrite searched without
+    the query as asked: the engine runs what the statement says, and evaluation judges
+    it. The docstring advises putting a lookup in a branch on the query as asked.
+    Rejected: refusing it in `prepare`, which assumed every rewording keeps the
+    reference, and would have been inconsistent with `with_query`, which already lets a
+    lookup read a rewrite; collapsing equal parsed filters inside a retrieve, a rule the
+    call site wouldn't show. A test pins the duplicate lists, so changing it is
+    deliberate.
   - Named `with_multi_query` (renamed from `with_queries`, 2026-12-01): every rewrite
     is a variation of the query, so what tells the two steps apart is how many texts
     come back, which the rest of the code already says with "multi"
@@ -674,9 +713,9 @@ union(
   `SearchResult` beside the question as asked, including a text only a rerank read. The
   trail holds names, ranks and scores so it can always be logged: `Found` records which
   text found a candidate, and the rerank's entry which question it read.
-  - Built as `rewrites` (name → text), `failed_rewrites` (names, of either kind) and,
-    with `with_multi_query`, `multi_rewrites` (name → texts). A failed name is in no
-    mapping. Why apart: a reader of the texts gets a plain `str`; a reader of the
+  - Built as `rewrites` (name → text), `failed_rewrites` (names, of either kind) and
+    `multi_rewrites` (name → texts, in the order `MultiRewritten.position` counts). A
+    failed name is in no mapping. Why apart: a reader of the texts gets a plain `str`; a reader of the
     failures (logging, counting) gets one set whatever the kind, which one namespace
     allows. The cost: "each name in exactly one of them" holds by construction (all are
     built from one value per run) and by a test, not by type.
@@ -783,12 +822,15 @@ union(
     instead would make the result disagree with the statement and its trail.
     `failed_rewrites` tells the app, which can retry or answer that search is
     unavailable. A serving statement keeps a branch on the query as asked.
-  - **A rewriter breaking its contract raises** (decided 2026-12-01): an empty text, or
-    later no queries or two alike, is a `ValueError`, a text that isn't a `str` a
-    `TypeError`. Why not fall back: an adapter that never works would only make every
-    search fall back, unnoticed. The adapter should turn its model's empty output into
-    `RewriteError` itself; the engine's check is the backstop.
-  - Still open: the name of `with_multi_query`'s state.
+  - **A rewriter breaking its contract raises** (decided 2026-12-01): an empty text is a
+    `ValueError`, a text that isn't a `str` a `TypeError`; for a multi-query rewriter
+    (built 2026-12-02) also no texts, two alike after stripping, or more than
+    `max_multi_queries` (`ValueError`), and a bare `str` instead of a sequence
+    (`TypeError`: a `str` is a `Sequence[str]`, so mypy accepts it, and `"abc"` would
+    be searched as three letters). Why not fall back: an adapter that never works would
+    only make every search fall back, unnoticed. The adapter should trim, remove
+    duplicates and turn its model's empty output into `RewriteError` itself; the
+    engine's check is the backstop.
 
 ### Candidates: what flows between stages
 
@@ -2526,7 +2568,7 @@ manuals instead? If not, it's the app's.
 | Hybrid dense + sparse | a `Sparse` vector on the schema, `SparseEmbedder` and `SparseBinding`, Qdrant sparse vectors, RRF merge, the BM25 and `SparseEncoder` adapters (all built) | the model, e.g. a SPLADE model or bge-m3's lexical weights; BM25's tokenizer |
 | Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
 | Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
-| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over an LLM protocol (section 5, "Branches and rewrites"; designed) | the prompts in the domain's language, the model |
+| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over an LLM protocol (section 5, "Branches and rewrites"; the steps built, the LLM protocol designed) | the prompts in the domain's language, the model |
 | Parallel decomposition | a decomposer registered by role, read by `for_each_query`: every later step runs per part, the result grouped by part (section 5, "Branches and rewrites"; rough shape) | the prompt, the most parts worth searching |
 | Generated entries | the resolving source (section 6), an entries schema, a generator protocol | what to generate, the prompts |
 | Small-to-big | a `Take`'s `Window`: the chunks around each hit by position, in the partition of fields the hit shares (designed); a step arranging passages for display (later) | the fields (document, Điều, a recipe's step list), the window's size, set from evaluation |
@@ -2945,9 +2987,13 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   in-memory index and the quote judge, so a filter means the same in search and grading.
   Each quote's `where` is checked against the index's schema once, when the evaluator is
   built: a chunk doesn't know its schema, so the matcher can't check it.
-- **A run asks for every candidate:** the limit is the sum of the sources' depths, worked
-  out from the statement rather than given (after a merge, the union can exceed any one
-  depth but never their sum). A metric takes its own cut-off, so no caller needs fewer, and
+- **A run asks for every candidate:** the limit is `PreparedStatement.max_candidates`, the
+  sum of the scans' depths, each counted once per text its retrieve searches with (up to
+  the engine's `max_multi_queries` after `with_multi_query`), worked out from the
+  statement and the engine rather than given (after a merge, the union can exceed any
+  one depth but never their sum). It's an upper bound: a rewriter giving fewer texts
+  than the cap only raises the limit, which costs nothing. Why on the prepared
+  statement: it is what knows both the stages and the engine's cap. A metric takes its own cut-off, so no caller needs fewer, and
   a smaller limit would hide a chunk a source found but the rerank left low. The engine runs with `AlwaysValid` on a
   fixed corpus, so no gate hides a chunk; `where` is `Everything()` unless the caller
   evaluates under one asker's access.

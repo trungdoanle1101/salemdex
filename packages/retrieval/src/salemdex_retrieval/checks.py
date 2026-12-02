@@ -26,6 +26,22 @@ def check_positive_int(value: object, *, name: str) -> None:
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
 
 
+def check_non_negative_int(value: object, *, name: str) -> None:
+    """Check that `value` is an `int` of at least 0.
+
+    The type is compared exactly, so a `bool` is refused although it is an `int`.
+
+    Args:
+        value: The value to check, e.g. a position counted from 0.
+        name: What the value is called where it was given, named in the message.
+
+    Raises:
+        ValueError: `value` isn't an `int`, or is below 0.
+    """
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+
+
 def to_finite_float(value: object, *, name: str) -> float:
     """Return `value` as a `float`, after checking it is a finite real number.
 
