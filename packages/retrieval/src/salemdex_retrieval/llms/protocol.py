@@ -46,7 +46,10 @@ class LlmMessage:
             TypeError: `text` isn't a `str`.
         """
         if self.role not in ("user", "assistant"):
-            raise ValueError("a message can only have a 'user' or 'assistant' role")
+            raise ValueError(
+                "a message can only have a 'user' or 'assistant' role, "
+                f"got {self.role!r}"
+            )
         object.__setattr__(
             self, "text", to_stripped_str(self.text, name="a message's text")
         )
