@@ -1,5 +1,5 @@
 """The errors of a wrongly declared schema, of what doesn't fit one, of bad statements,
-of models that can't be loaded, and of rewrites that fail.
+of models that can't be loaded, of rewrites that fail, and of LLMs that give no reply.
 
 They live apart from `schema.py` and `chunks.py` so every module can raise them without
 importing the others.
@@ -49,4 +49,17 @@ class RewriteError(Exception):
     few texts, or the prompt is longer than its window. A search then goes on without
     the rewrite. Chain the model's own error as the cause. Any other error is a bug and
     should pass through.
+    """
+
+
+class LlmError(Exception):
+    """Raised when an LLM gives no usable reply.
+
+    The backend couldn't be reached or answered with an error, the call took longer
+    than the adapter's timeout, the model refused, or the prompt is longer than the
+    model's window. They share one error so a caller catches one; the backend's own
+    error is chained as the cause and tells them apart. A reply that comes but doesn't
+    serve (output that doesn't parse, or is cut off) isn't one: the caller judges it.
+    A role adapter turns it into its own error, such as `RewriteError`, so it never
+    reaches the engine.
     """

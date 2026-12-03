@@ -1,0 +1,100 @@
+"""The messages sent to an LLM: each message's checks, and the order every backend
+accepts (`check_messages`)."""
+
+import pytest
+
+from salemdex_retrieval.llms.protocol import LlmMessage, MessageRole, check_messages
+
+
+def conversation(*roles: MessageRole) -> list[LlmMessage]:
+    """Return one message per role, in order, each with some text."""
+    return [
+        LlmMessage(role=role, text=f"turn {position}")
+        for position, role in enumerate(roles)
+    ]
+
+
+# A message
+
+
+def test_a_messages_text_loses_the_whitespace_at_either_end() -> None:
+    message = LlmMessage(role="user", text="  thời hạn nộp hồ sơ\n")
+
+    assert message.text == "thời hạn nộp hồ sơ"
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\t"])
+def test_a_message_without_text_is_refused(text: str) -> None:
+    with pytest.raises(ValueError, match="a message's text"):
+        LlmMessage(role="user", text=text)
+
+
+def test_a_message_whose_text_isnt_a_str_is_refused() -> None:
+    with pytest.raises(TypeError, match="a message's text"):
+        LlmMessage(role="user", text=None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("role", ["system", "tool", "User", ""])
+def test_a_message_with_a_role_other_than_user_or_assistant_is_refused(
+    role: str,
+) -> None:
+    with pytest.raises(ValueError, match="'user' or 'assistant'"):
+        LlmMessage(role=role, text="instructions")  # type: ignore[arg-type]
+
+
+# The order of a conversation
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        pytest.param(("user",), id="one question"),
+        pytest.param(("user", "assistant", "user"), id="one example"),
+        pytest.param(
+            ("user", "assistant", "user", "assistant", "user"), id="two examples"
+        ),
+    ],
+)
+def test_a_conversation_alternating_from_a_user_message_to_a_user_message_passes(
+    roles: tuple[MessageRole, ...],
+) -> None:
+    check_messages(conversation(*roles))
+
+
+def test_a_conversation_can_be_any_sequence() -> None:
+    check_messages(tuple(conversation("user", "assistant", "user")))
+
+
+def test_an_empty_conversation_is_refused() -> None:
+    with pytest.raises(ValueError, match="at least one message"):
+        check_messages([])
+
+
+def test_a_conversation_starting_with_the_model_is_refused() -> None:
+    with pytest.raises(ValueError, match="start with a 'user' message"):
+        check_messages(conversation("assistant", "user"))
+
+
+def test_a_conversation_ending_with_the_model_is_refused_since_it_would_be_prefill() -> (
+    None
+):
+    with pytest.raises(ValueError, match="end with a 'user' message"):
+        check_messages(conversation("user", "assistant"))
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        pytest.param(("user", "user"), id="two questions"),
+        pytest.param(("user", "assistant", "assistant", "user"), id="two answers"),
+        pytest.param(
+            ("user", "assistant", "user", "user", "assistant", "user"),
+            id="late in the conversation",
+        ),
+    ],
+)
+def test_a_conversation_with_two_messages_of_one_role_in_a_row_is_refused(
+    roles: tuple[MessageRole, ...],
+) -> None:
+    with pytest.raises(ValueError, match="alternate"):
+        check_messages(conversation(*roles))
