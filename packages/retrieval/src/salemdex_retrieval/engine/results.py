@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from salemdex_retrieval.checks import check_non_negative_int, check_positive_int
 from salemdex_retrieval.chunks import Chunk
@@ -123,16 +124,17 @@ class SearchResult:
         multi_rewrites: The texts each multi-query rewriter the statement names
             gave, by its name, in the order the trail's positions count. Logged like
             `rewrites`: the names, not the texts.
-        failed_rewrites: The names of the rewriters of either kind that failed
-            (`RewriteError`), none of them in `rewrites` or `multi_rewrites`: the
-            chains searching with their texts found nothing.
+        failed_rewrites: Why each rewriter of either kind that failed did, by its
+            name: `"late"`, `"refused"` or `"error"` (`RewriteFailure`). None of them
+            is in `rewrites` or `multi_rewrites`: the chains searching with their
+            texts found nothing. Safe to log: names and codes, never text.
     """
 
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
     rewrites: Mapping[str, str]
     multi_rewrites: Mapping[str, tuple[str, ...]]
-    failed_rewrites: frozenset[str]
+    failed_rewrites: Mapping[str, RewriteFailure]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -289,6 +291,13 @@ class MultiRewritten:
             ValueError: `position` isn't an `int` of at least 0.
         """
         check_non_negative_int(self.position, name="position")
+
+
+# Why a rewrite failed, each pointing at a different fix: "late", past the engine's
+# deadline (a slow model); "refused", no free rewrite thread (too few, or too much
+# load); "error", the rewriter raised `RewriteError` (no usable output). Codes only, so
+# they can always be logged.
+type RewriteFailure = Literal["late", "refused", "error"]
 
 
 @dataclass(frozen=True, kw_only=True)

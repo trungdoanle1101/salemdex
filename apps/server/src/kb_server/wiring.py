@@ -264,7 +264,8 @@ def open_search_tools(
             },
             rerankers={CROSS_ENCODER: _build_reranker(settings)},
         )
-        yield engine.prepare(dense_then_rerank(depth=settings.rerank_depth))
+        with engine:
+            yield engine.prepare(dense_then_rerank(depth=settings.rerank_depth))
     finally:
         qdrant_client.close()
 

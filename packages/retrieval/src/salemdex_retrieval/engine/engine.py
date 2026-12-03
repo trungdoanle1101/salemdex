@@ -27,22 +27,40 @@ What's registered is private and read-only, and only `prepare` builds a prepared
 statement, so a statement runs only with what the app registered, and never
 unchecked. Like a prepared statement in SQL, with the slots fixed: the query, the
 limit and the filter.
+
+A search's rewrites run at once, in threads the engine keeps for its whole life, and
+the search waits for them until one deadline; a rewrite that is late, finds no free
+thread, or fails falls back to the query as asked. The app closes the engine when it
+stops (`close`, or a `with` block).
 """
 
 from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field
 from functools import partial
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import assert_never
 
-from salemdex_retrieval.checks import check_positive_int, to_stripped_str
+from salemdex_retrieval.checks import (
+    check_positive_float,
+    check_positive_int,
+    to_finite_float,
+    to_stripped_str,
+)
 from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders import DenseBinding, SparseBinding, VectorBinding
+from salemdex_retrieval.engine.call_pools import (
+    CallPool,
+    Done,
+    Late,
+    Outcome,
+    Raised,
+    Refused,
+)
 from salemdex_retrieval.engine.results import (
     AsAsked,
     Candidate,
@@ -52,6 +70,7 @@ from salemdex_retrieval.engine.results import (
     Passage,
     QueryLabel,
     Reranked,
+    RewriteFailure,
     Rewritten,
     SearchResult,
 )
@@ -98,13 +117,13 @@ _LOOKUP_SCORE = 1.0
 class Engine:
     """A search engine: the indexes, models and validity check statements run with.
 
-    Built once, for the whole life of the app. It's frozen and keeps read-only copies
-    of the mappings it's given, so nothing registered can change under a statement
-    already prepared. An app with nothing to check passes `AlwaysValid()`, which says
-    so explicitly.
+    Built once, for the whole life of the app, and closed when the app stops. It's
+    frozen and keeps read-only copies of the mappings it's given, so nothing
+    registered can change under a statement already prepared. An app with nothing to
+    check passes `AlwaysValid()`, which says so explicitly.
 
     Example:
-        engine = Engine(
+        with Engine(
             validity=AlwaysValid(),
             indexes={
                 "chunks": SearchableIndex(
@@ -113,7 +132,10 @@ class Engine:
             },
             rerankers={"bge": reranker},
             query_rewriters={"hyde": hyde},
-        )
+            rewrite_timeout_seconds=2.0,
+        ) as engine:
+            prepared = engine.prepare(statement)
+            ...
 
     Args:
         validity: Which chunks may be served now, asked at every gate.
@@ -130,6 +152,15 @@ class Engine:
             search; 5 by default. Every text costs a search of each scan after
             `with_multi_query`, so the cap bounds a search's work, and
             `PreparedStatement.max_candidates` counts with it.
+        rewrite_timeout_seconds: How long a search waits for its rewrites, all
+            together; 30 by default. A rewrite past it fails as `"late"` and keeps
+            running until it ends, since a thread can't be stopped: a rewriter should
+            bound its own work near this, e.g. with an HTTP timeout.
+        max_concurrent_rewrites: The most rewrites running at once, across every
+            search; 8 by default. A rewrite finding none free fails as `"refused"`
+            instead of waiting, so a slow model makes answers worse, never the
+            search slower. Allow for the rewriters a statement names times the
+            searches run at once, or rewrites are refused under ordinary load.
     """
 
     validity: InitVar[Validity]
@@ -140,6 +171,8 @@ class Engine:
         {}
     )
     max_multi_queries: InitVar[int] = 5
+    rewrite_timeout_seconds: InitVar[float] = 30.0
+    max_concurrent_rewrites: InitVar[int] = 8
 
     _validity: Validity = field(init=False, repr=False)
     _indexes: Mapping[str, SearchableIndex] = field(init=False, repr=False)
@@ -149,6 +182,7 @@ class Engine:
         init=False, repr=False
     )
     _max_multi_queries: int = field(init=False, repr=False)
+    _rewrite_pool: CallPool = field(init=False, repr=False)
 
     def __post_init__(
         self,
@@ -158,20 +192,30 @@ class Engine:
         query_rewriters: Mapping[str, QueryRewriter],
         multi_query_rewriters: Mapping[str, MultiQueryRewriter],
         max_multi_queries: int,
+        rewrite_timeout_seconds: float,
+        max_concurrent_rewrites: int,
     ) -> None:
-        """Check the registered names, and keep read-only copies of what's registered.
+        """Check the settings and the registered names, and keep read-only copies of
+        what's registered.
 
         Names must be given as statements hold them, stripped, or no statement could
-        name them.
+        name them. No rewrite thread starts until a search first rewrites.
 
         Raises:
-            TypeError: A name isn't a `str`.
+            TypeError: A name isn't a `str`, or `rewrite_timeout_seconds` isn't a
+                real number.
             ValueError: A name is empty, or has whitespace at either end; or a
                 rewriter's name is registered as both kinds, since a result and a
-                trail name a rewrite by its name alone; or `max_multi_queries` isn't
-                a positive `int`.
+                trail name a rewrite by its name alone; or `max_multi_queries` or
+                `max_concurrent_rewrites` isn't a positive `int`; or
+                `rewrite_timeout_seconds` is NaN, infinite or not above 0.
         """
         check_positive_int(max_multi_queries, name="max_multi_queries")
+        check_positive_int(max_concurrent_rewrites, name="max_concurrent_rewrites")
+        rewrite_timeout_seconds = to_finite_float(
+            rewrite_timeout_seconds, name="rewrite_timeout_seconds"
+        )
+        check_positive_float(rewrite_timeout_seconds, name="rewrite_timeout_seconds")
         to_check = (
             ("index", indexes),
             ("reranker", rerankers),
@@ -205,6 +249,28 @@ class Engine:
             MappingProxyType(dict(multi_query_rewriters)),
         )
         object.__setattr__(self, "_max_multi_queries", max_multi_queries)
+        object.__setattr__(
+            self,
+            "_rewrite_pool",
+            CallPool(
+                max_concurrent_calls=max_concurrent_rewrites,
+                timeout_seconds=rewrite_timeout_seconds,
+                thread_name_prefix="rewrite",
+            ),
+        )
+
+    def __enter__(self) -> Engine:  # noqa: PYI034
+        """Return the engine, to close it when the `with` block ends."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the engine; an error raised inside the block passes through."""
+        self.close()
 
     def prepare(self, statement: Statement) -> PreparedStatement:
         """Return `statement` checked against this engine, ready to run for any query.
@@ -250,6 +316,15 @@ class Engine:
             rewriters_used=_rewriters_used(statement.stages),
             multi_rewriters_used=_multi_rewriters_used(statement.stages),
         )
+
+    def close(self) -> None:
+        """Stop the rewrite threads, without waiting for rewrites still running.
+
+        A rewrite still running goes on until it ends. Afterwards, a statement that
+        names a rewriter raises when run. Why not wait: a hung rewrite would hold up
+        whoever closes the engine, such as a server shutting down.
+        """
+        self._rewrite_pool.close()
 
     def _check_stage(
         self, stage: Stage, *, searchable_index: SearchableIndex, index_name: str
@@ -412,12 +487,14 @@ class PreparedStatement:
         """Run the statement for `query`, and return its best passages, arranged too.
 
         The inputs are checked before any model is called or any index is read. Each
-        rewriter the statement names runs once, before the stages. One that fails
-        (`RewriteError`) is skipped: the chains searching with its texts find nothing,
-        and the rest of the statement runs, so a statement with a chain on the query
-        as asked never does worse than without the rewrite. A statement whose every
-        chain reads a failed rewrite returns no passages, with the rewrite in
-        `failed_rewrites`.
+        rewriter the statement names runs once, before the stages, all of them at
+        once, and the search waits for them until the engine's
+        `rewrite_timeout_seconds`. A rewrite that fails is skipped: past the deadline
+        (`"late"`), finding no free thread (`"refused"`) or raising `RewriteError`
+        (`"error"`). The chains searching with its texts find nothing, and the rest of
+        the statement runs, so a statement with a chain on the query as asked never
+        does worse than without the rewrite. A statement whose every chain reads a
+        failed rewrite returns no passages, with the rewrite in `failed_rewrites`.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
@@ -447,19 +524,18 @@ class PreparedStatement:
             SchemaMismatchError: `where` uses a field that isn't in the schema of the
                 statement's index, or a lookup's parsed filter does. An error from a
                 lookup's parser passes through.
+            RuntimeError: The statement names a rewriter and the engine is closed.
         """
         query = to_stripped_str(query, name="query")
         check_positive_int(limit, name="limit")
         self._check_filter(where)
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
-        rewrites = self._rewrite(query)
-        multi_rewrites = self._multi_rewrite(query)
+        rewritten = self._rewrite_all(query)
         [candidates] = self._execute_stages(
             stages,
             query=query,
-            rewrites=rewrites,
-            multi_rewrites=multi_rewrites,
+            rewritten=rewritten,
             where=where,
         )
         match last:
@@ -475,28 +551,9 @@ class PreparedStatement:
                 return SearchResult(
                     passages=tuple(passages),
                     stretches=arrange_stretches(passages, window=window),
-                    rewrites=MappingProxyType(
-                        {
-                            rewriter: rewritten_query
-                            for rewriter, rewritten_query in rewrites.items()
-                            if rewritten_query is not None
-                        }
-                    ),
-                    multi_rewrites=MappingProxyType(
-                        {
-                            rewriter: rewritten_queries
-                            for rewriter, rewritten_queries in multi_rewrites.items()
-                            if rewritten_queries is not None
-                        }
-                    ),
-                    failed_rewrites=frozenset(
-                        {
-                            rewriter
-                            for kind in (rewrites, multi_rewrites)
-                            for rewriter, rewritten in kind.items()
-                            if rewritten is None
-                        }
-                    ),
+                    rewrites=MappingProxyType(rewritten.rewrites),
+                    multi_rewrites=MappingProxyType(rewritten.multi_rewrites),
+                    failed_rewrites=MappingProxyType(rewritten.failed_rewrites),
                 )
             case _:
                 raise AssertionError("replay guarantees a Take ends every statement")
@@ -506,8 +563,7 @@ class PreparedStatement:
         stages: Iterable[Stage],
         *,
         query: str,
-        rewrites: Mapping[str, str | None],
-        multi_rewrites: Mapping[str, tuple[str, ...] | None],
+        rewritten: _Rewrites,
         where: Filter,
     ) -> list[list[Candidate]]:
         """Return the candidate lists `stages` leave, a union's branches' side by side.
@@ -519,9 +575,8 @@ class PreparedStatement:
         Args:
             stages: The chain's stages, without the final `Take`.
             query: The query as asked; reranks judge against it.
-            rewrites: Each named rewriter's text, or `None` if its rewrite failed.
-            multi_rewrites: Each named multi-query rewriter's texts, or `None` if its
-                rewrite failed.
+            rewritten: What the statement's rewrites gave; a rewriter missing from
+                `rewrites` and `multi_rewrites` failed, and its chains find nothing.
             where: The run's filter, applied inside every read of the index.
 
         Raises:
@@ -540,7 +595,7 @@ class PreparedStatement:
         for stage in stages:
             match stage:
                 case WithQuery(rewritten_by=rewriter):
-                    text = rewrites[rewriter]
+                    text = rewritten.rewrites.get(rewriter)
                     searched = (
                         ()
                         if text is None
@@ -549,7 +604,7 @@ class PreparedStatement:
                         )
                     )
                 case WithMultiQuery(rewritten_by=multi_rewriter):
-                    texts = multi_rewrites[multi_rewriter]
+                    texts = rewritten.multi_rewrites.get(multi_rewriter)
                     searched = (
                         ()
                         if texts is None
@@ -583,8 +638,7 @@ class PreparedStatement:
                         for candidates in self._execute_stages(
                             branch,
                             query=query,
-                            rewrites=rewrites,
-                            multi_rewrites=multi_rewrites,
+                            rewritten=rewritten,
                             where=where,
                         )
                     ]
@@ -595,7 +649,7 @@ class PreparedStatement:
                     # or its rewrite failed; never the text this chain searched with
                     if (
                         rewriter is not None
-                        and (text := rewrites[rewriter]) is not None
+                        and (text := rewritten.rewrites.get(rewriter)) is not None
                     ):
                         judged: _QueryText[AsAsked | Rewritten] = _QueryText(
                             text=text, label=Rewritten(rewriter=rewriter)
@@ -616,69 +670,58 @@ class PreparedStatement:
                     assert_never(stage)
         return lists
 
-    def _rewrite(self, query: str) -> Mapping[str, str | None]:
-        """Return each rewriter the statement names with its text; `None` if it failed.
+    def _rewrite_all(self, query: str) -> _Rewrites:
+        """Run every rewriter the statement names at once, and return what each gave.
 
         Raises:
-            TypeError: A rewriter returned something other than a `str`.
-            ValueError: A rewriter returned an empty text, breaking its contract.
+            TypeError: A rewriter returned something other than a `str`, or a
+                multi-query rewriter something other than a sequence of them.
+            ValueError: A rewriter returned an empty text, or a multi-query rewriter
+                no texts, an empty text, two alike or more than the engine's
+                `max_multi_queries`, breaking its contract.
+            RuntimeError: The engine is closed.
+            Exception: A rewriter raised something other than `RewriteError` by the
+                deadline.
         """
-        result: dict[str, str | None] = {}
+        calls: dict[str, Callable[[], object]] = {}
         for name in self._rewriters_used:
             rewriter = self._engine._query_rewriters[name]
-            try:
-                rewritten = to_stripped_str(
-                    rewriter.rewrite(query), name=f"the text of query rewriter {name!r}"
-                )
-                result[name] = rewritten
-            except RewriteError:
-                result[name] = None
-        return result
+            calls[name] = partial(rewriter.rewrite, query)
 
-    def _multi_rewrite(self, query: str) -> Mapping[str, tuple[str, ...] | None]:
-        """Return each multi-query rewriter the statement names with its stripped texts.
-
-        A rewriter that failed (`RewriteError`) has `None`.
-
-        Raises:
-            TypeError: A rewriter returned a single `str`, or a text that isn't one.
-            ValueError: A rewriter returned no texts, an empty text, two alike or more
-                than the engine's `max_multi_queries`, breaking its contract.
-        """
-        result: dict[str, tuple[str, ...] | None] = {}
         for name in self._multi_rewriters_used:
-            rewriter = self._engine._multi_query_rewriters[name]
-            try:
-                rewritten_queries = rewriter.rewrite_into_queries(query)
-                if isinstance(rewritten_queries, str):
-                    raise TypeError(
-                        f"multi-query rewriter {name!r} returned a single text, "
-                        "expected a sequence of texts"
-                    )
-                if not rewritten_queries:
-                    raise ValueError(f"multi-query rewriter {name!r} returned no texts")
-                cap = self._engine._max_multi_queries
-                if len(rewritten_queries) > cap:
-                    raise ValueError(
-                        f"multi-query rewriter {name!r} "
-                        f"returned {len(rewritten_queries)} texts; "
-                        f"the engine allows at most {cap} (max_multi_queries)"
-                    )
-                stripped = tuple(
-                    to_stripped_str(
-                        rewritten,
-                        name=f"text {position} of multi-query rewriter {name!r}",
-                    )
-                    for position, rewritten in enumerate(rewritten_queries)
+            multi_rewriter = self._engine._multi_query_rewriters[name]
+            calls[name] = partial(multi_rewriter.rewrite_into_queries, query)
+
+        try:
+            outcomes = self._engine._rewrite_pool.run_all(calls)
+        except RuntimeError as error:
+            raise RuntimeError("the engine is closed: no rewrite can start") from error
+
+        failed_rewrites: dict[str, RewriteFailure] = {}
+        rewrites: dict[str, str] = {}
+        for name in self._rewriters_used:
+            done_or_failure = _done_or_failure(outcomes[name])
+            if isinstance(done_or_failure, Done):
+                rewrites[name] = _checked_text(done_or_failure.value, rewriter=name)
+            else:
+                failed_rewrites[name] = done_or_failure
+
+        multi_rewrites: dict[str, tuple[str, ...]] = {}
+        for name in self._multi_rewriters_used:
+            done_or_failure = _done_or_failure(outcomes[name])
+            if isinstance(done_or_failure, Done):
+                multi_rewrites[name] = _checked_queries(
+                    done_or_failure.value,
+                    rewriter=name,
+                    max_queries=self._engine._max_multi_queries,
                 )
-                if len(set(stripped)) != len(stripped):
-                    raise ValueError(
-                        f"multi-query rewriter {name!r} returned identical texts"
-                    )
-                result[name] = stripped
-            except RewriteError:
-                result[name] = None
-        return result
+            else:
+                failed_rewrites[name] = done_or_failure
+        return _Rewrites(
+            rewrites=MappingProxyType(rewrites),
+            multi_rewrites=MappingProxyType(multi_rewrites),
+            failed_rewrites=MappingProxyType(failed_rewrites),
+        )
 
     def _check_filter(self, where: Filter) -> None:
         """Check that `where` is a filter fitting the statement's index.
@@ -718,6 +761,16 @@ class PreparedStatement:
             AttributeError: Always.
         """
         raise AttributeError(f"a PreparedStatement can't be changed ({name})")
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Rewrites:
+    """What a search's rewrites gave: each rewriter the statement names is in exactly
+    one of the three, by its name."""
+
+    rewrites: Mapping[str, str]
+    multi_rewrites: Mapping[str, tuple[str, ...]]
+    failed_rewrites: Mapping[str, RewriteFailure]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1123,3 +1176,77 @@ def _count_candidates(stages: Iterable[Stage], *, max_multi_queries: int) -> int
             case _:
                 assert_never(stage)
     return count
+
+
+def _done_or_failure(outcome: Outcome[object]) -> Done[object] | RewriteFailure:
+    """Return the call that finished, or why the rewrite failed.
+
+    Raises:
+        Exception: The rewriter raised something other than `RewriteError`.
+    """
+    # The `Done` itself, not its value: a rewriter wrongly returning None must reach
+    # the contract check, not pass for a failed rewrite
+    match outcome:
+        case Done():
+            return outcome
+        case Late():
+            return "late"
+        case Refused():
+            return "refused"
+        case Raised(error=RewriteError()):
+            return "error"
+        case Raised(error=error):
+            # Not a rewrite failing but a bug: other errors pass through execute
+            raise error
+        case _:
+            assert_never(outcome)
+
+
+def _checked_text(value: object, *, rewriter: str) -> str:
+    """Return the text a query rewriter gave, stripped, after checking its contract.
+
+    Raises:
+        TypeError: `value` isn't a `str`.
+        ValueError: `value` is empty or only whitespace.
+    """
+    return to_stripped_str(value, name=f"the text of query rewriter {rewriter!r}")
+
+
+def _checked_queries(
+    value: object, *, rewriter: str, max_queries: int
+) -> tuple[str, ...]:
+    """Return the texts a multi-query rewriter gave, stripped, after checking its
+    contract.
+
+    Raises:
+        TypeError: `value` is a `str` or isn't a sequence, or one of its texts isn't
+            a `str`.
+        ValueError: `value` holds no texts, more than `max_queries`, an empty text,
+            or two alike once stripped.
+    """
+    # A `str` is a sequence of texts too, one per letter; a set's order would change
+    # the positions from run to run
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise TypeError(
+            f"multi-query rewriter {rewriter!r} returned a {type(value).__name__}, "
+            "expected a sequence of texts"
+        )
+    if not value:
+        raise ValueError(f"multi-query rewriter {rewriter!r} returned no texts")
+
+    if len(value) > max_queries:
+        raise ValueError(
+            f"multi-query rewriter {rewriter!r} "
+            f"returned {len(value)} texts; "
+            f"the engine allows at most {max_queries} (max_multi_queries)"
+        )
+    stripped = tuple(
+        to_stripped_str(
+            rewritten,
+            name=f"text {position} of multi-query rewriter {rewriter!r}",
+        )
+        for position, rewritten in enumerate(value)
+    )
+    if len(set(stripped)) != len(stripped):
+        raise ValueError(f"multi-query rewriter {rewriter!r} returned identical texts")
+    return stripped

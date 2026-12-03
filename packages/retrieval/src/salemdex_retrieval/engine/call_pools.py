@@ -170,7 +170,7 @@ class CallPool:
             future = self._executor.submit(call)
         except RuntimeError as error:
             self._slots.release()
-            raise RuntimeError("the call pool is closed: no call can start") from error
+            raise RuntimeError("the pool is closed: no call can start") from error
         future.add_done_callback(lambda _: self._slots.release())
         return future
 

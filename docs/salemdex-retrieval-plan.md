@@ -142,11 +142,15 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `with_multi_query`: the `MultiQuery` state, the `WithMultiQuery` stage,
   `MultiRewritten(rewriter, position)` in `Found.query`, `SearchResult.multi_rewrites`,
   the engine's cap `max_multi_queries`, and `PreparedStatement.max_candidates`, which
-  evaluation's runs now ask for. Next: the rewriters run at once with a deadline, in a
-  thread pool per engine whose `run_all` reports outcomes and leaves the policy to the
-  rewrites (section 11, gap 5, settled 2026-12-02), then the LLM protocol
-  under the rewriters (section 11), then evaluation of HyDE and multi-query against the
-  dense baseline. Rough shape
+  evaluation's runs now ask for. **Built** (2026-12-03): the rewriters run at once with
+  one deadline, in the engine's `CallPool` (`engine/call_pools.py`), whose `run_all`
+  reports outcomes and leaves the policy to the rewrites;
+  `Engine(rewrite_timeout_seconds=…, max_concurrent_rewrites=…)`, `Engine.close()` and
+  `with Engine(…)`, and `SearchResult.failed_rewrites` saying why each failed
+  (`RewriteFailure`: `"late"`, `"refused"`, `"error"`); section 11, gap 5. Tested in
+  `tests/engine/test_rewrites_at_once.py`. Next: the LLM protocol under the rewriters
+  (section 11), then evaluation of HyDE and multi-query against the dense baseline.
+  Rough shape
   (2026-12-01): parallel decomposition as
   `for_each_query(decomposed_by=…)`, each part searched as the query with a grouped
   result.
@@ -716,11 +720,14 @@ union(
   `SearchResult` beside the question as asked, including a text only a rerank read. The
   trail holds names, ranks and scores so it can always be logged: `Found` records which
   text found a candidate, and the rerank's entry which question it read.
-  - Built as `rewrites` (name → text), `failed_rewrites` (names, of either kind) and
-    `multi_rewrites` (name → texts, in the order `MultiRewritten.position` counts). A
-    failed name is in no mapping. Why apart: a reader of the texts gets a plain `str`; a reader of the
-    failures (logging, counting) gets one set whatever the kind, which one namespace
-    allows. The cost: "each name in exactly one of them" holds by construction (all are
+  - Built as `rewrites` (name → text), `failed_rewrites` (name → why it failed, of
+    either kind: `"late"`, `"refused"` or `"error"`; a set of names until 2026-12-03)
+    and `multi_rewrites` (name → texts, in the order `MultiRewritten.position` counts).
+    A failed name is in neither of the others. Why apart: a reader of the texts gets a
+    plain `str`; a reader of the failures (logging, counting) gets one mapping whatever
+    the kind, which one namespace allows. Why the reason: each points at a different
+    fix (a slow model, too few rewrite threads, unusable output), and codes are safe
+    to log. The engine reports them and the app logs them: the package logs nothing. The cost: "each name in exactly one of them" holds by construction (all are
     built from one value per run) and by a test, not by type.
   - The texts come from the asker's query and may quote it: log the names, not the
     texts.
@@ -737,9 +744,9 @@ union(
   (federated search) changes that lookup, and the stage would carry each branch's index.
 - **Branches can run in parallel:** none waits on another, so the slowest (a rewrite
   waiting on an LLM) sets the time. The engine's concern; the syntax allows it. The
-  rewriters run at once first (section 11, gap 5: sync, with threads inside the
-  engine); the branches themselves still run one after another, until profiling shows
-  the scans matter.
+  rewriters run at once (built 2026-12-03; section 11, gap 5: sync, with threads inside
+  the engine); the branches themselves still run one after another, until profiling
+  shows the scans matter.
 - **`prepare` and `replay` walk the tree:** a `Union` stage holds its branches' chains,
   each replayed and checked as a statement would be, without the `take`. A statement
   starting with a union replays from `union(…)`; `str()` writes it the same way, each
@@ -1442,7 +1449,8 @@ index.put(embedded)
   independent statements run in a thread pool as concurrently as with `asyncio.gather`. Two gaps
   remain:
   - inside one statement, sources run one after another (roughly 50–100 ms per extra source). A
-    thread pool inside `execute` can remove that without changing any API;
+    thread pool inside `execute` can remove that without changing any API, as the rewrites'
+    already does (section 11, gap 5);
   - a thread can't be cancelled: a controller's timeout stops waiting, but the statement runs to
     its end. `execute` will check a deadline between stages, and adapters set timeouts on their
     HTTP clients. An abandoned statement only reads, so only work is lost.
@@ -2505,8 +2513,9 @@ in its trace (planned, section 5).
      belongs in the engine, not each adapter. Per-stage durations on the result (numbers
      only, so they can be logged) serve latency work and evaluation's timing per
      question. With the LLM adapter: it shapes the protocol. The rewriters' deadline
-     comes with gap 5's thread pool (settled 2026-12-02): a rewrite past it counts as
-     failed; the adapter's own timeout bounds the work left behind. The mechanism is
+     came with gap 5's thread pool (built 2026-12-03): a rewrite past it fails as
+     `"late"`; the adapter's own timeout bounds the work left behind. Per-stage
+     durations are still to come. The mechanism is
      the same for every model call; when embedders or rerankers are called remotely,
      their stages get deadlines from it too, each with its own policy (gap 3).
   3. **Failure semantics only for rewriters.** The embedder, the index and the reranker
@@ -2544,10 +2553,25 @@ in its trace (planned, section 5).
      `execute` can be added beside this one without changing any statement. Streaming
      answers don't need it: an async route can run `execute` in a thread and stream
      the LLM's answer itself.
+     - **Built for rewrites** (2026-12-03). The engine builds its own `CallPool` from
+       `rewrite_timeout_seconds` (30 by default) and `max_concurrent_rewrites` (8),
+       never taking one from the app. Why: the pool must never be shared with calls a
+       search can't do without (the bulkhead below), and only the engine can keep that
+       promise if it owns the pool. Every rewriter a statement names, of either kind,
+       runs in one `run_all`, so one deadline covers them all (their names share one
+       namespace, so one mapping holds the calls). The outcomes map to the rewrite
+       policy in the search's own thread: late, refused and `RewriteError` become
+       `failed_rewrites`, any other error is raised again, and the contract checks run
+       on a finished value, so a broken contract still raises from `execute`. The
+       engine has `close()` and `with`; the server closes it with its Qdrant client in
+       `open_search_tools`. After `close`, a statement naming a rewriter raises
+       `RuntimeError`. Open: the 30 s default is a placeholder, to be set from a
+       measured rewrite latency once the LLM adapter exists; the server's own search
+       concurrency limit (`503` when full) isn't built.
      - **One mechanism, a policy per stage** (decided 2026-12-02). Embedding, reranking
        and rewriting are all model calls, and whether each runs locally or in the cloud
        is the app's choice, so nothing here is tied to a role or to where a model runs.
-       The pool is a mechanism, named by what it does (e.g. `_CallPool`: run calls at
+       The pool is a mechanism, named by what it does (`CallPool`: run calls at
        once, with one deadline, refusing calls when full), and `run_all` reports each
        call's outcome (done with a value, late, refused, raised) without deciding what
        it means. Each stage decides: a rewrite turns late, refused and `RewriteError`

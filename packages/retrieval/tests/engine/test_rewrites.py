@@ -111,6 +111,8 @@ def rewriting_engine(
     reranker: QuerySpyReranker | None = None,
     validity: SpyValidity | None = None,
     max_multi_queries: int = 5,
+    rewrite_timeout_seconds: float = 30.0,
+    max_concurrent_rewrites: int = 8,
 ) -> Engine:
     """Return an engine with the scans "dense" (finding A, then B) and "title" (B)."""
     return Engine(
@@ -128,6 +130,8 @@ def rewriting_engine(
         query_rewriters=query_rewriters,
         multi_query_rewriters=multi_query_rewriters or {},
         max_multi_queries=max_multi_queries,
+        rewrite_timeout_seconds=rewrite_timeout_seconds,
+        max_concurrent_rewrites=max_concurrent_rewrites,
     )
 
 
@@ -270,7 +274,7 @@ def test_a_rerank_whose_rewrite_failed_judges_against_the_query_as_asked() -> No
     assert reranker.queries == [QUERY]
     # The trail says what was read; failed_rewrites says why
     assert {entry.query for entry in reranked_entries(result)} == {AsAsked()}
-    assert result.failed_rewrites == {"clarify"}
+    assert result.failed_rewrites == {"clarify": "error"}
 
 
 def test_a_rerank_reading_a_rewriter_the_engine_didnt_register_is_refused() -> None:
@@ -449,7 +453,7 @@ def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
     # Nothing to search with: an empty result, and no work spent on getting it
     assert result.passages == ()
     assert result.stretches == ()
-    assert result.failed_rewrites == {"hyde"}
+    assert result.failed_rewrites == {"hyde": "error"}
     assert embedder.calls == []
     assert index.searches == []
     assert validity.calls == []
@@ -484,7 +488,7 @@ def test_the_result_holds_each_rewrite_by_its_rewriters_name_stripped() -> None:
     result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.rewrites == {"hyde": HYDE_TEXT}
-    assert result.failed_rewrites == frozenset()
+    assert result.failed_rewrites == {}
 
 
 def test_the_result_names_each_failed_rewrite_and_holds_no_text_for_it() -> None:
@@ -500,7 +504,7 @@ def test_the_result_names_each_failed_rewrite_and_holds_no_text_for_it() -> None
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.rewrites == {"hyde": HYDE_TEXT}
-    assert result.failed_rewrites == {"clarify"}
+    assert result.failed_rewrites == {"clarify": "error"}
 
 
 def test_a_statement_without_rewrites_gives_a_result_without_any() -> None:
@@ -509,7 +513,7 @@ def test_a_statement_without_rewrites_gives_a_result_without_any() -> None:
     result = engine.prepare(ASKED_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.rewrites == {}
-    assert result.failed_rewrites == frozenset()
+    assert result.failed_rewrites == {}
 
 
 def test_the_rewrites_on_a_result_cannot_be_changed() -> None:
@@ -704,7 +708,7 @@ def test_the_result_holds_the_stripped_texts_by_the_rewriters_name() -> None:
 
     assert result.multi_rewrites == {"rewordings": ("một", "hai")}
     assert result.rewrites == {}
-    assert result.failed_rewrites == frozenset()
+    assert result.failed_rewrites == {}
 
 
 def test_a_union_holds_the_query_as_asked_beside_the_rewordings() -> None:
@@ -733,7 +737,7 @@ def test_a_failed_multi_query_rewrite_is_named_with_the_other_failures() -> None
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.failed_rewrites == {"hyde", "rewordings"}
+    assert result.failed_rewrites == {"hyde": "error", "rewordings": "error"}
     assert result.multi_rewrites == {}
     found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
     assert {entry.query for entry in found} == {AsAsked()}
@@ -757,7 +761,7 @@ def test_a_chain_whose_multi_query_rewrite_failed_finds_nothing(
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.passages == ()
-    assert result.failed_rewrites == {"rewordings"}
+    assert result.failed_rewrites == {"rewordings": "error"}
     assert embedder.calls == []
 
 
@@ -767,6 +771,21 @@ def test_a_chain_whose_multi_query_rewrite_failed_finds_nothing(
         pytest.param([], ValueError, "returned no texts", id="no texts"),
         pytest.param(
             "một hai", TypeError, "a sequence of texts", id="one str, not a sequence"
+        ),
+        pytest.param(
+            None,
+            TypeError,
+            "a sequence of texts",
+            id="nothing returned, not a sequence",
+        ),
+        pytest.param(
+            (text for text in ["một", "hai"]),
+            TypeError,
+            "a sequence of texts",
+            id="a generator, not a sequence",
+        ),
+        pytest.param(
+            {"một", "hai"}, TypeError, "a sequence of texts", id="a set, not a sequence"
         ),
         pytest.param(["một", " một "], ValueError, "identical", id="two alike"),
         pytest.param(
