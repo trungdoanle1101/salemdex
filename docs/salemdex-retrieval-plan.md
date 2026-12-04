@@ -54,6 +54,11 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   - `checks.py`: `check_positive_int`, `to_finite_float`, `to_stripped_str`, shared by
     every layer;
   - `rerankers/`: the `Reranker` protocol, `score_texts`, and `FakeReranker`;
+  - `llms/`: the `Llm` protocol (`generate(messages, *, system_prompt,
+    max_output_tokens, temperature, output_schema)` returning an `LlmResponse` of text and
+    `reached_output_limit`), `LlmMessage`, `check_messages`, `errors.LlmError`, and
+    `FakeLlm` (scripted replies, recorded calls); `rewriters/`: the two rewriter
+    protocols, and `LlmQueryRewriter` and `LlmMultiQueryRewriter` over any `Llm`;
   - `engine/stages.py`: `Retrieve` (scans by name, `scan(name, depth=…)`), `Merge`
     with `Rrf`, `Rerank` (a reranker by name), `Take` (no limit, an optional `Window`),
     as plain data naming what the engine registered;
@@ -95,6 +100,11 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
     with a real model set, every adapter's tests (`KB_TEST_EMBEDDER_MODEL`,
     `KB_TEST_SPARSE_EMBEDDER_MODEL`, `KB_TEST_RERANKER_MODEL`); not yet run on a trained
     SPLADE model; `tests/test_extras.py` checks no core import loads an extra's library.
+  - Behind the `openai-compatible` extra (`httpx`): `llms/openai_compatible.py`
+    (`OpenAICompatibleLlm`), for any server offering `POST /v1/chat/completions`
+    (Ollama, vLLM, llama.cpp, LM Studio). Tested with `httpx.MockTransport` in
+    `tests/llms/test_openai_compatible.py` and, against a real server, when
+    `KB_TEST_LLM_URL` and `KB_TEST_LLM_MODEL` are set.
 - **In progress** (as of 2026-11-26): **hybrid search** (section 6, "Sparse vectors"),
   with evaluation paused at the old/new gate (step 5 below). Built: the `Sparse` vector,
   both indexes, `SparseEmbedder` and `SparseBinding`, the engine's sparse sources, and two
@@ -148,9 +158,15 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `Engine(rewrite_timeout_seconds=…, max_concurrent_rewrites=…)`, `Engine.close()` and
   `with Engine(…)`, and `SearchResult.failed_rewrites` saying why each failed
   (`RewriteFailure`: `"late"`, `"refused"`, `"error"`); section 11, gap 5. Tested in
-  `tests/engine/test_rewrites_at_once.py`. Next: the LLM protocol under the rewriters
-  (section 11), then evaluation of HyDE and multi-query against the dense baseline.
-  Rough shape
+  `tests/engine/test_rewrites_at_once.py`. **Built** (2026-12-03): the LLM protocol
+  under the rewriters (`llms/`; section 11, "The rewriter protocol and the LLM protocol
+  under it"), the scripted `FakeLlm`, and `LlmQueryRewriter` and `LlmMultiQueryRewriter`
+  (`rewriters/llm.py`). **Built** (2026-12-04): `OpenAICompatibleLlm`
+  (`llms/openai_compatible.py`, the `openai-compatible` extra), run against Ollama with
+  `qwen3:4b-instruct`, which keeps to a JSON schema. Tested in `tests/llms/` and
+  `tests/rewriters/`. Next: evaluation of HyDE and multi-query against the dense
+  baseline, which needs the prompts in Vietnamese (the app's; where they live is to
+  decide) and the run on the question set. Rough shape
   (2026-12-01): parallel decomposition as
   `for_each_query(decomposed_by=…)`, each part searched as the query with a grouped
   result.
@@ -2259,7 +2275,7 @@ stage kinds afterwards is cheap.
   | In a later package (e.g. `salemdex_agents`) | Why separate |
   |---|---|
   | the controller, agent loops, LLM tools | the controller sits above the engine (section 8); a package boundary makes that layering real |
-  | answer generation, LLM providers | separate dependencies; retrieval stays usable without an LLM |
+  | answer generation | separate dependencies; retrieval stays usable without an LLM |
 
   Why the split also helps safety: an agents package uses retrieval's public API, where
   the only way to run a statement is a prepared statement given a filter. Statements hold
@@ -2329,10 +2345,20 @@ src/salemdex_retrieval/
     engine.py              Engine (the registry, prepare) and PreparedStatement (execute):
                            the filter in every source, the validity gate where candidates
                            enter and before Take
+    call_pools.py          CallPool: model calls at once, one deadline, refused when full
 
   rerankers/               with the rerank stage
     protocol.py  fake.py
     huggingface.py         HuggingFaceReranker: a one-label CrossEncoder, same extra
+
+  rewriters/               with the with_query and with_multi_query stages
+    protocol.py            QueryRewriter, MultiQueryRewriter
+    llm.py                 LlmQueryRewriter, LlmMultiQueryRewriter: over any Llm
+
+  llms/                    the models writing text, for the roles built on them
+    protocol.py            Llm, LlmMessage, LlmResponse, check_messages
+    fake.py                FakeLlm: scripted replies, recorded calls
+    openai_compatible.py   OpenAICompatibleLlm, behind the `openai-compatible` extra
 
   _huggingface.py          what both adapters share: the device, load_model
 
@@ -2599,24 +2625,63 @@ in its trace (planned, section 5).
   7. **No caching** of query embeddings and rewrites, keyed by model identity and text;
      a knowledge base gets the same questions again and again. A wrapper over the
      existing protocols, with no engine change. Lowest.
-- **The rewriter protocol and the LLM protocol under it** (next, for "Branches and
-  rewrites", section 5):
-  - **Where the LLM protocol lives.** Section 12 lists rewrites as retrieval techniques
-    over an LLM protocol, while section 10 puts LLM providers in the later agents
-    package, which retrieval mustn't import. Leaning: a small protocol in
-    `salemdex_retrieval`, as the embedders' are, with adapters behind extras.
-  - **Adapters, provider-neutral:** OpenAI-compatible HTTP covers the local servers
-    (Ollama, vLLM, llama.cpp, LM Studio); an Anthropic adapter covers Claude. The
-    protocol asks only what every supported model can do, or adapters declare what they
-    support (JSON schemas, system prompts). Multi-query's list of rewordings likely needs
-    structured output: a small model is more reliable with a schema.
-  - **Correct with a bad model:** every failure has a defined path (output that doesn't
-    parse, too few texts, a timeout, a prompt longer than the model's window), pinned by
-    a fake LLM that returns broken output, as `FakeDenseEmbedder` pins the embedders.
-    Model quality is evaluation's concern, not the framework's tests'.
-  - **What identifies a model** in runs and provenance: an Ollama tag can move after a
-    `pull`, so its digest; a cloud model's dated id. Generated texts vary across model
-    versions even at temperature 0, so runs record the texts and the model.
+- **The rewriter protocol and the LLM protocol under it** (built 2026-12-03 and
+  2026-12-04, for "Branches and rewrites", section 5):
+  - **Two layers.** The engine calls only role protocols, named by what they do
+    (`QueryRewriter`, `MultiQueryRewriter`, `Reranker`, later a decomposer); the LLM
+    protocol is one way to fill a role, which the engine never sees. Role adapters
+    (`LlmQueryRewriter`) pair an `Llm` with the app's prompt, so prompts in the domain's
+    language never enter the engine. It covers every call where a model writes text:
+    rewrites, decomposition, a generative rerank, judges, answers. Not embeddings (text
+    to vector, the embedder protocols) nor a rerank scored from a model's own yes/no
+    probabilities (a local cross-encoder; chat APIs don't give them).
+  - **Where it lives: `salemdex_retrieval/llms/`**, as the embedders' protocols do, with
+    adapters behind extras. The rewriters and the LLM judges both need it, and an agents
+    package will import retrieval anyway. It's a `Protocol`, so adapters fit it by shape
+    without importing it: moving it to a shared package when agents arrive breaks none.
+    `llms/` imports no role; the roles' adapters live with their roles
+    (`rewriters/llm.py`), as `rerankers/huggingface.py` does.
+  - **The call:** `generate(messages, *, system_prompt, max_output_tokens, temperature,
+    output_schema) -> LlmResponse(text, reached_output_limit)`.
+    - Messages are `user` and `assistant` turns, so few-shot answers and, later,
+      conversations are real turns; `check_messages` holds the order every backend
+      takes (from a user turn to a user turn, alternating). The system prompt is its own
+      argument: backends place it differently, and it comes once.
+    - `max_output_tokens` is required, so every call bounds its own work and a
+      generation can't run until the deadline and hold its pool thread.
+    - `output_schema` is a plain JSON Schema, in the subset every backend takes; each
+      adapter wraps it as its backend expects. The reply comes back as text: the role
+      parses and checks it, since only the role knows what a usable reply is, and a
+      server may ignore the schema.
+    - `reached_output_limit` tells a cut-off reply from a finished one. Refusals and
+      content filters raise instead.
+    - Left out until a caller needs them: streaming, tools, images, token counts (the
+      server's, when they come: words can't count another model's tokens) and the
+      model's identity on the reply.
+  - **Correct with a bad model:** every failure has a defined path. The adapter turns
+    each way the backend fails into `LlmError`; the rewriters turn that, an empty reply,
+    a cut-off one, output that doesn't parse or holds no usable text into
+    `RewriteError`, so the search falls back to the query as asked; any other error is a
+    bug and fails the search. Pinned with `FakeLlm`, as `FakeDenseEmbedder` pins the
+    embedders. Model quality is evaluation's concern, not the framework's tests'.
+  - **Rewriter settings are checked at construction** (the prompt, the token limit, a
+    temperature from 0 to 1): unchecked, a setting the backend refuses would fail every
+    rewrite, and every search would quietly go on without it. A multi-query rewriter's
+    `max_multi_queries` must be at most the engine's; the wiring sets both from one
+    setting.
+  - **`OpenAICompatibleLlm`** covers Ollama, vLLM, llama.cpp and LM Studio over plain
+    `httpx`, not OpenAI's SDK, which follows OpenAI's API and retries by default. One
+    client for every call, so connections are reused; closed after the engine. No
+    retries: a retry seldom fits the deadline, and a failed rewrite already falls back.
+    Its timeout applies per step, and the read covers the generation, so it sits a
+    little under `rewrite_timeout_seconds`. Error messages name status codes, never the
+    body, which may quote the prompt. Ollama keeps to a schema through `response_format`
+    (checked 2026-12-04 with `qwen3:4b-instruct`). An Anthropic adapter is later.
+  - **Open: what identifies a model** in runs and provenance: an Ollama tag can move
+    after a `pull`, so its digest; a cloud model's dated id. Generated texts vary across
+    model versions even at temperature 0, so runs record the texts and the model.
+  - **Open: few-shot examples.** Both rewriters send the query as the only message.
+    Whether a 4B model needs examples to write the JSON well, evaluation will show.
 - **Remote models and restricted text (the app's policy):** one model setting per role
   (query rewrites, answers, the judge, indexing), local by default. A model says whether
   it's remote, and a role that reads document text refuses a remote model unless a
@@ -2649,7 +2714,7 @@ manuals instead? If not, it's the app's.
 | Hybrid dense + sparse | a `Sparse` vector on the schema, `SparseEmbedder` and `SparseBinding`, Qdrant sparse vectors, RRF merge, the BM25 and `SparseEncoder` adapters (all built) | the model, e.g. a SPLADE model or bge-m3's lexical weights; BM25's tokenizer |
 | Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
 | Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
-| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over an LLM protocol (section 5, "Branches and rewrites"; the steps built, the LLM protocol designed) | the prompts in the domain's language, the model |
+| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over the LLM protocol (section 5, "Branches and rewrites"; built, with an OpenAI-compatible adapter; evaluation next) | the prompts in the domain's language, the model |
 | Parallel decomposition | a decomposer registered by role, read by `for_each_query`: every later step runs per part, the result grouped by part (section 5, "Branches and rewrites"; rough shape) | the prompt, the most parts worth searching |
 | Generated entries | the resolving source (section 6), an entries schema, a generator protocol | what to generate, the prompts |
 | Small-to-big | a `Take`'s `Window`: the chunks around each hit by position, in the partition of fields the hit shares (designed); a step arranging passages for display (later) | the fields (document, Điều, a recipe's step list), the window's size, set from evaluation |
@@ -2664,7 +2729,7 @@ manuals instead? If not, it's the app's.
 
 | Technique | Framework piece | The app supplies |
 |---|---|---|
-| LLM providers | a protocol with adapters, like the embedders: OpenAI-compatible HTTP for local servers (Ollama), Anthropic for Claude; where the protocol lives is open (section 11) | the model per role, and which roles may use a remote one |
+| LLM providers | the LLM protocol, in `salemdex_retrieval/llms/` with adapters behind extras, like the embedders: OpenAI-compatible HTTP for local servers (built), Anthropic for Claude (later); section 11 | the model per role, and which roles may use a remote one |
 | The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output (section 8) | the budgets |
 | Corrective retrieval (CRAG) | grade → rewrite → retry, or abstain | the grading prompt, thresholds |
 | Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from | — |
@@ -2846,8 +2911,8 @@ Built in `evaluation/occurrences.py`, tested in `tests/evaluation/test_occurrenc
   combining judges is a new judge with its own name.
 - **An LLM judge's output that doesn't parse raises;** the pair stays unjudged, never a
   made-up 0.
-- **The LLM protocol is the agents package's** (planned); prompts are the app's, in the
-  domain's language.
+- **The LLM judges use the LLM protocol in `salemdex_retrieval/llms/`** (section 11);
+  prompts are the app's, in the domain's language.
 
 ### The toolkit: three classes
 
@@ -3110,7 +3175,7 @@ evaluation/
   judges/
     protocol.py     Judge, Judgment, Assessment (built); agreement
     quote.py        QuoteJudge (built)
-    llm.py          the LLM judges (later, over the agents package's LLM protocol)
+    llm.py          the LLM judges (later, over the LLM protocol in llms/)
   matching.py       QuoteMatcher, normalize_text (built): what "a chunk holds a quote" means,
                     shared by the judge and the occurrences
   occurrences.py    QuoteOccurrences, find_quote_occurrences (built)

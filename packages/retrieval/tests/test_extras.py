@@ -9,8 +9,15 @@ EXTRA_MODULES = (
     "salemdex_retrieval.index.qdrant",
     "salemdex_retrieval.embedders.huggingface",
     "salemdex_retrieval.rerankers.huggingface",
+    "salemdex_retrieval.llms.openai_compatible",
 )
-EXTRA_LIBRARIES = ("qdrant_client", "torch", "sentence_transformers", "transformers")
+EXTRA_LIBRARIES = (
+    "qdrant_client",
+    "torch",
+    "sentence_transformers",
+    "transformers",
+    "httpx",
+)
 
 
 def test_importing_every_core_module_loads_no_extra_library() -> None:
