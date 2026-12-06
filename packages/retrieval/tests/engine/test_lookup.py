@@ -28,7 +28,7 @@ from salemdex_retrieval import (
 from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import AlwaysValid, Found, Passage, Validity
-from salemdex_retrieval.engine.results import AsAsked, MultiRewritten
+from salemdex_retrieval.engine.results import AsAsked, Rewritten
 from salemdex_retrieval.errors import SchemaMismatchError, StatementError
 from salemdex_retrieval.filters import Filter, and_
 from salemdex_retrieval.index import InMemoryIndex
@@ -396,12 +396,14 @@ def test_an_error_in_the_parser_passes_through() -> None:
 
 
 class FixedRewordings:
-    """A multi-query rewriter giving fixed texts, whatever the query."""
+    """A rewriter giving fixed texts, whatever the query."""
+
+    max_queries = 5
 
     def __init__(self, *texts: str) -> None:
         self.texts = texts
 
-    def rewrite_into_queries(self, query: str) -> Sequence[str]:
+    def rewrite(self, query: str) -> Sequence[str]:
         return self.texts
 
 
@@ -418,7 +420,7 @@ def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None
             )
         },
         rerankers={},
-        multi_query_rewriters={
+        query_rewriters={
             "rewordings": FixedRewordings(
                 "article 12 of book staff", "what article 12 of book staff says"
             )
@@ -438,6 +440,6 @@ def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None
     assert ids(result.passages) == {LEAVE.chunk.id, LEAVE_MORE.chunk.id}
     for passage in result.passages:
         assert [entry.query for entry in passage.trail if isinstance(entry, Found)] == [
-            MultiRewritten(rewriter="rewordings", position=0),
-            MultiRewritten(rewriter="rewordings", position=1),
+            Rewritten(rewriter="rewordings", position=0),
+            Rewritten(rewriter="rewordings", position=1),
         ]

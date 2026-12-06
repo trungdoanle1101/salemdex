@@ -9,9 +9,9 @@ from salemdex_retrieval.engine.results import (
     Candidate,
     Found,
     Fused,
-    MultiRewritten,
     Passage,
     Reranked,
+    Rewritten,
 )
 
 TEXT = "Hồ sơ nộp trong thời hạn 15 ngày."
@@ -152,15 +152,15 @@ def test_a_passage_and_a_candidate_never_show_the_text_in_repr() -> None:
 # Labels of the text a stage read
 
 
-def test_a_multi_query_label_counts_its_texts_from_zero() -> None:
-    label = MultiRewritten(rewriter="rewordings", position=0)
+def test_a_rewrite_label_counts_its_rewriters_texts_from_zero() -> None:
+    label = Rewritten(rewriter="rewordings", position=0)
 
     assert label.position == 0
 
 
 @pytest.mark.parametrize("position", [-1, True, 1.0])
-def test_a_multi_query_label_refuses_a_position_that_isnt_a_non_negative_int(
+def test_a_rewrite_label_refuses_a_position_that_isnt_a_non_negative_int(
     position: object,
 ) -> None:
     with pytest.raises(ValueError, match="position"):
-        MultiRewritten(rewriter="rewordings", position=position)  # type: ignore[arg-type]
+        Rewritten(rewriter="rewordings", position=position)  # type: ignore[arg-type]

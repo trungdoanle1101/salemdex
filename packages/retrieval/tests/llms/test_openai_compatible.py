@@ -19,7 +19,7 @@ import pytest
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.llms.openai_compatible import OpenAICompatibleLlm
 from salemdex_retrieval.llms.protocol import Llm, LlmMessage, LlmResponse
-from salemdex_retrieval.rewriters.llm import LlmMultiQueryRewriter, LlmQueryRewriter
+from salemdex_retrieval.rewriters.llm import LlmQueryRewriter
 
 BASE_URL = "http://localhost:11434/v1"
 MODEL = "qwen3:4b-instruct"
@@ -572,21 +572,25 @@ def test_the_rewriters_run_on_a_real_server(live_llm: OpenAICompatibleLlm) -> No
     with live_llm:
         hyde = LlmQueryRewriter(
             llm=live_llm,
-            system_prompt="Write a short passage that answers the question.",
+            system_prompt=(
+                "Write a short passage that answers the question, "
+                'as JSON: {"queries": ["..."]}.'
+            ),
             max_output_tokens=300,
+            max_queries=1,
         )
-        rewordings = LlmMultiQueryRewriter(
+        rewordings = LlmQueryRewriter(
             llm=live_llm,
             system_prompt=(
                 "Give three rewordings of the question, "
                 'as JSON: {"queries": ["...", "...", "..."]}.'
             ),
             max_output_tokens=300,
-            max_multi_queries=3,
+            max_queries=3,
         )
 
-        passage = hyde.rewrite(question)
-        queries = rewordings.rewrite_into_queries(question)
+        passages = hyde.rewrite(question)
+        queries = rewordings.rewrite(question)
 
-    assert passage
-    assert 1 <= len(queries) <= 3
+    assert passages
+    assert queries

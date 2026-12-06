@@ -31,41 +31,37 @@ DEADLINE_SECONDS = 0.05
 
 
 class BarrierRewriter:
-    """A rewriter of both kinds, giving its texts only once every rewriter sharing its
-    barrier is waiting.
+    """A rewriter giving its texts only once every rewriter sharing its barrier is
+    waiting.
 
     Run one after another, the first would wait alone until the barrier breaks.
     """
 
-    def __init__(self, barrier: threading.Barrier) -> None:
+    max_queries = 5
+
+    def __init__(self, barrier: threading.Barrier, texts: Sequence[str]) -> None:
         self.barrier = barrier
+        self.texts = texts
 
-    def rewrite(self, query: str) -> str:
+    def rewrite(self, query: str) -> Sequence[str]:
         self.barrier.wait()
-        return HYDE_TEXT
-
-    def rewrite_into_queries(self, query: str) -> Sequence[str]:
-        self.barrier.wait()
-        return REWORDINGS
+        return self.texts
 
 
 class HangingRewriter:
-    """A rewriter of both kinds that gives its texts only once released, as a hung
-    model would, recording each query it reads."""
+    """A rewriter that gives its texts only once released, as a hung model would,
+    recording each query it reads."""
+
+    max_queries = 5
 
     def __init__(self) -> None:
         self.released = threading.Event()
         self.queries: list[str] = []
 
-    def rewrite(self, query: str) -> str:
+    def rewrite(self, query: str) -> Sequence[str]:
         self.queries.append(query)
         self.released.wait(WAIT_SECONDS)
-        return HYDE_TEXT
-
-    def rewrite_into_queries(self, query: str) -> Sequence[str]:
-        self.queries.append(query)
-        self.released.wait(WAIT_SECONDS)
-        return REWORDINGS
+        return [HYDE_TEXT]
 
 
 @pytest.fixture
@@ -89,19 +85,19 @@ def found_queries(result: SearchResult) -> set[QueryLabel]:
 # Running together
 
 
-def test_the_rewrites_of_a_search_run_at_once_whatever_their_kind() -> None:
+def test_the_rewrites_of_a_search_run_at_once_whichever_step_reads_them() -> None:
     barrier = threading.Barrier(2, timeout=WAIT_SECONDS)
-    rewriter = BarrierRewriter(barrier)
     engine = rewriting_engine(
-        query_rewriters={"hyde": rewriter},
-        multi_query_rewriters={"rewordings": rewriter},
+        query_rewriters={
+            "hyde": BarrierRewriter(barrier, [HYDE_TEXT]),
+            "rewordings": BarrierRewriter(barrier, REWORDINGS),
+        },
     )
     statement = union(HYDE_BRANCH, REWORDED_BRANCH).merge(Rrf()).take()
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.rewrites == {"hyde": HYDE_TEXT}
-    assert result.multi_rewrites == {"rewordings": REWORDINGS}
+    assert result.rewrites == {"hyde": (HYDE_TEXT,), "rewordings": REWORDINGS}
     assert result.failed_rewrites == {}
 
 
@@ -123,12 +119,11 @@ def test_a_rewrite_past_the_deadline_fails_as_late_and_the_query_as_asked_search
     assert found_queries(result) == {AsAsked()}
 
 
-def test_a_multi_query_rewrite_past_the_deadline_fails_as_late(
+def test_a_rewrite_read_by_with_multi_query_past_the_deadline_fails_as_late(
     hanging: HangingRewriter,
 ) -> None:
     engine = rewriting_engine(
-        query_rewriters={},
-        multi_query_rewriters={"rewordings": hanging},
+        query_rewriters={"rewordings": hanging},
         rewrite_timeout_seconds=DEADLINE_SECONDS,
     )
     statement = union(ASKED_BRANCH, REWORDED_BRANCH).merge(Rrf()).take()
@@ -136,7 +131,7 @@ def test_a_multi_query_rewrite_past_the_deadline_fails_as_late(
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.failed_rewrites == {"rewordings": "late"}
-    assert result.multi_rewrites == {}
+    assert result.rewrites == {}
     assert found_queries(result) == {AsAsked()}
 
 
@@ -144,16 +139,16 @@ def test_a_late_rewrite_doesnt_stop_the_others_of_its_search(
     hanging: HangingRewriter,
 ) -> None:
     engine = rewriting_engine(
-        query_rewriters={"hyde": hanging, "clarify": ScriptedRewriter(CLARIFIED)},
+        query_rewriters={"hyde": hanging, "clarify": ScriptedRewriter([CLARIFIED])},
         rewrite_timeout_seconds=DEADLINE_SECONDS,
     )
-    clarified = chunks.with_query(rewritten_by="clarify").retrieve(DENSE)
+    clarified = chunks.with_single_query(rewritten_by="clarify").retrieve(DENSE)
     statement = union(HYDE_BRANCH, clarified).merge(Rrf()).take()
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.failed_rewrites == {"hyde": "late"}
-    assert result.rewrites == {"clarify": CLARIFIED}
+    assert result.rewrites == {"clarify": (CLARIFIED,)}
 
 
 # Slots
@@ -162,13 +157,13 @@ def test_a_late_rewrite_doesnt_stop_the_others_of_its_search(
 def test_a_rewrite_finding_every_slot_taken_is_refused_without_running(
     hanging: HangingRewriter,
 ) -> None:
-    clarify = ScriptedRewriter(CLARIFIED)
+    clarify = ScriptedRewriter([CLARIFIED])
     engine = rewriting_engine(
         query_rewriters={"hyde": hanging, "clarify": clarify},
         rewrite_timeout_seconds=DEADLINE_SECONDS,
         max_concurrent_rewrites=1,
     )
-    clarified = chunks.with_query(rewritten_by="clarify").retrieve(DENSE)
+    clarified = chunks.with_single_query(rewritten_by="clarify").retrieve(DENSE)
     # The first search's late rewrite keeps the only slot until it ends
     engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
 
@@ -198,7 +193,7 @@ def test_an_engine_closes_when_its_with_block_ends() -> None:
     with rewriting_engine(query_rewriters={"hyde": ScriptedRewriter()}) as engine:
         prepared = engine.prepare(HYDE_BRANCH.take())
         result = prepared.execute(QUERY, limit=5, where=PUBLIC)
-        assert result.rewrites == {"hyde": HYDE_TEXT}
+        assert result.rewrites == {"hyde": (HYDE_TEXT,)}
 
     with pytest.raises(RuntimeError, match="closed"):
         prepared.execute(QUERY, limit=5, where=PUBLIC)
@@ -222,7 +217,7 @@ def test_the_engine_takes_a_rewrite_timeout_in_whole_seconds() -> None:
 
     result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.rewrites == {"hyde": HYDE_TEXT}
+    assert result.rewrites == {"hyde": (HYDE_TEXT,)}
 
 
 @pytest.mark.parametrize(

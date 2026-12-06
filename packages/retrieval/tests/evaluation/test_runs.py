@@ -79,9 +79,11 @@ def embed_note(document: str, body: str, title: str, *, position: int) -> Embedd
 
 
 class FixedRewordings:
-    """A multi-query rewriter giving fixed texts, whatever the question."""
+    """A rewriter giving fixed texts, whatever the question."""
 
-    def rewrite_into_queries(self, query: str) -> Sequence[str]:
+    max_queries = 3
+
+    def rewrite(self, query: str) -> Sequence[str]:
         return ["rain in spring", "sun and wind", "a list of tools"]
 
 
@@ -102,8 +104,7 @@ def prepare(statement: Statement, *, index: InMemoryIndex) -> PreparedStatement:
             )
         },
         rerankers={"cross_encoder": FakeReranker()},
-        multi_query_rewriters={"rewordings": FixedRewordings()},
-        max_multi_queries=3,
+        query_rewriters={"rewordings": FixedRewordings()},
     )
     return engine.prepare(statement)
 

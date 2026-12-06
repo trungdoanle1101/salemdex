@@ -1,5 +1,6 @@
-"""Rewrites: `with_query`, `with_multi_query`, rewriters registered on the engine, and
-what a failure does."""
+"""Rewrites: `with_single_query`, `with_multi_query`, a rerank reading a rewrite,
+rewriters registered on the engine, how their replies are normalized, and what a
+failure does."""
 
 from collections.abc import Mapping, Sequence
 
@@ -9,7 +10,6 @@ from salemdex_retrieval.engine.engine import Engine
 from salemdex_retrieval.engine.results import (
     AsAsked,
     Found,
-    MultiRewritten,
     Reranked,
     Rewritten,
     SearchResult,
@@ -21,7 +21,7 @@ from salemdex_retrieval.engine.stages import (
     Rrf,
     Take,
     WithMultiQuery,
-    WithQuery,
+    WithSingleQuery,
     scan,
 )
 from salemdex_retrieval.engine.statements import (
@@ -32,7 +32,7 @@ from salemdex_retrieval.engine.statements import (
 )
 from salemdex_retrieval.engine.validity import AlwaysValid
 from salemdex_retrieval.errors import RewriteError, StatementError
-from salemdex_retrieval.rewriters import MultiQueryRewriter, QueryRewriter
+from salemdex_retrieval.rewriters import QueryRewriter
 from tests.engine.test_engine import (
     DENSE,
     PUBLIC,
@@ -53,39 +53,26 @@ CLARIFIED = "Thủ tục cấp lại giấy phép kinh doanh gồm những bư�
 chunks = search("chunks")
 
 
-class ScriptedRewriter:
-    """A rewriter giving a fixed text, or raising, and recording each query it reads."""
-
-    def __init__(
-        self, text: str = HYDE_TEXT, *, error: Exception | None = None
-    ) -> None:
-        self.text = text
-        self.error = error
-        self.queries: list[str] = []
-
-    def rewrite(self, query: str) -> str:
-        self.queries.append(query)
-        if self.error is not None:
-            raise self.error
-        return self.text
-
-
 REWORDINGS = ("cấp lại giấy phép", "thủ tục xin lại giấy phép")
 
 
-class ScriptedMultiRewriter:
-    """A rewriter giving fixed rewordings, or raising, and recording each query it
-    reads."""
+class ScriptedRewriter:
+    """A rewriter giving fixed texts, or raising, and recording each query it reads."""
 
     def __init__(
-        self, texts: object = REWORDINGS, *, error: Exception | None = None
+        self,
+        texts: object = (HYDE_TEXT,),
+        *,
+        max_queries: int = 5,
+        error: Exception | None = None,
     ) -> None:
         # `object`: the tests also give what breaks the protocol's contract
         self.texts = texts
+        self.max_queries = max_queries
         self.error = error
         self.queries: list[str] = []
 
-    def rewrite_into_queries(self, query: str) -> Sequence[str]:
+    def rewrite(self, query: str) -> Sequence[str]:
         self.queries.append(query)
         if self.error is not None:
             raise self.error
@@ -106,11 +93,9 @@ class QuerySpyReranker:
 def rewriting_engine(
     *,
     query_rewriters: Mapping[str, QueryRewriter],
-    multi_query_rewriters: Mapping[str, MultiQueryRewriter] | None = None,
     embedder: SpyEmbedder | None = None,
     reranker: QuerySpyReranker | None = None,
     validity: SpyValidity | None = None,
-    max_multi_queries: int = 5,
     rewrite_timeout_seconds: float = 30.0,
     max_concurrent_rewrites: int = 8,
 ) -> Engine:
@@ -128,8 +113,6 @@ def rewriting_engine(
         },
         rerankers={"spy": reranker} if reranker is not None else {},
         query_rewriters=query_rewriters,
-        multi_query_rewriters=multi_query_rewriters or {},
-        max_multi_queries=max_multi_queries,
         rewrite_timeout_seconds=rewrite_timeout_seconds,
         max_concurrent_rewrites=max_concurrent_rewrites,
     )
@@ -156,7 +139,7 @@ def reranked_entries(result: SearchResult) -> list[Reranked]:
     ]
 
 
-HYDE_BRANCH = chunks.with_query(rewritten_by="hyde").retrieve(DENSE)
+HYDE_BRANCH = chunks.with_single_query(rewritten_by="hyde").retrieve(DENSE)
 ASKED_BRANCH = chunks.retrieve(DENSE)
 
 
@@ -172,7 +155,25 @@ def test_a_chain_with_a_rewrite_searches_with_the_rewritten_text() -> None:
 
     assert rewriter.queries == [QUERY]
     assert embedder.calls == [("queries", [HYDE_TEXT])]
-    assert {entry.query for entry in found} == {Rewritten(rewriter="hyde")}
+    assert {entry.query for entry in found} == {Rewritten(rewriter="hyde", position=0)}
+
+
+def test_with_single_query_searches_with_only_the_main_text_of_several() -> None:
+    embedder = SpyEmbedder()
+    engine = rewriting_engine(
+        query_rewriters={"rewordings": ScriptedRewriter(REWORDINGS)}, embedder=embedder
+    )
+    statement = chunks.with_single_query(rewritten_by="rewordings").retrieve(DENSE)
+
+    result = engine.prepare(statement.take()).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert embedder.calls == [("queries", [REWORDINGS[0]])]
+    found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
+    assert {entry.query for entry in found} == {
+        Rewritten(rewriter="rewordings", position=0)
+    }
+    # The result keeps every text, though this chain read one
+    assert result.rewrites == {"rewordings": REWORDINGS}
 
 
 def test_a_chain_without_a_rewrite_searches_with_the_query_as_asked() -> None:
@@ -192,7 +193,10 @@ def test_each_branch_of_a_union_labels_what_it_found_with_its_own_text() -> None
 
     found = run(union(ASKED_BRANCH, HYDE_BRANCH).merge(Rrf()).take(), engine=engine)
 
-    assert {entry.query for entry in found} == {AsAsked(), Rewritten(rewriter="hyde")}
+    assert {entry.query for entry in found} == {
+        AsAsked(),
+        Rewritten(rewriter="hyde", position=0),
+    }
 
 
 def test_a_rerank_after_a_rewrite_judges_against_the_query_as_asked() -> None:
@@ -215,7 +219,7 @@ def test_a_rerank_after_a_rewrite_judges_against_the_query_as_asked() -> None:
 def test_a_rerank_judges_against_the_rewrite_it_names() -> None:
     reranker = QuerySpyReranker()
     engine = rewriting_engine(
-        query_rewriters={"clarify": ScriptedRewriter(CLARIFIED)}, reranker=reranker
+        query_rewriters={"clarify": ScriptedRewriter([CLARIFIED])}, reranker=reranker
     )
     statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
 
@@ -223,14 +227,29 @@ def test_a_rerank_judges_against_the_rewrite_it_names() -> None:
 
     assert reranker.queries == [CLARIFIED]
     assert {entry.query for entry in reranked_entries(result)} == {
-        Rewritten(rewriter="clarify")
+        Rewritten(rewriter="clarify", position=0)
+    }
+
+
+def test_a_rerank_reading_a_rewriter_giving_several_texts_judges_the_main_one() -> None:
+    reranker = QuerySpyReranker()
+    engine = rewriting_engine(
+        query_rewriters={"rewordings": ScriptedRewriter(REWORDINGS)}, reranker=reranker
+    )
+    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="rewordings").take()
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert reranker.queries == [REWORDINGS[0]]
+    assert {entry.query for entry in reranked_entries(result)} == {
+        Rewritten(rewriter="rewordings", position=0)
     }
 
 
 def test_a_rerank_may_read_a_rewrite_no_branch_searches_with() -> None:
     embedder = SpyEmbedder()
     engine = rewriting_engine(
-        query_rewriters={"clarify": ScriptedRewriter(CLARIFIED)},
+        query_rewriters={"clarify": ScriptedRewriter([CLARIFIED])},
         embedder=embedder,
         reranker=QuerySpyReranker(),
     )
@@ -240,15 +259,15 @@ def test_a_rerank_may_read_a_rewrite_no_branch_searches_with() -> None:
 
     # The scans searched with the query as asked; the rerank read the rewrite
     assert embedder.calls == [("queries", [QUERY])]
-    assert result.rewrites == {"clarify": CLARIFIED}
+    assert result.rewrites == {"clarify": (CLARIFIED,)}
 
 
 def test_a_rewrite_read_by_a_branch_and_a_rerank_runs_once() -> None:
-    rewriter = ScriptedRewriter(CLARIFIED)
+    rewriter = ScriptedRewriter([CLARIFIED])
     engine = rewriting_engine(
         query_rewriters={"clarify": rewriter}, reranker=QuerySpyReranker()
     )
-    clarified = chunks.with_query(rewritten_by="clarify").retrieve(DENSE)
+    clarified = chunks.with_single_query(rewritten_by="clarify").retrieve(DENSE)
     statement = (
         union(ASKED_BRANCH, clarified)
         .merge(Rrf())
@@ -285,32 +304,6 @@ def test_a_rerank_reading_a_rewriter_the_engine_didnt_register_is_refused() -> N
 
     with pytest.raises(StatementError, match="'clarify'.*registered: 'hyde'"):
         engine.prepare(statement)
-
-
-def test_a_rerank_cant_read_a_multi_query_rewriter() -> None:
-    # A cross-encoder judges one query against each passage
-    engine = rewriting_engine(
-        query_rewriters={},
-        multi_query_rewriters={"rewordings": ScriptedMultiRewriter()},
-        reranker=QuerySpyReranker(),
-    )
-    statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="rewordings").take()
-
-    with pytest.raises(
-        StatementError,
-        match="'rewordings' is registered as a multi-query rewriter.*a rerank reads one",
-    ):
-        engine.prepare(statement)
-
-
-def test_with_query_reading_a_multi_query_rewriter_is_refused_naming_its_kind() -> None:
-    statement = chunks.with_query(rewritten_by="rewordings").retrieve(DENSE).take()
-
-    with pytest.raises(
-        StatementError,
-        match="'rewordings' is registered as a multi-query rewriter.*with_query reads one",
-    ):
-        multi_engine().prepare(statement)
 
 
 def test_a_rerank_inside_a_union_branch_is_checked_when_prepared() -> None:
@@ -351,7 +344,7 @@ def test_a_rerank_reading_a_rewrite_is_written_with_it() -> None:
 
 def test_a_rerank_reading_a_rewrite_built_by_hand_prepares_as_the_steps_would() -> None:
     engine = rewriting_engine(
-        query_rewriters={"clarify": ScriptedRewriter(CLARIFIED)},
+        query_rewriters={"clarify": ScriptedRewriter([CLARIFIED])},
         reranker=QuerySpyReranker(),
     )
     by_hand = Statement(
@@ -374,7 +367,7 @@ def test_a_rerank_reading_a_rewrite_built_by_hand_prepares_as_the_steps_would() 
 def test_a_rewriter_runs_once_per_search_however_many_branches_name_it() -> None:
     rewriter = ScriptedRewriter()
     engine = rewriting_engine(query_rewriters={"hyde": rewriter})
-    title_branch = chunks.with_query(rewritten_by="hyde").retrieve(TITLE)
+    title_branch = chunks.with_single_query(rewritten_by="hyde").retrieve(TITLE)
 
     run(union(HYDE_BRANCH, title_branch).merge(Rrf()).take(), engine=engine)
 
@@ -404,7 +397,7 @@ def test_a_failed_rewrite_leaves_its_branch_empty_and_the_others_still_run() -> 
     assert {entry.query for entry in found} == {AsAsked()}
 
 
-HYDE = chunks.with_query(rewritten_by="hyde")
+HYDE = chunks.with_single_query(rewritten_by="hyde")
 
 
 @pytest.mark.parametrize(
@@ -460,6 +453,27 @@ def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
     assert reranker.queries == []
 
 
+@pytest.mark.parametrize(
+    "texts",
+    [
+        pytest.param([], id="no texts"),
+        pytest.param(["", "   "], id="only blanks"),
+    ],
+)
+def test_a_rewrite_left_with_no_text_fails_as_an_error_and_the_others_still_run(
+    texts: list[str],
+) -> None:
+    engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter(texts)})
+    statement = union(ASKED_BRANCH, HYDE_BRANCH).merge(Rrf()).take()
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert result.failed_rewrites == {"hyde": "error"}
+    assert result.rewrites == {}
+    found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
+    assert {entry.query for entry in found} == {AsAsked()}
+
+
 def test_a_rewriter_error_other_than_a_rewrite_error_passes_through() -> None:
     engine = rewriting_engine(
         query_rewriters={"hyde": ScriptedRewriter(error=KeyError("bug"))}
@@ -469,25 +483,17 @@ def test_a_rewriter_error_other_than_a_rewrite_error_passes_through() -> None:
         run(HYDE_BRANCH.take(), engine=engine)
 
 
-@pytest.mark.parametrize("text", ["", "   "])
-def test_an_empty_rewrite_is_refused_as_a_broken_contract(text: str) -> None:
-    engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter(text)})
-
-    with pytest.raises(ValueError, match="hyde"):
-        run(HYDE_BRANCH.take(), engine=engine)
-
-
 # The rewrites on the result
 
 
 def test_the_result_holds_each_rewrite_by_its_rewriters_name_stripped() -> None:
     engine = rewriting_engine(
-        query_rewriters={"hyde": ScriptedRewriter(f"  {HYDE_TEXT}\n")}
+        query_rewriters={"hyde": ScriptedRewriter([f"  {HYDE_TEXT}\n"])}
     )
 
     result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.rewrites == {"hyde": HYDE_TEXT}
+    assert result.rewrites == {"hyde": (HYDE_TEXT,)}
     assert result.failed_rewrites == {}
 
 
@@ -498,12 +504,12 @@ def test_the_result_names_each_failed_rewrite_and_holds_no_text_for_it() -> None
             "clarify": ScriptedRewriter(error=RewriteError("timed out")),
         }
     )
-    clarified = chunks.with_query(rewritten_by="clarify").retrieve(TITLE)
+    clarified = chunks.with_single_query(rewritten_by="clarify").retrieve(TITLE)
     statement = union(HYDE_BRANCH, clarified).merge(Rrf()).take()
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.rewrites == {"hyde": HYDE_TEXT}
+    assert result.rewrites == {"hyde": (HYDE_TEXT,)}
     assert result.failed_rewrites == {"clarify": "error"}
 
 
@@ -521,7 +527,7 @@ def test_the_rewrites_on_a_result_cannot_be_changed() -> None:
     result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
 
     with pytest.raises(TypeError):
-        result.rewrites["hyde"] = "something else"  # type: ignore[index]
+        result.rewrites["hyde"] = ("something else",)  # type: ignore[index]
 
 
 # Checking a statement's rewrites
@@ -534,15 +540,6 @@ def test_a_rewriter_the_engine_didnt_register_is_refused_when_prepared() -> None
         engine.prepare(HYDE_BRANCH.take())
 
 
-def test_a_multi_query_rewriter_cant_be_read_as_one_text() -> None:
-    engine = rewriting_engine(
-        query_rewriters={}, multi_query_rewriters={"hyde": ScriptedMultiRewriter()}
-    )
-
-    with pytest.raises(StatementError, match="'hyde'"):
-        engine.prepare(HYDE_BRANCH.take())
-
-
 def test_a_rewriter_inside_a_union_branch_is_checked_when_prepared() -> None:
     engine = rewriting_engine(query_rewriters={})
 
@@ -552,24 +549,26 @@ def test_a_rewriter_inside_a_union_branch_is_checked_when_prepared() -> None:
 
 def test_a_second_rewrite_on_one_chain_is_refused() -> None:
     with pytest.raises(StatementError):
-        chunks.with_query(rewritten_by="hyde").with_query(rewritten_by="clarify")
+        chunks.with_single_query(rewritten_by="hyde").with_single_query(
+            rewritten_by="clarify"
+        )
 
 
 @pytest.mark.parametrize("name", ["", "   "])
 def test_a_rewrite_needs_a_rewriter_name(name: str) -> None:
     with pytest.raises(ValueError, match="rewritten_by"):
-        chunks.with_query(rewritten_by=name)
+        chunks.with_single_query(rewritten_by=name)
 
 
 def test_a_rewriter_name_is_stripped() -> None:
-    statement = chunks.with_query(rewritten_by=" hyde ")
+    statement = chunks.with_single_query(rewritten_by=" hyde ")
 
-    assert statement.stages == (WithQuery(rewritten_by="hyde"),)
+    assert statement.stages == (WithSingleQuery(rewritten_by="hyde"),)
 
 
 def test_a_statement_with_a_rewrite_is_written_as_its_steps() -> None:
     assert str(HYDE_BRANCH.take()) == (
-        "search('chunks').with_query(rewritten_by='hyde')"
+        "search('chunks').with_single_query(rewritten_by='hyde')"
         ".retrieve(scan('dense', depth=10)).take()"
     )
 
@@ -578,7 +577,7 @@ def test_a_statement_with_a_rewrite_built_by_hand_prepares_as_the_steps_would() 
     engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter()})
     by_hand = Statement(
         index="chunks",
-        stages=(WithQuery(rewritten_by="hyde"), Retrieve(scans=(DENSE,)), Take()),
+        stages=(WithSingleQuery(rewritten_by="hyde"), Retrieve(scans=(DENSE,)), Take()),
     )
 
     assert engine.prepare(by_hand).statement == HYDE_BRANCH.take()
@@ -593,13 +592,15 @@ def test_an_engine_refuses_a_rewriter_name_no_statement_could_give(name: str) ->
         rewriting_engine(query_rewriters={name: ScriptedRewriter()})
 
 
-def test_an_engine_refuses_a_name_registered_as_both_kinds_of_rewriter() -> None:
-    # The result and the trail name a rewrite by its name alone
-    with pytest.raises(ValueError, match="'hyde'"):
-        rewriting_engine(
-            query_rewriters={"hyde": ScriptedRewriter()},
-            multi_query_rewriters={"hyde": ScriptedMultiRewriter()},
-        )
+@pytest.mark.parametrize("max_queries", [0, -1, True, 2.0])
+def test_an_engine_refuses_a_rewriter_whose_max_queries_isnt_a_positive_int(
+    max_queries: object,
+) -> None:
+    # max_candidates counts with it, so a wrong one must stop the app at startup
+    rewriter = ScriptedRewriter(max_queries=max_queries)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="max_queries of rewriter 'hyde'"):
+        rewriting_engine(query_rewriters={"hyde": rewriter})
 
 
 # Searching with several texts: with_multi_query
@@ -610,19 +611,16 @@ REWORDED_BRANCH = REWORDED.retrieve(DENSE).merge(Rrf())
 
 
 def multi_engine(
-    rewriter: ScriptedMultiRewriter | None = None,
+    rewriter: ScriptedRewriter | None = None,
     *,
     embedder: SpyEmbedder | None = None,
     validity: SpyValidity | None = None,
-    max_multi_queries: int = 5,
 ) -> Engine:
     """Return the rewriting engine with `rewriter` registered as "rewordings"."""
     return rewriting_engine(
-        query_rewriters={},
-        multi_query_rewriters={"rewordings": rewriter or ScriptedMultiRewriter()},
+        query_rewriters={"rewordings": rewriter or ScriptedRewriter(REWORDINGS)},
         embedder=embedder,
         validity=validity,
-        max_multi_queries=max_multi_queries,
     )
 
 
@@ -636,7 +634,7 @@ def found_in_order(result: SearchResult, chunk_text: str) -> list[tuple[str, obj
 
 def test_a_multi_query_chain_searches_with_every_text_its_rewriter_gives() -> None:
     embedder = SpyEmbedder()
-    rewriter = ScriptedMultiRewriter()
+    rewriter = ScriptedRewriter(REWORDINGS)
 
     run(REWORDED_BRANCH.take(), engine=multi_engine(rewriter, embedder=embedder))
 
@@ -649,8 +647,8 @@ def test_each_text_labels_what_it_found_with_its_position() -> None:
     found = run(REWORDED_BRANCH.take(), engine=multi_engine())
 
     assert {entry.query for entry in found} == {
-        MultiRewritten(rewriter="rewordings", position=0),
-        MultiRewritten(rewriter="rewordings", position=1),
+        Rewritten(rewriter="rewordings", position=0),
+        Rewritten(rewriter="rewordings", position=1),
     }
 
 
@@ -660,8 +658,8 @@ def test_a_multi_query_retrieve_gives_one_list_per_text_and_scan_text_by_text() 
     result = multi_engine().prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     # B is in every list ("dense" finds A, B; "title" finds B): its trail shows them all
-    first = MultiRewritten(rewriter="rewordings", position=0)
-    second = MultiRewritten(rewriter="rewordings", position=1)
+    first = Rewritten(rewriter="rewordings", position=0)
+    second = Rewritten(rewriter="rewordings", position=1)
     assert found_in_order(result, B.text) == [
         ("dense", first),
         ("title", first),
@@ -688,7 +686,7 @@ def test_a_multi_query_retrieve_checks_validity_once_for_every_text() -> None:
 def test_a_multi_query_rewriter_runs_once_per_search_however_many_branches_name_it() -> (
     None
 ):
-    rewriter = ScriptedMultiRewriter()
+    rewriter = ScriptedRewriter(REWORDINGS)
     title_branch = REWORDED.retrieve(TITLE)
 
     run(
@@ -699,15 +697,14 @@ def test_a_multi_query_rewriter_runs_once_per_search_however_many_branches_name_
     assert rewriter.queries == [QUERY]
 
 
-def test_the_result_holds_the_stripped_texts_by_the_rewriters_name() -> None:
-    engine = multi_engine(ScriptedMultiRewriter([" một ", "hai\n"]))
-
-    result = engine.prepare(REWORDED_BRANCH.take()).execute(
-        QUERY, limit=5, where=PUBLIC
+def test_the_result_holds_every_text_by_the_rewriters_name() -> None:
+    result = (
+        multi_engine()
+        .prepare(REWORDED_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
     )
 
-    assert result.multi_rewrites == {"rewordings": ("một", "hai")}
-    assert result.rewrites == {}
+    assert result.rewrites == {"rewordings": REWORDINGS}
     assert result.failed_rewrites == {}
 
 
@@ -718,8 +715,8 @@ def test_a_union_holds_the_query_as_asked_beside_the_rewordings() -> None:
 
     assert {entry.query for entry in found} == {
         AsAsked(),
-        MultiRewritten(rewriter="rewordings", position=0),
-        MultiRewritten(rewriter="rewordings", position=1),
+        Rewritten(rewriter="rewordings", position=0),
+        Rewritten(rewriter="rewordings", position=1),
     }
 
 
@@ -728,9 +725,9 @@ def test_a_union_holds_the_query_as_asked_beside_the_rewordings() -> None:
 
 def test_a_failed_multi_query_rewrite_is_named_with_the_other_failures() -> None:
     engine = rewriting_engine(
-        query_rewriters={"hyde": ScriptedRewriter(error=RewriteError("timed out"))},
-        multi_query_rewriters={
-            "rewordings": ScriptedMultiRewriter(error=RewriteError("timed out"))
+        query_rewriters={
+            "hyde": ScriptedRewriter(error=RewriteError("timed out")),
+            "rewordings": ScriptedRewriter(error=RewriteError("timed out")),
         },
     )
     statement = union(ASKED_BRANCH, HYDE_BRANCH, REWORDED_BRANCH).merge(Rrf()).take()
@@ -738,7 +735,7 @@ def test_a_failed_multi_query_rewrite_is_named_with_the_other_failures() -> None
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert result.failed_rewrites == {"hyde": "error", "rewordings": "error"}
-    assert result.multi_rewrites == {}
+    assert result.rewrites == {}
     found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
     assert {entry.query for entry in found} == {AsAsked()}
 
@@ -755,7 +752,7 @@ def test_a_chain_whose_multi_query_rewrite_failed_finds_nothing(
 ) -> None:
     embedder = SpyEmbedder()
     engine = multi_engine(
-        ScriptedMultiRewriter(error=RewriteError("timed out")), embedder=embedder
+        ScriptedRewriter(error=RewriteError("timed out")), embedder=embedder
     )
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
@@ -766,97 +763,99 @@ def test_a_chain_whose_multi_query_rewrite_failed_finds_nothing(
 
 
 @pytest.mark.parametrize(
-    ("texts", "error", "message"),
+    ("texts", "message"),
     [
-        pytest.param([], ValueError, "returned no texts", id="no texts"),
-        pytest.param(
-            "một hai", TypeError, "a sequence of texts", id="one str, not a sequence"
-        ),
-        pytest.param(
-            None,
-            TypeError,
-            "a sequence of texts",
-            id="nothing returned, not a sequence",
-        ),
+        pytest.param("một hai", "a sequence of texts", id="one str, not a sequence"),
+        pytest.param(None, "a sequence of texts", id="nothing returned"),
         pytest.param(
             (text for text in ["một", "hai"]),
-            TypeError,
             "a sequence of texts",
             id="a generator, not a sequence",
         ),
-        pytest.param(
-            {"một", "hai"}, TypeError, "a sequence of texts", id="a set, not a sequence"
-        ),
-        pytest.param(["một", " một "], ValueError, "identical", id="two alike"),
-        pytest.param(
-            ["một", "  "],
-            ValueError,
-            "text 1 of multi-query rewriter 'rewordings'.*expected some text",
-            id="a blank",
-        ),
+        pytest.param({"một", "hai"}, "a sequence of texts", id="a set, unordered"),
         pytest.param(
             ["một", 2],
-            TypeError,
-            "text 1 of multi-query rewriter 'rewordings'",
-            id="not a str",
+            "query rewriter 'rewordings' returned a int at position 1",
+            id="a text that isn't a str",
         ),
     ],
 )
-def test_a_multi_query_rewriter_breaking_its_contract_raises(
-    texts: object, error: type[Exception], message: str
+def test_a_rewriter_returning_what_isnt_a_sequence_of_texts_raises_as_a_bug(
+    texts: object, message: str
 ) -> None:
-    engine = multi_engine(ScriptedMultiRewriter(texts))
+    # No model's reply makes these, only a bug in the adapter, so it isn't hidden
+    engine = multi_engine(ScriptedRewriter(texts))
 
-    with pytest.raises(error, match=message):
+    with pytest.raises(TypeError, match=message):
         run(REWORDED_BRANCH.take(), engine=engine)
-
-
-def test_a_multi_query_rewriter_giving_more_texts_than_the_engine_allows_raises() -> (
-    None
-):
-    engine = multi_engine(
-        ScriptedMultiRewriter(["một", "hai", "ba"]), max_multi_queries=2
-    )
-
-    with pytest.raises(ValueError, match="3 texts.*at most 2.*max_multi_queries"):
-        run(REWORDED_BRANCH.take(), engine=engine)
-
-
-def test_a_multi_query_rewriter_may_give_as_many_texts_as_the_engine_allows() -> None:
-    texts = ["một", "hai", "ba", "bốn", "năm"]
-    engine = multi_engine(ScriptedMultiRewriter(texts))
-
-    result = engine.prepare(REWORDED_BRANCH.take()).execute(
-        QUERY, limit=5, where=PUBLIC
-    )
-
-    # The engine's default allows five
-    assert result.multi_rewrites == {"rewordings": tuple(texts)}
-
-
-@pytest.mark.parametrize("cap", [0, -1, True, 2.0])
-def test_the_engine_refuses_a_cap_on_texts_that_isnt_a_positive_int(
-    cap: object,
-) -> None:
-    with pytest.raises(ValueError, match="max_multi_queries"):
-        multi_engine(max_multi_queries=cap)  # type: ignore[arg-type]
 
 
 def test_a_multi_query_rewriter_error_other_than_a_rewrite_error_passes_through() -> (
     None
 ):
-    engine = multi_engine(ScriptedMultiRewriter(error=KeyError("bug")))
+    engine = multi_engine(ScriptedRewriter(error=KeyError("bug")))
 
     with pytest.raises(KeyError, match="bug"):
         run(REWORDED_BRANCH.take(), engine=engine)
 
 
+# Normalizing a reply
+
+
+@pytest.mark.parametrize(
+    ("texts", "max_queries", "kept"),
+    [
+        pytest.param([" một ", "hai\n"], 5, ("một", "hai"), id="stripped"),
+        pytest.param(["một", "  ", ""], 5, ("một",), id="blanks dropped"),
+        pytest.param(["một", " một "], 5, ("một",), id="repeats dropped"),
+        pytest.param(
+            ["hai", "một", "hai"], 5, ("hai", "một"), id="repeats keep first place"
+        ),
+        pytest.param(["một", "hai", "ba"], 2, ("một", "hai"), id="cut to max_queries"),
+        pytest.param(
+            ["", "một", " một", "hai", "ba"],
+            2,
+            ("một", "hai"),
+            id="cut after dropping",
+        ),
+    ],
+)
+def test_the_engine_normalizes_a_rewriters_reply_instead_of_refusing_it(
+    texts: list[str], max_queries: int, kept: tuple[str, ...]
+) -> None:
+    engine = multi_engine(ScriptedRewriter(texts, max_queries=max_queries))
+
+    result = engine.prepare(REWORDED_BRANCH.take()).execute(
+        QUERY, limit=5, where=PUBLIC
+    )
+
+    assert result.rewrites == {"rewordings": kept}
+    assert result.failed_rewrites == {}
+
+
+def test_only_the_texts_kept_are_searched_and_their_positions_count_them() -> None:
+    embedder = SpyEmbedder()
+    rewriter = ScriptedRewriter(["", "một", "một", "hai", "ba"], max_queries=2)
+
+    found = run(
+        REWORDED_BRANCH.take(), engine=multi_engine(rewriter, embedder=embedder)
+    )
+
+    embedded = [text for kind, texts in embedder.calls for text in texts]
+    assert sorted(embedded) == ["hai", "một"]
+    # Positions index result.rewrites, not the reply as the rewriter gave it
+    assert {entry.query for entry in found} == {
+        Rewritten(rewriter="rewordings", position=0),
+        Rewritten(rewriter="rewordings", position=1),
+    }
+
+
 # Building and preparing a multi-query statement
 
 
-def test_with_multi_query_after_with_query_is_refused() -> None:
+def test_with_multi_query_after_with_single_query_is_refused() -> None:
     with pytest.raises(StatementError, match="already searches with a rewrite"):
-        chunks.with_query(rewritten_by="hyde").with_multi_query(
+        chunks.with_single_query(rewritten_by="hyde").with_multi_query(
             rewritten_by="rewordings"
         )
 
@@ -897,7 +896,7 @@ def test_a_multi_query_built_by_hand_after_a_rewrite_is_refused() -> None:
     by_hand = Statement(
         index="chunks",
         stages=(
-            WithQuery(rewritten_by="hyde"),
+            WithSingleQuery(rewritten_by="hyde"),
             WithMultiQuery(rewritten_by="rewordings"),
             Retrieve(scans=(DENSE,)),
             *REWORDED_BRANCH.take().stages[2:],
@@ -921,20 +920,32 @@ def test_a_multi_query_rewriter_the_engine_didnt_register_is_refused() -> None:
         engine.prepare(statement)
 
 
-def test_with_multi_query_reading_a_query_rewriter_is_refused_naming_its_kind() -> None:
-    engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter()})
+def test_one_rewriter_serves_every_step_reading_a_rewrite_and_runs_once() -> None:
+    reranker = QuerySpyReranker()
+    rewriter = ScriptedRewriter(REWORDINGS)
+    engine = rewriting_engine(
+        query_rewriters={"rewordings": rewriter}, reranker=reranker
+    )
+    single = chunks.with_single_query(rewritten_by="rewordings").retrieve(TITLE)
     statement = (
-        chunks.with_multi_query(rewritten_by="hyde").retrieve(DENSE).merge(Rrf()).take()
+        union(single, REWORDED_BRANCH)
+        .merge(Rrf())
+        .rerank("spy", query_rewritten_by="rewordings")
+        .take()
     )
 
-    with pytest.raises(
-        StatementError,
-        match=(
-            r"'hyde' is registered as a query rewriter.*"
-            r"with_query\(rewritten_by='hyde'\)"
-        ),
-    ):
-        engine.prepare(statement)
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert rewriter.queries == [QUERY]
+    assert reranker.queries == [REWORDINGS[0]]
+    # B: "title" with the main text, then "dense" with each text
+    first = Rewritten(rewriter="rewordings", position=0)
+    second = Rewritten(rewriter="rewordings", position=1)
+    assert found_in_order(result, B.text) == [
+        ("title", first),
+        ("dense", first),
+        ("dense", second),
+    ]
 
 
 def test_a_multi_query_rewriter_in_a_union_branch_is_checked_when_prepared() -> None:
@@ -946,21 +957,6 @@ def test_a_multi_query_rewriter_in_a_union_branch_is_checked_when_prepared() -> 
         engine.prepare(statement)
 
 
-def test_only_the_multi_query_rewriters_a_statement_names_run() -> None:
-    unnamed = ScriptedMultiRewriter()
-    engine = rewriting_engine(
-        query_rewriters={},
-        multi_query_rewriters={
-            "rewordings": ScriptedMultiRewriter(),
-            "variants": unnamed,
-        },
-    )
-
-    run(REWORDED_BRANCH.take(), engine=engine)
-
-    assert unnamed.queries == []
-
-
 # The most candidates a statement can find
 
 
@@ -969,6 +965,11 @@ def test_only_the_multi_query_rewriters_a_statement_names_run() -> None:
     [
         pytest.param(ASKED_BRANCH.take(), 10, id="one text"),
         pytest.param(HYDE_BRANCH.take(), 10, id="a rewrite: one text"),
+        pytest.param(
+            chunks.with_single_query(rewritten_by="rewordings").retrieve(DENSE).take(),
+            10,
+            id="several texts read as one",
+        ),
         pytest.param(REWORDED_BRANCH.take(), 30, id="up to three texts"),
         pytest.param(
             REWORDED.retrieve(DENSE, scan("title", depth=5)).merge(Rrf()).take(),
@@ -980,15 +981,27 @@ def test_only_the_multi_query_rewriters_a_statement_names_run() -> None:
             40,
             id="a union: each branch its own texts",
         ),
+        pytest.param(
+            union(
+                REWORDED.retrieve(DENSE),
+                chunks.with_multi_query(rewritten_by="variants").retrieve(DENSE),
+            )
+            .merge(Rrf())
+            .take(),
+            50,
+            id="each rewriter its own max_queries",
+        ),
     ],
 )
-def test_the_most_candidates_count_every_text_the_engine_allows(
+def test_the_most_candidates_count_every_text_each_rewriter_may_keep(
     statement: Statement, candidates: int
 ) -> None:
     engine = rewriting_engine(
-        query_rewriters={"hyde": ScriptedRewriter()},
-        multi_query_rewriters={"rewordings": ScriptedMultiRewriter()},
-        max_multi_queries=3,
+        query_rewriters={
+            "hyde": ScriptedRewriter(max_queries=1),
+            "rewordings": ScriptedRewriter(REWORDINGS, max_queries=3),
+            "variants": ScriptedRewriter(REWORDINGS, max_queries=2),
+        },
     )
 
     assert engine.prepare(statement).max_candidates == candidates
