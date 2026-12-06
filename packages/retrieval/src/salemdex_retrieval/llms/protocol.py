@@ -110,8 +110,10 @@ class Llm(Protocol):
             max_output_tokens: The most tokens the model may write, counted in its own
                 tokens. The backend stops it there, and the reply says so.
             temperature: How varied the output is, from 0, the most predictable; None
-                for the model's default, since some models refuse the setting. Keep
-                to 0-1: OpenAI-compatible servers accept up to 2, Anthropic up to 1.
+                for the model's default. None is the portable choice: some backends
+                refuse the setting entirely (current Claude models answer any
+                temperature with a 400), and the others take different ranges
+                (OpenAI-compatible servers up to 2). When given, keep to 0-1.
             output_schema: A plain JSON Schema for the backend to constrain the
                 output to, which each adapter wraps as its backend expects; None for
                 free text. Keep to what every backend supports: `object`, `array`,

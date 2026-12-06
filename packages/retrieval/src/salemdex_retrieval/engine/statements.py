@@ -47,7 +47,7 @@ from salemdex_retrieval.engine.stages import (
     Union,
     Window,
     WithMultiQuery,
-    WithQuery,
+    WithSingleQuery,
 )
 from salemdex_retrieval.errors import StatementError
 
@@ -125,7 +125,7 @@ class Query(_State):
     """A statement where exactly one query flows, with nothing retrieved yet.
 
     One query is what makes a single scan give a single list. It is the query as asked,
-    or the text one rewriter gives for it (`with_query`).
+    or the main text one rewriter gives for it (`with_single_query`).
     """
 
     @overload
@@ -156,20 +156,22 @@ class Query(_State):
             return self._add_stage(stage, becomes=Candidates)
         return self._add_stage(stage, becomes=CandidateLists)
 
-    def with_query(self, *, rewritten_by: str) -> Query:
-        """Return the statement with its retrieves searching with a rewritten query.
+    def with_single_query(self, *, rewritten_by: str) -> Query:
+        """Return the statement with its retrieves searching with one rewritten query.
 
         "With" as in a copy with one thing changed (`Path.with_name`): the chain's
-        scans read the text the rewriter registered as `rewritten_by` gives, instead
-        of the query as asked. A chain without this step reads the query as asked.
+        scans read the main text, the first, of the rewriter registered as
+        `rewritten_by`, instead of the query as asked. Any rewriter fits; one giving
+        several texts still gives this chain only its first, which is what "single"
+        says: search with all of them with `with_multi_query`. A chain without this step reads the query as asked.
         A rerank later in the chain still judges against the query as asked: name
         the rewrite on the rerank for that. The rewriter runs once per search, however
         many branches name it; if it fails, this chain finds nothing, and a union's
         other branches still run.
 
         Args:
-            rewritten_by: The name a rewriter giving one text is registered under,
-                e.g. "hyde"; stripped of whitespace at either end.
+            rewritten_by: The name a rewriter is registered under, e.g. "hyde";
+                stripped of whitespace at either end.
 
         Returns:
             The statement, its chain now reading the rewrite.
@@ -182,14 +184,16 @@ class Query(_State):
         Example:
             chunks = search("chunks")
             asked = chunks.retrieve(scan("dense", depth=50))
-            hyde = chunks.with_query(rewritten_by="hyde").retrieve(
+            hyde = chunks.with_single_query(rewritten_by="hyde").retrieve(
                 scan("dense", depth=50)
             )
             statement = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
         """
         self._check_no_text_chosen()
         return self._add_stage(
-            WithQuery(rewritten_by=to_stripped_str(rewritten_by, name="rewritten_by")),
+            WithSingleQuery(
+                rewritten_by=to_stripped_str(rewritten_by, name="rewritten_by")
+            ),
             becomes=Query,
         )
 
@@ -197,8 +201,8 @@ class Query(_State):
         """Return the statement with its retrieves searching with several rewordings.
 
         The chain's scans each search with every text the rewriter registered as
-        `rewritten_by` gives (multi-query), instead of the query as asked: one list
-        per text and scan, which a merge fuses, so a chunk several rewordings find
+        `rewritten_by` keeps (multi-query), up to its `max_queries`, instead of the
+        query as asked: one list per text and scan, which a merge fuses, so a chunk several rewordings find
         ranks higher. A rerank later in the chain still judges against the query as
         asked. The rewriter runs once per search, however many branches name it; if
         it fails, this chain finds nothing, and a union's other branches still run.
@@ -208,8 +212,8 @@ class Query(_State):
         Put a lookup in a branch on the query as asked.
 
         Args:
-            rewritten_by: The name a rewriter giving several texts is registered
-                under, e.g. "rewordings"; stripped of whitespace at either end.
+            rewritten_by: The name a rewriter is registered under, e.g.
+                "rewordings"; stripped of whitespace at either end.
 
         Returns:
             The statement, its chain now reading the rewordings; its retrieve always
@@ -296,7 +300,7 @@ class Candidates(_State):
         """Return the statement with a stage reranking every candidate.
 
         The reranker judges against the query as asked by default, even in a chain
-        that searches with a rewrite (`with_query`): a search text such as HyDE's
+        that searches with a rewrite (`with_single_query`): a search text such as HyDE's
         passage isn't a question to judge against. Name a rewrite that is a better
         question, such as a clarified one, to judge against it instead. It may be a
         rewrite no chain searches with; it runs once per search all the same. If it
@@ -305,7 +309,7 @@ class Candidates(_State):
         Args:
             reranker: The name of the reranker, as the engine registered it, scoring
                 each candidate against the query.
-            query_rewritten_by: The name of a rewriter giving one text, whose text
+            query_rewritten_by: The name of a rewriter whose main text, the first,
                 the reranker judges against; `None`, the default, for the query as
                 asked.
 
@@ -458,8 +462,8 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
     state, rest = _replay_start(stages, index=index, at=f"{at}[0]")
     for position, stage in rest:
         match state, stage:
-            case Query(), WithQuery(rewritten_by=rewriter):
-                state = state.with_query(rewritten_by=rewriter)
+            case Query(), WithSingleQuery(rewritten_by=rewriter):
+                state = state.with_single_query(rewritten_by=rewriter)
             case Query(), WithMultiQuery(rewritten_by=rewriter):
                 state = state.with_multi_query(rewritten_by=rewriter)
             case Query(), Retrieve(scans=scans):
@@ -537,8 +541,8 @@ def _written_as_step(stage: object) -> str:
     # `object`, not `Stage`: a statement built by hand may hold anything until it's
     # replayed, and printing it must never fail
     match stage:
-        case WithQuery(rewritten_by=name):
-            return f".with_query(rewritten_by={name!r})"
+        case WithSingleQuery(rewritten_by=name):
+            return f".with_single_query(rewritten_by={name!r})"
         case WithMultiQuery(rewritten_by=name):
             return f".with_multi_query(rewritten_by={name!r})"
         case Retrieve(scans=scans):

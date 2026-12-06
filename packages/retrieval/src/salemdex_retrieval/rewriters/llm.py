@@ -29,18 +29,27 @@ _MULTI_QUERIES_SCHEMA: Final = {
 
 
 class LlmQueryRewriter:
-    """A query rewriter asking an LLM for one text, such as a clearer query or a
-    passage in the corpus's style (HyDE).
+    """A query rewriter asking an LLM for its texts as JSON, such as a clearer query,
+    a passage in the corpus's style (HyDE) or several rewordings.
 
     The system prompt says which: the same class fills each role, built once per role
-    with its own prompt. The query is sent as the only message, so the prompt must say
-    everything, including the form of the reply.
+    with its own prompt and `max_queries`. It always asks for `{"queries": [text, …]}`
+    by schema, which a backend constraining its output keeps to, and checks the reply
+    anyway, since a server may ignore the schema. The query is sent as the only
+    message, so the prompt must say everything else: what to write, how many texts,
+    and the JSON shape, since the schema forces the shape, not good texts within it.
 
     Example:
         hyde = LlmQueryRewriter(
-            llm=ollama, system_prompt=HYDE_PROMPT, max_output_tokens=300
+            llm=ollama, system_prompt=HYDE_PROMPT, max_output_tokens=300, max_queries=1
         )
-        engine = Engine(..., query_rewriters={"hyde": hyde})
+        rewordings = LlmQueryRewriter(
+            llm=ollama,
+            system_prompt=REWORDINGS_PROMPT,
+            max_output_tokens=300,
+            max_queries=4,
+        )
+        engine = Engine(..., query_rewriters={"hyde": hyde, "rewordings": rewordings})
     """
 
     def __init__(
@@ -49,6 +58,7 @@ class LlmQueryRewriter:
         llm: Llm,
         system_prompt: str,
         max_output_tokens: int,
+        max_queries: int,
         temperature: float | None = 0.0,
     ) -> None:
         """Check the settings, so a wrong one stops the app at startup.
@@ -61,122 +71,51 @@ class LlmQueryRewriter:
             system_prompt: What to write, and in what form, in the app's language.
             max_output_tokens: The longest reply, in the model's tokens. Set it
                 above the longest reply the prompt asks for: a reply reaching it is
-                refused, not used cut off.
-            temperature: How varied the rewrites are, from 0 to 1, the range every
-                backend accepts. 0 by default, so a query is rewritten the same way
-                each time and a search can be repeated; None for the model's
-                default, for a model that refuses the setting.
-
-        Raises:
-            ValueError: `max_output_tokens` isn't a positive `int`, `system_prompt`
-                is empty or only whitespace, or `temperature` is outside 0–1.
-            TypeError: `system_prompt` isn't a `str`, or `temperature` isn't a real
-                number.
-        """
-        self._llm: Final = llm
-        self._call_settings: Final = _CallSettings(
-            system_prompt=system_prompt,
-            max_output_tokens=max_output_tokens,
-            temperature=temperature,
-        )
-
-    def rewrite(self, query: str) -> str:
-        """Return the model's rewrite of `query`.
-
-        Args:
-            query: The query, as asked.
-
-        Returns:
-            The model's reply, without whitespace at either end; not empty.
-
-        Raises:
-            RewriteError: The model gave no reply (`LlmError`, chained as the cause),
-                an empty one, or one cut off at `max_output_tokens`.
-        """
-        return _response_text(
-            query,
-            llm=self._llm,
-            call_settings=self._call_settings,
-            output_schema=None,
-        )
-
-
-class LlmMultiQueryRewriter:
-    """A multi-query rewriter asking an LLM for several rewordings of the query, as
-    JSON.
-
-    It asks for `{"queries": [text, …]}` by schema, which a backend constraining its
-    output keeps to, and checks the reply anyway, since a server may ignore the
-    schema. The texts are stripped, empty ones and duplicates dropped, and the first
-    `max_multi_queries` kept. The system prompt must still describe the JSON and how
-    many queries to give: the schema forces the shape, not good texts within it.
-
-    Example:
-        rewordings = LlmMultiQueryRewriter(
-            llm=ollama,
-            system_prompt=REWORDINGS_PROMPT,
-            max_output_tokens=300,
-            max_multi_queries=4,
-        )
-        engine = Engine(
-            ..., multi_query_rewriters={"rewordings": rewordings}, max_multi_queries=4
-        )
-    """
-
-    def __init__(
-        self,
-        *,
-        llm: Llm,
-        system_prompt: str,
-        max_output_tokens: int,
-        max_multi_queries: int,
-        temperature: float | None = 0.0,
-    ) -> None:
-        """Check the settings, so a wrong one stops the app at startup.
-
-        Args:
-            llm: The model writing the queries.
-            system_prompt: What to write, in the app's language, including the JSON
-                shape and how many queries to give.
-            max_output_tokens: The longest reply, in the model's tokens. Set it
-                above the longest reply the prompt asks for: a reply reaching it is
                 cut off mid-JSON, and refused.
-            max_multi_queries: The most queries to keep, the first the model gave.
-                At most the engine's `max_multi_queries`, which it checks on every
-                search: set both from one setting.
-            temperature: How varied the queries are, from 0 to 1, as for
-                `LlmQueryRewriter`.
+            max_queries: The most texts the engine keeps from a reply, the first the
+                model gave. Every text kept costs a search of each scan after
+                `with_multi_query`; 1 for a role read as one text, such as HyDE.
+            temperature: How varied the rewrites are, from 0 to 1. 0 by default, so a
+                query is rewritten the same way each time and a search can be
+                repeated; None for the model's default, which a model refusing the
+                setting needs: current Claude models refuse any temperature, so a
+                rewriter over one would fail every call.
 
         Raises:
-            ValueError: `max_output_tokens` or `max_multi_queries` isn't a positive
-                `int`, `system_prompt` is empty or only whitespace, or `temperature`
-                is outside 0–1.
+            ValueError: `max_output_tokens` or `max_queries` isn't a positive `int`,
+                `system_prompt` is empty or only whitespace, or `temperature` is
+                outside 0–1.
             TypeError: `system_prompt` isn't a `str`, or `temperature` isn't a real
                 number.
         """
-        check_positive_int(max_multi_queries, name="max_multi_queries")
+        check_positive_int(max_queries, name="max_queries")
         self._llm: Final = llm
         self._call_settings: Final = _CallSettings(
             system_prompt=system_prompt,
             max_output_tokens=max_output_tokens,
             temperature=temperature,
         )
-        self._max_multi_queries: Final = max_multi_queries
+        self._max_queries: Final = max_queries
 
-    def rewrite_into_queries(self, query: str) -> list[str]:
-        """Return the model's rewordings of `query`.
+    @property
+    def max_queries(self) -> int:
+        """The most texts the engine keeps from a reply, as given when built."""
+        return self._max_queries
+
+    def rewrite(self, query: str) -> list[str]:
+        """Return the model's rewrites of `query`.
 
         Args:
             query: The query, as asked.
 
         Returns:
-            One to `max_multi_queries` queries, in the model's order, each without
-            whitespace at either end, none empty and no two alike.
+            The texts in the reply, in the model's order, at most `max_queries`. Not
+            cleaned: the engine strips them and drops empty ones and repeats.
 
         Raises:
             RewriteError: The model gave no reply (`LlmError`, chained as the cause),
-                an empty one or one cut off at `max_output_tokens`, one that isn't
-                JSON of the schema's shape, or one holding no query.
+                an empty one or one cut off at `max_output_tokens`, or one that isn't
+                JSON of the schema's shape.
         """
         text = _response_text(
             query,
@@ -184,16 +123,12 @@ class LlmMultiQueryRewriter:
             call_settings=self._call_settings,
             output_schema=_MULTI_QUERIES_SCHEMA,
         )
-        rewordings = (item.strip() for item in _parsed_queries(text))
-        kept = list(dict.fromkeys(rewording for rewording in rewordings if rewording))
-        if not kept:
-            raise RewriteError("the reply holds no query")
-        return kept[: self._max_multi_queries]
+        return _parsed_queries(text)[: self._max_queries]
 
 
 @dataclass(frozen=True, kw_only=True)
 class _CallSettings:
-    """The settings of every call a rewriter makes, checked alike for both kinds."""
+    """The settings of every call a rewriter makes, checked once when it's built."""
 
     system_prompt: str
     max_output_tokens: int

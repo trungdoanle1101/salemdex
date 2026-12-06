@@ -117,23 +117,21 @@ class SearchResult:
             each passage's chunk sits in exactly one stretch. Without a window, one
             stretch per passage, in rank order. How they're arranged:
             `engine.stretches.arrange_stretches`.
-        rewrites: The text each rewriter the statement names gave, by its name,
-            including one only a rerank read. The trail names a rewrite; its text is
-            only here. It is built from the asker's query and may quote it, so log
-            the names, not the texts.
-        multi_rewrites: The texts each multi-query rewriter the statement names
-            gave, by its name, in the order the trail's positions count. Logged like
-            `rewrites`: the names, not the texts.
-        failed_rewrites: Why each rewriter of either kind that failed did, by its
-            name: `"late"`, `"refused"` or `"error"` (`RewriteFailure`). None of them
-            is in `rewrites` or `multi_rewrites`: the chains searching with their
-            texts found nothing. Safe to log: names and codes, never text.
+        rewrites: The texts each rewriter the statement names gave, by its name,
+            main text first, as the engine kept them: stripped, without empty ones
+            or repeats, at most its `max_queries`. Includes a rewriter only a rerank
+            read. The trail names a text by its rewriter and position
+            (`Rewritten`); the text itself is only here. It is built from the
+            asker's query and may quote it, so log the names, not the texts.
+        failed_rewrites: Why each rewriter that failed did, by its name: `"late"`,
+            `"refused"` or `"error"` (`RewriteFailure`). None of them is in
+            `rewrites`: the chains searching with their texts found nothing. Safe
+            to log: names and codes, never text.
     """
 
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
-    rewrites: Mapping[str, str]
-    multi_rewrites: Mapping[str, tuple[str, ...]]
+    rewrites: Mapping[str, tuple[str, ...]]
     failed_rewrites: Mapping[str, RewriteFailure]
 
 
@@ -235,7 +233,7 @@ class _TrailEntry:
         check_positive_int(self.rank, name="rank")
 
 
-type QueryLabel = AsAsked | Rewritten | MultiRewritten
+type QueryLabel = AsAsked | Rewritten
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -244,9 +242,9 @@ class Found(_TrailEntry):
 
     Attributes:
         scan: The scan's name, as given to `scan`.
-        query: Which text the scan searched with: the query as asked, a rewrite of
-            it by the rewriter's name, or one of a multi-query rewriter's texts by
-            its name and position. Never the text itself, so a trail can be logged.
+        query: Which text the scan searched with: the query as asked, or one of a
+            rewriter's texts, by the rewriter's name and the text's position. Never
+            the text itself, so a trail can be logged.
         rank: Its place in the scan's list.
         score: The index's score for the query, e.g. cosine similarity.
     """
@@ -262,23 +260,13 @@ class AsAsked:
 
 @dataclass(frozen=True, kw_only=True)
 class Rewritten:
-    """A rewrite of the query, named by the rewriter that gave it.
+    """One of the texts a rewriter gave, named by the rewriter and its place.
 
     Attributes:
         rewriter: The name the rewriter is registered under, e.g. "hyde".
-    """
-
-    rewriter: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class MultiRewritten:
-    """One of the texts a multi-query rewriter gave, by its name and place.
-
-    Attributes:
-        rewriter: The name the rewriter is registered under, e.g. "rewordings".
         position: The text's place among the rewriter's texts, counted from 0:
-            `SearchResult.multi_rewrites[rewriter][position]` is the text.
+            `SearchResult.rewrites[rewriter][position]` is the text. 0 is the main
+            text, the one `with_single_query` and a rerank read.
     """
 
     rewriter: str
@@ -318,7 +306,7 @@ class Reranked(_TrailEntry):
         rank: Its place among the candidates reranked.
         score: The reranker's score.
         query: Which text the reranker judged against: the query as asked, or a
-            rewrite of it, by the rewriter's name. What was read, not what the
+            rewriter's main text, at position 0. What was read, not what the
             statement named: a rerank whose rewrite failed read the query as asked.
             Never the text itself, so a trail can be logged.
     """

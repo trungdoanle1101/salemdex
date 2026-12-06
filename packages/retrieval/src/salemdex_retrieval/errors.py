@@ -24,7 +24,7 @@ class StatementError(ValueError):
     """Raised when a statement is wrong as a whole, or for the engine preparing it.
 
     Its stages come in an order its steps don't allow: the steps refuse it, by type
-    (mypy) or when called (a second `with_query`), and `replay` refuses one built at
+    (mypy) or when called (a second `with_single_query`), and `replay` refuses one built at
     run time (from config, by an agent). Or it doesn't fit the engine: it names a
     source, reranker or rewriter the engine didn't register, or its sources can't be
     searched together. An API can answer it as a bad request.

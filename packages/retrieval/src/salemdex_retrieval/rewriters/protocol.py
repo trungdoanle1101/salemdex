@@ -1,4 +1,4 @@
-"""The interfaces every query rewriter adapter implements.
+"""The interface every query rewriter adapter implements.
 
 A rewriter turns the query into other texts to search with or judge against: a clearer
 query, a passage in the corpus's style (HyDE), several rewordings (multi-query). People
@@ -9,10 +9,9 @@ The app supplies each rewriter as an adapter, usually over an LLM, with its prom
 the app's language, and registers it under a role ("clarify", "hyde"); statements name
 the role. Adapters speak plain data only: a query in, texts out.
 
-There are two protocols because the two kinds can't stand in for each other. One text
-can be read by a rerank and keeps a single scan to one list; several texts give one list
-each and need merging. A statement says which kind it reads, so each role needs only one
-of the methods.
+One protocol serves every role: one text is a list of one. The statement's step says
+how the texts are read: `with_single_query` and a rerank read the main text, the first;
+`with_multi_query` searches with every text and merges the lists.
 """
 
 from collections.abc import Sequence
@@ -20,50 +19,39 @@ from typing import Protocol
 
 
 class QueryRewriter(Protocol):
-    """A model rewriting the query into one text.
+    """A model rewriting the query into one or more texts, in order of preference.
 
-    The text may be a better query (clarified, corrected), which a rerank can judge
+    A text may be a better query (clarified, corrected), which a rerank can judge
     against, or a text only to search with, such as a hypothetical passage (HyDE).
+
+    The engine normalizes every reply, so an adapter needn't: it strips each text,
+    drops empty ones and repeats, and keeps the first `max_queries`. A reply left with
+    no text fails as `"error"`, like `RewriteError`.
     """
 
-    def rewrite(self, query: str) -> str:
-        """Return the query rewritten into one text.
+    @property
+    def max_queries(self) -> int:
+        """The most texts the engine keeps from one reply, the first ones; at least 1.
 
-        Args:
-            query: The query, as asked.
-
-        Returns:
-            The rewritten text, not empty.
-
-        Raises:
-            RewriteError: The model gave no usable text.
+        Read once when the engine is built, which checks it, and by
+        `PreparedStatement.max_candidates`: keep it fixed. A plain attribute does.
         """
         ...
 
-
-class MultiQueryRewriter(Protocol):
-    """A model rewriting the query into several queries, each searched on its own.
-
-    Each query gives its own list from every scan, and the lists are merged, so a
-    chunk found by several rewordings ranks higher. No rerank reads these queries: a
-    cross-encoder judges one query against each passage.
-    """
-
-    def rewrite_into_queries(self, query: str) -> Sequence[str]:
-        """Return several queries rewording `query`.
+    def rewrite(self, query: str) -> Sequence[str]:
+        """Return the query rewritten into texts, the main one first.
 
         Args:
             query: The query, as asked.
 
         Returns:
-            One or more queries, none empty and no two alike: the same query twice would
-            give the same lists twice, and count double when they are merged. At most
-            the engine's `max_multi_queries`. Their order carries no meaning.
+            The texts, in order of preference: `with_single_query` and a rerank read
+            only the first. A list or tuple, never a bare `str`, which the engine
+            refuses as a bug. Extra, empty or repeated texts are dropped by the
+            engine, not refused.
 
         Raises:
-            RewriteError: The model gave no usable queries. Trimming, removing
-                duplicates and turning empty output into this error are the
-                adapter's job: the engine raises on a broken contract instead of
-                searching without the rewrite.
+            RewriteError: The model gave no usable reply; the search goes on with
+                the query as asked. Any other error is a bug and passes through.
         """
         ...

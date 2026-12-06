@@ -25,21 +25,20 @@ from salemdex_retrieval.schema import Field, One
 
 # Every kind of stage. A closed union: the engine's `match` over it ends in
 # `assert_never`, so mypy points at every place that hasn't learned a new kind.
-type Stage = WithQuery | WithMultiQuery | Retrieve | Merge | Rerank | Take | Union
+type Stage = WithSingleQuery | WithMultiQuery | Retrieve | Merge | Rerank | Take | Union
 
 # Every way of fusing ranked lists, closed like `Stage`.
 type Fusion = Rrf
 
 
 @dataclass(frozen=True, kw_only=True)
-class WithQuery:
-    """A stage choosing the text its chain's retrieves search with: a rewrite's.
+class WithSingleQuery:
+    """A stage choosing the text its chain's retrieves search with: a rewrite's main one.
 
     It finds nothing itself. The retrieves after it, in its chain only, search with the
-    text the rewriter gave instead of the query as asked; a rerank still judges against
-    the query as asked. If the rewrite fails, those retrieves find nothing. That the
-    rewriter is registered, and gives one text, is checked when the statement is
-    prepared.
+    rewriter's main text, the first it gave, instead of the query as asked; a rerank
+    still judges against the query as asked. If the rewrite fails, those retrieves find
+    nothing. That the rewriter is registered is checked when the statement is prepared.
 
     Attributes:
         rewritten_by: The name the rewriter is registered under, e.g. "hyde".
@@ -53,10 +52,10 @@ class WithMultiQuery:
     """A stage choosing the texts its chain's retrieves search with: rewordings.
 
     It finds nothing itself. The retrieves after it, in its chain only, run each scan
-    with every text the rewriter gave instead of the query as asked: one list per text
-    and scan. A rerank still judges against the query as asked. If the rewrite fails,
-    those retrieves find nothing. That the rewriter is registered, and gives several
-    texts, is checked when the statement is prepared.
+    with every text kept from the rewriter, up to its `max_queries`, instead of the
+    query as asked: one list per text and scan. A rerank still judges against the
+    query as asked. If the rewrite fails, those retrieves find nothing. That the
+    rewriter is registered is checked when the statement is prepared.
 
     Attributes:
         rewritten_by: The name the rewriter is registered under, e.g. "rewordings".
@@ -218,8 +217,8 @@ class Rerank:
     Attributes:
         reranker: The name of the reranker, as the engine registered it, that scores
             each candidate against the query; stripped of whitespace at either end.
-        query_rewritten_by: The name of the rewriter whose text the reranker judges
-            against, e.g. "clarify"; `None` for the query as asked. Stripped of
+        query_rewritten_by: The name of the rewriter whose main text the reranker
+            judges against, e.g. "clarify"; `None` for the query as asked. Stripped of
             whitespace at either end.
     """
 
