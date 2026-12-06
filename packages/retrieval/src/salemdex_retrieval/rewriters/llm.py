@@ -109,8 +109,9 @@ class LlmQueryRewriter:
             query: The query, as asked.
 
         Returns:
-            The texts in the reply, in the model's order, at most `max_queries`. Not
-            cleaned: the engine strips them and drops empty ones and repeats.
+            The texts in the reply, in the model's order, as many as it gave. Not
+            cleaned or cut: the engine strips them, drops empty ones and repeats,
+            then keeps the first `max_queries`.
 
         Raises:
             RewriteError: The model gave no reply (`LlmError`, chained as the cause),
@@ -123,7 +124,7 @@ class LlmQueryRewriter:
             call_settings=self._call_settings,
             output_schema=_MULTI_QUERIES_SCHEMA,
         )
-        return _parsed_queries(text)[: self._max_queries]
+        return _parsed_queries(text)
 
 
 @dataclass(frozen=True, kw_only=True)
