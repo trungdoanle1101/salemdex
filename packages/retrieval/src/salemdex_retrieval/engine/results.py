@@ -9,6 +9,9 @@ chunks are arranged into (`engine.stretches`).
 
 A trail holds scan names, ranks and scores, never text, so it can always be logged,
 and it answers "why is this passage here?" stage by stage.
+
+A fanned-out statement (`fan_out`) returns a `DecomposedSearchResult` instead: one
+`SearchResult` per decomposed query, grouped, never merged.
 """
 
 from __future__ import annotations
@@ -27,6 +30,15 @@ type TrailEntry = Found | Fused | Reranked
 # A candidate's entries, in the order they were added. A merged candidate has one
 # `Found` for each scan that found it, then a `Fused`.
 type Trail = tuple[TrailEntry, ...]
+
+# Which text a scan searched with or a reranker judged against, named, never quoted.
+# Absolute, never relative to a fan-out's group: a trail read on its own says which
+# text it was.
+type QueryLabel = AsAsked | Decomposed | Rewritten
+
+# The query a run starts from, which a rewriter reads: the query as asked, or one of
+# a fan-out's decomposed queries. Never a rewrite: rewriters don't chain.
+type OriginalQuery = AsAsked | Decomposed
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -136,6 +148,59 @@ class SearchResult:
 
 
 @dataclass(frozen=True, kw_only=True)
+class DecomposedQuery:
+    """One query a fanned-out search ran, and what its statement returned.
+
+    Attributes:
+        query: The text the statement ran for: one of the decomposer's texts, or the
+            query as asked when the decomposition failed. Built from the asker's
+            query and may quote it, so log positions, not texts.
+        result: The statement's result for it; its trail labels name this query as
+            `Decomposed(rewriter, position)`, or `AsAsked` after a failure.
+    """
+
+    query: str
+    result: SearchResult
+
+
+@dataclass(frozen=True, kw_only=True)
+class DecomposedSearchResult:
+    """What a fanned-out search returns: one result per decomposed query, grouped.
+
+    Only the engine builds one, when a `DecomposedStatement` runs. Results are never
+    merged: a passage two decomposed queries found is in both.
+
+    Attributes:
+        decomposed_queries: One per query the statement ran for, in the decomposer's
+            order (main text first); never empty. A single one is either a question
+            that didn't split or a failed decomposition: `decomposition_failure`
+            tells them apart.
+        decomposition_failure: Why the decomposer failed (`"late"`, `"refused"` or
+            `"error"`), the statement then running once on the query as asked; None
+            when it gave at least one text. The wrapped statement's own rewrite
+            failures are on each result's `failed_rewrites`.
+    """
+
+    decomposed_queries: tuple[DecomposedQuery, ...]
+    decomposition_failure: RewriteFailure | None
+
+    def __post_init__(self) -> None:
+        """Check that it holds at least one decomposed query, and one after a failure.
+
+        Raises:
+            ValueError: `decomposed_queries` is empty, or holds more than one while
+                `decomposition_failure` is set.
+        """
+        if not self.decomposed_queries:
+            raise ValueError("decomposed_queries must not be empty")
+        if self.decomposition_failure is not None and len(self.decomposed_queries) != 1:
+            raise ValueError(
+                "a failed decomposition runs one query, the query as asked; "
+                f"got {len(self.decomposed_queries)}"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
 class Stretch:
     """A run of chunks to read in order, with the passages whose chunks sit in it.
 
@@ -233,18 +298,15 @@ class _TrailEntry:
         check_positive_int(self.rank, name="rank")
 
 
-type QueryLabel = AsAsked | Rewritten
-
-
 @dataclass(frozen=True, kw_only=True)
 class Found(_TrailEntry):
     """A scan found the candidate: its place and score in that scan's list.
 
     Attributes:
         scan: The scan's name, as given to `scan`.
-        query: Which text the scan searched with: the query as asked, or one of a
-            rewriter's texts, by the rewriter's name and the text's position. Never
-            the text itself, so a trail can be logged.
+        query: Which text the scan searched with: the query as asked, a decomposed
+            query, or one of a rewriter's texts, each by name and position (see
+            `QueryLabel`). Never the text itself, so a trail can be logged.
         rank: Its place in the scan's list.
         score: The index's score for the query, e.g. cosine similarity.
     """
@@ -258,6 +320,11 @@ class AsAsked:
     """The query as the person asked it, unchanged."""
 
 
+# The one `AsAsked`, `Rewritten.original`'s default: every `AsAsked` is equal, so
+# sharing one instance changes nothing
+AS_ASKED = AsAsked()
+
+
 @dataclass(frozen=True, kw_only=True)
 class Rewritten:
     """One of the texts a rewriter gave, named by the rewriter and its place.
@@ -265,8 +332,37 @@ class Rewritten:
     Attributes:
         rewriter: The name the rewriter is registered under, e.g. "hyde".
         position: The text's place among the rewriter's texts, counted from 0:
-            `SearchResult.rewrites[rewriter][position]` is the text. 0 is the main
-            text, the one `with_single_query` and a rerank read.
+            `SearchResult.rewrites[rewriter][position]` is the text, in the result
+            of the run it was found in. 0 is the main text, the one
+            `with_single_query` and a rerank read.
+        original: The query the rewriter read: the query as asked, or, under
+            `fan_out`, the decomposed query whose run it belongs to. So two
+            decomposed queries' rewrites by one rewriter never share a label.
+    """
+
+    rewriter: str
+    position: int
+    original: OriginalQuery = AS_ASKED
+
+    def __post_init__(self) -> None:
+        """Check the position.
+
+        Raises:
+            ValueError: `position` isn't an `int` of at least 0.
+        """
+        check_non_negative_int(self.position, name="position")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Decomposed:
+    """One of the queries a fan-out's decomposer split the query into.
+
+    Attributes:
+        rewriter: The decomposer's registered name, the statement's
+            `query_decomposed_by`.
+        position: The query's place among the decomposer's texts, counted from 0:
+            `DecomposedSearchResult.decomposed_queries[position]` holds it and its
+            result.
     """
 
     rewriter: str
@@ -305,10 +401,11 @@ class Reranked(_TrailEntry):
     Attributes:
         rank: Its place among the candidates reranked.
         score: The reranker's score.
-        query: Which text the reranker judged against: the query as asked, or a
-            rewriter's main text, at position 0. What was read, not what the
-            statement named: a rerank whose rewrite failed read the query as asked.
-            Never the text itself, so a trail can be logged.
+        query: Which text the reranker judged against: the run's query (as asked,
+            or a decomposed query under `fan_out`), or a rewriter's main text, at
+            position 0. What was read, not what the statement named: a rerank whose
+            rewrite failed read the run's query. Never the text itself, so a trail
+            can be logged.
     """
 
-    query: AsAsked | Rewritten
+    query: QueryLabel

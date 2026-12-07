@@ -43,7 +43,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field
 from functools import partial
 from types import MappingProxyType, TracebackType
-from typing import assert_never
+from typing import assert_never, overload
 
 from salemdex_retrieval.checks import (
     check_positive_float,
@@ -62,10 +62,14 @@ from salemdex_retrieval.engine.call_pools import (
     Refused,
 )
 from salemdex_retrieval.engine.results import (
-    AsAsked,
+    AS_ASKED,
     Candidate,
+    Decomposed,
+    DecomposedQuery,
+    DecomposedSearchResult,
     Found,
     Fused,
+    OriginalQuery,
     Passage,
     QueryLabel,
     Reranked,
@@ -93,7 +97,12 @@ from salemdex_retrieval.engine.stages import (
     WithMultiQuery,
     WithSingleQuery,
 )
-from salemdex_retrieval.engine.statements import Statement, replay
+from salemdex_retrieval.engine.statements import (
+    DecomposedStatement,
+    Statement,
+    fan_out,
+    replay,
+)
 from salemdex_retrieval.engine.stretches import arrange_stretches
 from salemdex_retrieval.engine.validity import Validity
 from salemdex_retrieval.errors import RewriteError, StatementError
@@ -245,47 +254,69 @@ class Engine:
         """Close the engine; an error raised inside the block passes through."""
         self.close()
 
-    def prepare(self, statement: Statement) -> PreparedStatement:
+    @overload
+    def prepare(self, statement: Statement) -> PreparedStatement: ...
+
+    @overload
+    def prepare(
+        self, statement: DecomposedStatement
+    ) -> PreparedDecomposedStatement: ...
+
+    def prepare(
+        self, statement: Statement | DecomposedStatement
+    ) -> PreparedStatement | PreparedDecomposedStatement:
         """Return `statement` checked against this engine, ready to run for any query.
 
         Checked once, here, so a wrong statement fails before any model is called or
         any index is read, and each run checks only its own inputs. The statement is
         replayed first, so one built at run time is checked like one built by the
-        steps, and the replayed one is what runs.
+        steps, and the replayed one is what runs. A `DecomposedStatement`'s wrapped
+        statement is prepared as any statement, and its decomposer checked too.
 
         Args:
             statement: The statement to prepare, however it was built.
 
         Returns:
-            The prepared statement.
+            A `PreparedStatement`, or a `PreparedDecomposedStatement` for a
+            `DecomposedStatement`.
 
         Raises:
             StatementError: The stages come in an order the steps don't allow; the
                 index isn't registered, a scan isn't registered on it, or a reranker
-                or a rewriter isn't registered; or two scans of a retrieve search one
-                vector.
+                or a rewriter, the decomposer included, isn't registered; or two
+                scans of a retrieve search one vector.
             SchemaMismatchError: A window's field isn't one of the index's schema.
             ValueError: The index's name is empty, or a stage's settings are wrong
                 (see `replay`).
             TypeError: A name isn't a `str`, or a scan isn't a `Scan`.
         """
-        statement = replay(statement)
-        if statement.index not in self._indexes:
-            raise StatementError(
-                f"index {statement.index!r} was not registered in the engine; "
-                f"registered: {_names(self._indexes)}"
-            )
-        for stage in statement.stages:
-            self._check_stage(
-                stage,
-                searchable_index=self._indexes[statement.index],
-                index_name=statement.index,
-            )
-        return PreparedStatement._create(
-            statement,
-            engine=self,
-            rewriters_used=_rewriters_used(statement.stages),
-        )
+        match statement:
+            case DecomposedStatement(statement=wrapped, query_decomposed_by=decomposer):
+                prepared = self.prepare(wrapped)
+                self._check_rewriter(decomposer)
+                return PreparedDecomposedStatement._create(
+                    prepared, query_decomposed_by=decomposer
+                )
+            case Statement():
+                statement = replay(statement)
+                if statement.index not in self._indexes:
+                    raise StatementError(
+                        f"index {statement.index!r} was not registered in the engine; "
+                        f"registered: {_names(self._indexes)}"
+                    )
+                for stage in statement.stages:
+                    self._check_stage(
+                        stage,
+                        searchable_index=self._indexes[statement.index],
+                        index_name=statement.index,
+                    )
+                return PreparedStatement._create(
+                    statement,
+                    engine=self,
+                    rewriters_used=_rewriters_used(statement.stages),
+                )
+            case _:
+                assert_never(statement)
 
     def close(self) -> None:
         """Stop the rewrite threads, without waiting for rewrites still running.
@@ -413,7 +444,13 @@ class PreparedStatement:
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
-    def execute(self, query: str, *, limit: int | None, where: Filter) -> SearchResult:
+    def execute(
+        self,
+        query: str,
+        *,
+        limit: int | None,
+        where: Filter,
+    ) -> SearchResult:
         """Run the statement for `query`, and return its best passages, arranged too.
 
         The inputs are checked before any model is called or any index is read. Each
@@ -459,14 +496,41 @@ class PreparedStatement:
         if limit is not None:
             check_positive_int(limit, name="limit")
         self._check_filter(where)
+        return self._execute(query, limit=limit, where=where, query_label=AS_ASKED)
+
+    def _execute(
+        self,
+        query: str,
+        *,
+        limit: int | None,
+        where: Filter,
+        query_label: OriginalQuery,
+    ) -> SearchResult:
+        """Run the statement for `query`, already checked, labelled `query_label`.
+
+        `execute` runs it on the query as asked; a fan-out runs it once per
+        decomposed query, labelled `Decomposed`.
+
+        Raises:
+            TypeError: A score, a vector number, a lookup's parse or a rewriter's
+                reply has the wrong type (see `execute`).
+            ValueError: An embedder or a reranker returned the wrong number of rows
+                or scores, or a number that doesn't fit (see `execute`).
+            SchemaMismatchError: A lookup's parsed filter uses a field outside the
+                schema of the statement's index.
+            RuntimeError: The statement names a rewriter and the engine is closed.
+        """
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
-        rewritten = self._rewrite(query)
+        rewritten = _rewrite(
+            query, rewriters_used=self._rewriters_used, engine=self._engine
+        )
         [candidates] = self._execute_stages(
             stages,
             query=query,
             rewritten=rewritten,
             where=where,
+            query_label=query_label,
         )
         match last:
             case Take(window=window):
@@ -494,19 +558,24 @@ class PreparedStatement:
         query: str,
         rewritten: _Rewrites,
         where: Filter,
+        query_label: OriginalQuery,
     ) -> list[list[Candidate]]:
         """Return the candidate lists `stages` leave, a union's branches' side by side.
 
         Each retrieve gates its own chunks, inside a branch too, so no stage after it
-        spends work on a stale one. Each call runs one chain, which starts on the query
-        as asked; a union's branches each get their own call.
+        spends work on a stale one. Each call runs one chain, which starts on the run's
+        query; a union's branches each get their own call.
 
         Args:
             stages: The chain's stages, without the final `Take`.
-            query: The query as asked; reranks judge against it.
+            query: The run's query: as asked, or a decomposed query under `fan_out`;
+                the rewriters read it, and a rerank with no rewrite judges against
+                it.
             rewritten: What the statement's rewrites gave; a rewriter missing from
                 `rewrites` failed, and its chains find nothing.
             where: The run's filter, applied inside every read of the index.
+            query_label: `query`'s label, for the trail, and the `original` of
+                every rewrite's label.
 
         Raises:
             ValueError: An embedder or a reranker returned the wrong number of rows or
@@ -518,9 +587,7 @@ class PreparedStatement:
 
         # the texts this chain's retrieves search with, each with its label for
         # Found; none once its rewrite failed
-        searched: tuple[_QueryText[QueryLabel], ...] = (
-            _QueryText(text=query, label=AsAsked()),
-        )
+        searched: tuple[_QueryText, ...] = (_QueryText(text=query, label=query_label),)
         for stage in stages:
             match stage:
                 case WithSingleQuery(rewritten_by=rewriter):
@@ -531,7 +598,9 @@ class PreparedStatement:
                         else (
                             _QueryText(
                                 text=texts[0],
-                                label=Rewritten(rewriter=rewriter, position=0),
+                                label=Rewritten(
+                                    rewriter=rewriter, position=0, original=query_label
+                                ),
                             ),
                         )
                     )
@@ -543,7 +612,11 @@ class PreparedStatement:
                         else tuple(
                             _QueryText(
                                 text=text,
-                                label=Rewritten(rewriter=rewriter, position=position),
+                                label=Rewritten(
+                                    rewriter=rewriter,
+                                    position=position,
+                                    original=query_label,
+                                ),
                             )
                             for position, text in enumerate(texts)
                         )
@@ -570,24 +643,26 @@ class PreparedStatement:
                             query=query,
                             rewritten=rewritten,
                             where=where,
+                            query_label=query_label,
                         )
                     ]
                 case Merge(fusion=fusion):
                     lists = [_fuse(lists, fusion=fusion)]
                 case Rerank(reranker=reranker, query_rewritten_by=rewriter):
-                    # The rewrite's main text, or the query as asked when it names
-                    # none or its rewrite failed; never the text this chain searched
-                    # with
+                    # The rewrite's main text, or the run's query when it names none
+                    # or its rewrite failed; never the text this chain searched with
                     if (
                         rewriter is not None
                         and (texts := rewritten.rewrites.get(rewriter)) is not None
                     ):
-                        judged: _QueryText[AsAsked | Rewritten] = _QueryText(
+                        judged: _QueryText = _QueryText(
                             text=texts[0],
-                            label=Rewritten(rewriter=rewriter, position=0),
+                            label=Rewritten(
+                                rewriter=rewriter, position=0, original=query_label
+                            ),
                         )
                     else:
-                        judged = _QueryText(text=query, label=AsAsked())
+                        judged = _QueryText(text=query, label=query_label)
                     lists = [
                         _rerank(
                             candidates,
@@ -601,49 +676,6 @@ class PreparedStatement:
                 case _:
                     assert_never(stage)
         return lists
-
-    def _rewrite(self, query: str) -> _Rewrites:
-        """Run every rewriter the statement names at once, and return what each gave.
-
-        A rewriter whose reply leaves no text once normalized fails as `"error"`.
-
-        Raises:
-            TypeError: A rewriter returned a single `str`, something other than a
-                sequence, or a text that isn't a `str`, breaking its contract.
-            RuntimeError: The engine is closed.
-            Exception: A rewriter raised something other than `RewriteError` by the
-                deadline.
-        """
-        calls: dict[str, Callable[[], object]] = {}
-        for name in self._rewriters_used:
-            rewriter = self._engine._query_rewriters[name]
-            calls[name] = partial(rewriter.rewrite, query)
-
-        try:
-            outcomes = self._engine._rewrite_pool.run_all(calls)
-        except RuntimeError as error:
-            raise RuntimeError("the engine is closed: no rewrite can start") from error
-
-        rewrites: dict[str, tuple[str, ...]] = {}
-        failed_rewrites: dict[str, RewriteFailure] = {}
-        for name in self._rewriters_used:
-            done_or_failure = _done_or_failure(outcomes[name])
-            if not isinstance(done_or_failure, Done):
-                failed_rewrites[name] = done_or_failure
-                continue
-            texts = _normalized_texts(
-                done_or_failure.value,
-                rewriter=name,
-                max_queries=self._engine._query_rewriters[name].max_queries,
-            )
-            if texts:
-                rewrites[name] = texts
-            else:
-                failed_rewrites[name] = "error"
-        return _Rewrites(
-            rewrites=MappingProxyType(rewrites),
-            failed_rewrites=MappingProxyType(failed_rewrites),
-        )
 
     def _check_filter(self, where: Filter) -> None:
         """Check that `where` is a filter fitting the statement's index.
@@ -681,17 +713,135 @@ class PreparedStatement:
         raise AttributeError(f"a PreparedStatement can't be changed ({name})")
 
 
+class PreparedDecomposedStatement:
+    """A fanned-out statement an engine checked, run for any query with `execute`.
+
+    Only `Engine.prepare` builds one, from a `DecomposedStatement`, and it can't be
+    changed, for the reasons a `PreparedStatement` can't. It holds the wrapped
+    statement prepared as any statement, and runs it once per decomposed query.
+    """
+
+    __slots__ = ("_per_query_statement", "_statement")
+
+    _statement: DecomposedStatement
+    _per_query_statement: PreparedStatement
+
+    def __init__(self) -> None:
+        """Refuse to build one: `Engine.prepare` is the only way.
+
+        Raises:
+            TypeError: Always.
+        """
+        raise TypeError(
+            "build a PreparedDecomposedStatement with engine.prepare(statement)"
+        )
+
+    @property
+    def statement(self) -> DecomposedStatement:
+        """The fan-out it runs, its wrapped statement as replayed when prepared."""
+        # A property, so mypy refuses an assignment as `__setattr__` does at run time
+        return self._statement
+
+    def execute(
+        self, query: str, *, limit: int | None, where: Filter
+    ) -> DecomposedSearchResult:
+        """Decompose `query`, and run the statement once for each decomposed query.
+
+        The inputs are checked before any model is called or any index is read. The
+        decomposer runs first, alone; each of its texts, in its order, then runs the
+        wrapped statement as `PreparedStatement.execute` does, rewrites included,
+        with its trail labels naming it (`Decomposed`). A decomposition that fails
+        (`"late"`, `"refused"` or `"error"`, as a rewrite does) runs the statement
+        once on the query as asked, with the failure in `decomposition_failure`.
+
+        Args:
+            query: The query, as asked; stripped of whitespace at either end.
+            limit: The most passages for each decomposed query, not for all of
+                them; None for every candidate past the final gate.
+            where: Which chunks may be found, applied inside every read of the index
+                in every decomposed query's run.
+
+        Returns:
+            One result per decomposed query, in the decomposer's order, grouped,
+            never merged.
+
+        Raises:
+            TypeError: As `PreparedStatement.execute`; the decomposer's reply is
+                checked as any rewriter's.
+            ValueError: As `PreparedStatement.execute`.
+            SchemaMismatchError: As `PreparedStatement.execute`.
+            RuntimeError: The engine is closed: the decomposer always runs.
+        """
+        query = to_stripped_str(query, name="query")
+        if limit is not None:
+            check_positive_int(limit, name="limit")
+        prepared = self._per_query_statement
+        prepared._check_filter(where)
+        engine = prepared._engine
+        decomposer = self._statement.query_decomposed_by
+        rewrite_result = _rewrite(query, engine=engine, rewriters_used={decomposer})
+        if (texts := rewrite_result.rewrites.get(decomposer)) is not None:
+            decomposed_queries = tuple(
+                DecomposedQuery(
+                    query=text,
+                    result=prepared._execute(
+                        text,
+                        limit=limit,
+                        where=where,
+                        query_label=Decomposed(rewriter=decomposer, position=position),
+                    ),
+                )
+                for position, text in enumerate(texts)
+            )
+        else:
+            decomposed_queries = (
+                DecomposedQuery(
+                    query=query,
+                    result=prepared._execute(
+                        query, limit=limit, where=where, query_label=AS_ASKED
+                    ),
+                ),
+            )
+
+        return DecomposedSearchResult(
+            decomposed_queries=decomposed_queries,
+            decomposition_failure=rewrite_result.failed_rewrites.get(decomposer),
+        )
+
+    @classmethod
+    def _create(
+        cls, prepared: PreparedStatement, *, query_decomposed_by: str
+    ) -> PreparedDecomposedStatement:
+        """Return `prepared` fanned out by `query_decomposed_by`, both checked."""
+        result = cls.__new__(cls)
+        object.__setattr__(
+            result,
+            "_statement",
+            fan_out(prepared.statement, query_decomposed_by=query_decomposed_by),
+        )
+        object.__setattr__(result, "_per_query_statement", prepared)
+        return result
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Refuse every change.
+
+        Raises:
+            AttributeError: Always.
+        """
+        raise AttributeError(f"a PreparedDecomposedStatement can't be changed ({name})")
+
+
 @dataclass(frozen=True, kw_only=True)
 class _Rewrites:
-    """What a search's rewrites gave: each rewriter the statement names is in exactly
-    one of the two, by its name."""
+    """What a run's rewrites gave: each rewriter run is in exactly one of the two, by
+    its name."""
 
     rewrites: Mapping[str, tuple[str, ...]]
     failed_rewrites: Mapping[str, RewriteFailure]
 
 
 @dataclass(frozen=True, kw_only=True)
-class _QueryText[Label: QueryLabel]:
+class _QueryText:
     """A text a stage reads in place of the query, and its label for the trail.
 
     A retrieve searches with it and labels `Found` with it; a rerank judges against it
@@ -699,11 +849,11 @@ class _QueryText[Label: QueryLabel]:
     """
 
     text: str
-    label: Label
+    label: QueryLabel
 
 
 def _retrieve(
-    searched: Sequence[_QueryText[QueryLabel]],
+    searched: Sequence[_QueryText],
     scans: Sequence[Scan],
     *,
     where: Filter,
@@ -864,7 +1014,7 @@ def _rrf(group: list[Candidate], *, k: int) -> float:
 def _rerank(
     candidates: list[Candidate],
     *,
-    query: _QueryText[AsAsked | Rewritten],
+    query: _QueryText,
     reranker: Reranker,
 ) -> list[Candidate]:
     """Return `candidates` scored by `reranker` and sorted by its scores, best first.
@@ -1028,6 +1178,52 @@ def _check_one_row(rows: Sized, *, vector: Vector) -> None:
 def _names(registered: Iterable[str]) -> str:
     """Return the names `registered`, quoted and sorted, for a message; "none" if none."""
     return ", ".join(repr(name) for name in sorted(registered)) or "none"
+
+
+def _rewrite(
+    query: str, *, rewriters_used: AbstractSet[str], engine: Engine
+) -> _Rewrites:
+    """Run the rewriters named on `query` at once, and return what each gave.
+
+    A rewriter whose reply leaves no text once normalized fails as `"error"`.
+
+    Raises:
+        TypeError: A rewriter returned a single `str`, something other than a
+            sequence, or a text that isn't a `str`, breaking its contract.
+        RuntimeError: The engine is closed.
+        Exception: A rewriter raised something other than `RewriteError` by the
+            deadline.
+    """
+    calls: dict[str, Callable[[], object]] = {}
+    for name in rewriters_used:
+        rewriter = engine._query_rewriters[name]
+        calls[name] = partial(rewriter.rewrite, query)
+
+    try:
+        outcomes = engine._rewrite_pool.run_all(calls)
+    except RuntimeError as error:
+        raise RuntimeError("the engine is closed: no rewrite can start") from error
+
+    rewrites: dict[str, tuple[str, ...]] = {}
+    failed_rewrites: dict[str, RewriteFailure] = {}
+    for name in rewriters_used:
+        done_or_failure = _done_or_failure(outcomes[name])
+        if not isinstance(done_or_failure, Done):
+            failed_rewrites[name] = done_or_failure
+            continue
+        texts = _normalized_texts(
+            done_or_failure.value,
+            rewriter=name,
+            max_queries=engine._query_rewriters[name].max_queries,
+        )
+        if texts:
+            rewrites[name] = texts
+        else:
+            failed_rewrites[name] = "error"
+    return _Rewrites(
+        rewrites=MappingProxyType(rewrites),
+        failed_rewrites=MappingProxyType(failed_rewrites),
+    )
 
 
 def _rewriters_used(stages: Iterable[Stage]) -> set[str]:

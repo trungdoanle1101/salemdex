@@ -969,7 +969,7 @@ union(
     | function | `fan_out(statement, /, *, query_decomposed_by: str) -> DecomposedStatement`, naming a rewriter in `query_rewriters` |
     | statement | `DecomposedStatement`: `statement` (the wrapped `Statement`) and `query_decomposed_by`; frozen, compared by value, not a state (no step follows it) |
     | prepared | `PreparedDecomposedStatement`, built only by `Engine.prepare`, as `PreparedStatement` is; `execute(query, *, limit, where) -> DecomposedSearchResult` |
-    | result | `DecomposedSearchResult`: `decomposed_queries`, a tuple of `DecomposedQuery(query, result)`, each `result` a `SearchResult`, `Decomposed(rewriter, position)` naming its place; `failed_rewrites` holding the decomposing rewriter's name when it failed |
+    | result | `DecomposedSearchResult`: `decomposed_queries`, a tuple of `DecomposedQuery(query, result)`, each `result` a `SearchResult`, `Decomposed(rewriter, position)` naming its place; `decomposition_failure`, the decomposer's `RewriteFailure` code, or None when it gave texts |
     | trail label | `Decomposed(rewriter, position)`, a query label beside `AsAsked` and `Rewritten`; `Rewritten.original: AsAsked \| Decomposed` |
 
     No protocol, mapping, cap or adapter of its own (decided 2026-12-04, first designed
@@ -1016,12 +1016,26 @@ union(
       ranking, `_TrailEntry`) and leaves `AsAsked` relative to it, a rule every reader
       still needs. Named `original`, the query the rewriter read: `source` already
       names scans and lookups, and `query` would read `Found.query.query`.
-  - **`prepare` and `replay`:** `replay` is overloaded as `prepare` is: a
-    `DecomposedStatement` replays its wrapped statement and is built again through
-    `fan_out`. `prepare` checks the wrapped statement as any statement, and that the
-    decomposer is registered.
+  - **Checking it: `__post_init__` and `prepare`, not `replay`** (2026-12-07).
+    `DecomposedStatement.__post_init__` checks its two fields (`statement` is a
+    `Statement`, `query_decomposed_by` a stripped, non-empty `str`), so one built by
+    hand at run time is checked as one built by `fan_out`, which only builds it; it
+    replays nothing. `prepare`, overloaded on its argument (one entry point, as
+    SQLAlchemy's `session.execute` takes any statement), matches the two kinds once:
+    the decomposed case prepares the wrapped statement through the single case
+    (`self.prepare(wrapped)`, which replays it as for any statement), checks that the
+    decomposer is registered, and wraps the `PreparedStatement` it got, which then runs
+    once per decomposed query. `replay` stays as it is: it checks the order of a
+    statement's stages, and a `DecomposedStatement` has none of its own. Rejected: a
+    second method (`prepare_fan_out`), which moves the type check to every caller
+    holding either kind; wrapping a `PreparedStatement` outside the engine, which would
+    skip the check of the decomposer's name against the engine's rewriters. Why
+    `__post_init__` here and not for `Statement`: a `Statement`'s check replays it, and
+    replaying ends with `take()`, which builds a `Statement`; a `DecomposedStatement`'s
+    check builds nothing.
   - **A decomposition that fails gives one decomposed query, the query as asked**, with
-    the rewriter's name in the grouped result's `failed_rewrites`. Why this doesn't
+    its code in the grouped result's `decomposition_failure` (a single optional code, not
+    a mapping: there is one decomposer, and the statement names it). Why this doesn't
     contradict the rule for rewrites: a question that doesn't decompose is one query, so
     this is a valid decomposition, not another search. Each decomposed query's own
     rewrite failures stay on its own `SearchResult`.
@@ -1074,11 +1088,12 @@ union(
   - **Build order:** first the rewriters unified ("One rewriter protocol": the
     protocol, the registration, the engine's normalizing of replies,
     `rewrites` and `Rewritten(rewriter, position)`, one `LlmQueryRewriter`; built
-    2026-12-06); then `fan_out` and `DecomposedStatement`, with `str()` and `replay`
-    (next); `prepare` overloaded and `PreparedDecomposedStatement`; the `Decomposed`
-    label and `Rewritten.original`, with each run given its query's label; a deadline per call
-    on `CallPool.run_all`; `execute` (decompose, the decomposed queries' rewrites in one
-    wait, the wrapped statement's stages per decomposed query); the result types.
+    2026-12-06); then `fan_out` and `DecomposedStatement`, with `str()` and the checks
+    in `__post_init__` (next); `prepare` overloaded and `PreparedDecomposedStatement`;
+    the `Decomposed` label and `Rewritten.original`, with each run given its query's
+    label; a deadline per call on `CallPool.run_all`; `execute` (decompose, the
+    decomposed queries' rewrites in one wait, the wrapped statement's stages per
+    decomposed query); the result types.
 - **Not in a statement:** condensing a conversation (its input is the history: the app
   passes the condensed question to `execute`, where it is the question as asked) and
   sequential decomposition (self-ask, IRCoT, least-to-most: each sub-question is formed

@@ -359,6 +359,58 @@ class Statement(_State):
     """
 
 
+@dataclass(frozen=True, kw_only=True)
+class DecomposedStatement:
+    """A complete statement run once for each query a rewriter decomposes the query into.
+
+    `fan_out` builds it; the engine prepares it as it does a `Statement`. It wraps one
+    statement and offers no steps, so a fan-out is always the outermost step and is
+    never wrapped again.
+
+    Attributes:
+        statement: The statement each decomposed query runs.
+        query_decomposed_by: The rewriter splitting the query: its texts, in its
+            order, are the decomposed queries.
+    """
+
+    statement: Statement
+    query_decomposed_by: str
+
+    def __post_init__(self) -> None:
+        """Check the fields, so one built at run time is checked as `fan_out`'s is.
+
+        Raises:
+            TypeError: `statement` isn't a `Statement`, or `query_decomposed_by`
+                isn't a `str`.
+            ValueError: `query_decomposed_by` is empty or only whitespace.
+        """
+        if not isinstance(self.statement, Statement):
+            raise TypeError(
+                "statement must be of type Statement, "
+                f"got {type(self.statement).__name__}"
+            )
+        object.__setattr__(
+            self,
+            "query_decomposed_by",
+            to_stripped_str(self.query_decomposed_by, name="query_decomposed_by"),
+        )
+
+    def __str__(self) -> str:
+        """The fan-out written as the call that builds it, e.g. for a log line.
+
+        The wrapped statement is written as its steps (see `Statement.__str__`). The
+        dataclass `repr` stays the exact form, for debugging.
+
+        Example:
+            fan_out(search('chunks').retrieve(scan('dense', depth=50)).take(),
+                query_decomposed_by='subquestions')
+        """
+        return (
+            f"fan_out({self.statement}, "
+            f"query_decomposed_by={self.query_decomposed_by!r})"
+        )
+
+
 def union(
     first: Candidates | CandidateLists,
     second: Candidates | CandidateLists,
@@ -413,6 +465,39 @@ def union(
                 branches=tuple(b.stages for b in branches),
             ),
         ),
+    )
+
+
+def fan_out(
+    statement: Statement, /, *, query_decomposed_by: str
+) -> DecomposedStatement:
+    """Return `statement` run once for each query the rewriter decomposes the query into.
+
+    The fan-out pattern: a question asking several things ("compare A and B") is
+    split, and each part runs the whole statement, rewrites and rerank included, so
+    each part's passages are ranked against that part. The results stay grouped by
+    decomposed query, never merged. A decomposition that fails runs the statement
+    once, on the query as asked.
+
+    Args:
+        statement: The complete statement each decomposed query runs.
+        query_decomposed_by: The rewriter splitting the query, by its registered
+            name; its texts, at most its `max_queries`, are the decomposed queries.
+
+    Returns:
+        The statement fanned out, ready to be prepared.
+
+    Raises:
+        TypeError: `statement` isn't a `Statement`, or `query_decomposed_by` isn't a
+            `str`.
+        ValueError: `query_decomposed_by` is empty or only whitespace.
+
+    Example:
+        per_query = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
+        statement = fan_out(per_query, query_decomposed_by="subquestions")
+    """
+    return DecomposedStatement(
+        statement=statement, query_decomposed_by=query_decomposed_by
     )
 
 

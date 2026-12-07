@@ -23,6 +23,7 @@ TOP_LEVEL = [
     "VectorScan",
     "Window",
     "and_",
+    "fan_out",
     "not_",
     "or_",
     "scan",
@@ -49,6 +50,7 @@ def test_execute_is_not_exported_so_every_search_runs_prepared() -> None:
 
 def test_the_engine_tier_exports_the_prepared_statement_and_not_the_session() -> None:
     assert "PreparedStatement" in salemdex_retrieval.engine.__all__
+    assert "PreparedDecomposedStatement" in salemdex_retrieval.engine.__all__
     assert "Session" not in salemdex_retrieval.engine.__all__
     for name in salemdex_retrieval.engine.__all__:
         assert hasattr(salemdex_retrieval.engine, name), name
