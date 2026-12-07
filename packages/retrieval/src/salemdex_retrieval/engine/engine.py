@@ -36,12 +36,9 @@ stops (`close`, or a `with` block).
 
 from __future__ import annotations
 
-import uuid
-from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
+from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field
-from functools import partial
 from types import MappingProxyType, TracebackType
 from typing import assert_never, overload
 
@@ -51,49 +48,34 @@ from salemdex_retrieval.checks import (
     to_finite_float,
     to_stripped_str,
 )
-from salemdex_retrieval.chunks import Chunk, Hit
-from salemdex_retrieval.embedders import DenseBinding, SparseBinding, VectorBinding
 from salemdex_retrieval.engine.call_pools import (
     CallPool,
-    Done,
-    Late,
-    Outcome,
-    Raised,
-    Refused,
 )
+from salemdex_retrieval.engine.ranking import fuse, rerank
 from salemdex_retrieval.engine.results import (
     AS_ASKED,
     Candidate,
     Decomposed,
     DecomposedQuery,
     DecomposedSearchResult,
-    Found,
-    Fused,
     OriginalQuery,
-    Passage,
-    QueryLabel,
-    Reranked,
-    RewriteFailure,
     Rewritten,
     SearchResult,
 )
+from salemdex_retrieval.engine.retrieves import QueryText, retrieve
+from salemdex_retrieval.engine.rewrites import Rewrites, rewrite, rewriters_used
 from salemdex_retrieval.engine.sources import (
     LookupScan,
-    RegisteredScan,
     SearchableIndex,
     VectorScan,
 )
 from salemdex_retrieval.engine.stages import (
-    Fusion,
     Merge,
     Rerank,
     Retrieve,
-    Rrf,
-    Scan,
     Stage,
     Take,
     Union,
-    Window,
     WithMultiQuery,
     WithSingleQuery,
 )
@@ -104,20 +86,16 @@ from salemdex_retrieval.engine.statements import (
     replay,
 )
 from salemdex_retrieval.engine.stretches import arrange_stretches
+from salemdex_retrieval.engine.takes import take
 from salemdex_retrieval.engine.validity import Validity
-from salemdex_retrieval.errors import RewriteError, StatementError
-from salemdex_retrieval.filters import Filter, and_, check_is_filter, or_
-from salemdex_retrieval.index import Index
+from salemdex_retrieval.errors import StatementError
+from salemdex_retrieval.filters import Filter, check_is_filter
 from salemdex_retrieval.index.protocol import check_filter_matches_schema
 from salemdex_retrieval.rerankers import Reranker
-from salemdex_retrieval.rerankers.protocol import score_texts
 from salemdex_retrieval.rewriters import (
     QueryRewriter,
 )
-from salemdex_retrieval.vectors import Vector, VectorQuery
-
-# Every lookup hit's score: a chunk matches the parsed filter or it doesn't
-_LOOKUP_SCORE = 1.0
+from salemdex_retrieval.vectors import Vector
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -313,7 +291,7 @@ class Engine:
                 return PreparedStatement._create(
                     statement,
                     engine=self,
-                    rewriters_used=_rewriters_used(statement.stages),
+                    rewriters_used=rewriters_used(statement.stages),
                 )
             case _:
                 assert_never(statement)
@@ -326,6 +304,20 @@ class Engine:
         whoever closes the engine, such as a server shutting down.
         """
         self._rewrite_pool.close()
+
+    def _rewrite(self, query: str, *, rewriters_used: AbstractSet[str]) -> Rewrites:
+        """Run the registered rewriters named in `rewriters_used` on `query` at once.
+
+        Raises:
+            TypeError: A rewriter broke its contract (see `rewrites.rewrite`).
+            RuntimeError: The engine is closed.
+            Exception: A rewriter raised something other than `RewriteError`.
+        """
+        return rewrite(
+            query,
+            rewriters={name: self._query_rewriters[name] for name in rewriters_used},
+            pool=self._rewrite_pool,
+        )
 
     def _check_stage(
         self, stage: Stage, *, searchable_index: SearchableIndex, index_name: str
@@ -522,9 +514,7 @@ class PreparedStatement:
         """
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
-        rewritten = _rewrite(
-            query, rewriters_used=self._rewriters_used, engine=self._engine
-        )
+        rewritten = self._engine._rewrite(query, rewriters_used=self._rewriters_used)
         [candidates] = self._execute_stages(
             stages,
             query=query,
@@ -534,7 +524,7 @@ class PreparedStatement:
         )
         match last:
             case Take(window=window):
-                passages = _take(
+                passages = take(
                     candidates,
                     where=where,
                     window=window,
@@ -556,7 +546,7 @@ class PreparedStatement:
         stages: Iterable[Stage],
         *,
         query: str,
-        rewritten: _Rewrites,
+        rewritten: Rewrites,
         where: Filter,
         query_label: OriginalQuery,
     ) -> list[list[Candidate]]:
@@ -587,7 +577,7 @@ class PreparedStatement:
 
         # the texts this chain's retrieves search with, each with its label for
         # Found; none once its rewrite failed
-        searched: tuple[_QueryText, ...] = (_QueryText(text=query, label=query_label),)
+        searched: tuple[QueryText, ...] = (QueryText(text=query, label=query_label),)
         for stage in stages:
             match stage:
                 case WithSingleQuery(rewritten_by=rewriter):
@@ -596,7 +586,7 @@ class PreparedStatement:
                         ()
                         if texts is None
                         else (
-                            _QueryText(
+                            QueryText(
                                 text=texts[0],
                                 label=Rewritten(
                                     rewriter=rewriter, position=0, original=query_label
@@ -610,7 +600,7 @@ class PreparedStatement:
                         ()
                         if texts is None
                         else tuple(
-                            _QueryText(
+                            QueryText(
                                 text=text,
                                 label=Rewritten(
                                     rewriter=rewriter,
@@ -627,7 +617,7 @@ class PreparedStatement:
                         # chain's shape
                         lists = [[] for _ in scans]
                     else:
-                        lists = _retrieve(
+                        lists = retrieve(
                             searched,
                             scans,
                             where=where,
@@ -647,7 +637,7 @@ class PreparedStatement:
                         )
                     ]
                 case Merge(fusion=fusion):
-                    lists = [_fuse(lists, fusion=fusion)]
+                    lists = [fuse(lists, fusion=fusion)]
                 case Rerank(reranker=reranker, query_rewritten_by=rewriter):
                     # The rewrite's main text, or the run's query when it names none
                     # or its rewrite failed; never the text this chain searched with
@@ -655,16 +645,16 @@ class PreparedStatement:
                         rewriter is not None
                         and (texts := rewritten.rewrites.get(rewriter)) is not None
                     ):
-                        judged: _QueryText = _QueryText(
+                        judged: QueryText = QueryText(
                             text=texts[0],
                             label=Rewritten(
                                 rewriter=rewriter, position=0, original=query_label
                             ),
                         )
                     else:
-                        judged = _QueryText(text=query, label=query_label)
+                        judged = QueryText(text=query, label=query_label)
                     lists = [
-                        _rerank(
+                        rerank(
                             candidates,
                             query=judged,
                             reranker=self._engine._rerankers[reranker],
@@ -779,7 +769,7 @@ class PreparedDecomposedStatement:
         prepared._check_filter(where)
         engine = prepared._engine
         decomposer = self._statement.query_decomposed_by
-        rewrite_result = _rewrite(query, engine=engine, rewriters_used={decomposer})
+        rewrite_result = engine._rewrite(query, rewriters_used={decomposer})
         if (texts := rewrite_result.rewrites.get(decomposer)) is not None:
             decomposed_queries = tuple(
                 DecomposedQuery(
@@ -831,473 +821,6 @@ class PreparedDecomposedStatement:
         raise AttributeError(f"a PreparedDecomposedStatement can't be changed ({name})")
 
 
-@dataclass(frozen=True, kw_only=True)
-class _Rewrites:
-    """What a run's rewrites gave: each rewriter run is in exactly one of the two, by
-    its name."""
-
-    rewrites: Mapping[str, tuple[str, ...]]
-    failed_rewrites: Mapping[str, RewriteFailure]
-
-
-@dataclass(frozen=True, kw_only=True)
-class _QueryText:
-    """A text a stage reads in place of the query, and its label for the trail.
-
-    A retrieve searches with it and labels `Found` with it; a rerank judges against it
-    and labels `Reranked` with it.
-    """
-
-    text: str
-    label: QueryLabel
-
-
-def _retrieve(
-    searched: Sequence[_QueryText],
-    scans: Sequence[Scan],
-    *,
-    where: Filter,
-    searchable_index: SearchableIndex,
-    validity: Validity,
-) -> list[list[Candidate]]:
-    """Return one ranked list of valid candidates per text and scan, text by text.
-
-    Every scan searches with each text, labelling its `Found` entries with the text's
-    label, and reads the index with the `where` filter; the chunks of all lists, every
-    text's, are checked in one call, then each list keeps its valid ones. A candidate's
-    `Found` rank is its place in what the scan returned, so a dropped chunk doesn't
-    move the others up.
-
-    Raises:
-        ValueError: An embedder returned other than one row for the query.
-    """
-    hits_by_search = [
-        (
-            query,
-            scan.name,
-            _search(
-                query.text,
-                scan,
-                where=where,
-                index=searchable_index.index,
-                registered=searchable_index.scans[scan.name],
-            ),
-        )
-        for query in searched
-        for scan in scans
-    ]
-
-    valid_ids = _valid_ids(
-        [hit.chunk for _, _, hits in hits_by_search for hit in hits], validity=validity
-    )
-    return [
-        [
-            Candidate(
-                chunk=hit.chunk,
-                trail=(
-                    Found(
-                        scan=scan_name, rank=rank, score=hit.score, query=query.label
-                    ),
-                ),
-            )
-            for rank, hit in enumerate(hits, start=1)
-            if hit.chunk.id in valid_ids
-        ]
-        for query, scan_name, hits in hits_by_search
-    ]
-
-
-def _search(
-    query: str,
-    scan: Scan,
-    *,
-    where: Filter,
-    index: Index,
-    registered: RegisteredScan,
-) -> list[Hit]:
-    """Return what `scan` reads from `index` for `query`, at most its depth.
-
-    A vector scan embeds the query and searches; a lookup scan parses it into a
-    filter and fetches what that and `where` both match (`LookupScan`).
-
-    Raises:
-        ValueError: The embedder returned other than one row for the query.
-        TypeError: A lookup's parser returned something other than a filter or `None`.
-        SchemaMismatchError: A lookup's parser filtered by a field the index's schema
-            doesn't declare.
-    """
-    match registered:
-        case VectorScan(binding=binding):
-            vector_query = _embed_query(query, binding=binding)
-            return index.search(vector_query, where=where, limit=scan.depth)
-        case LookupScan(parse_filter=parse_filter):
-            lookup_filter = parse_filter(query)
-            if lookup_filter is None:
-                return []
-            # Checked on every run: the filter is built from each query
-            check_is_filter(
-                lookup_filter, owner=f"the parse_filter of scan {scan.name!r}"
-            )
-            check_filter_matches_schema(lookup_filter, schema=index.schema)
-            found = index.find(where=and_(lookup_filter, where))
-            # find promises no order; ids give one that's the same on every run
-            kept = sorted(found, key=lambda chunk: chunk.id)[: scan.depth]
-            return [Hit(chunk=chunk, score=_LOOKUP_SCORE) for chunk in kept]
-        case _:
-            assert_never(registered)
-
-
-def _embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
-    """Return the vector query searching `binding`'s vector for `query`.
-
-    Raises:
-        ValueError: The embedder returned other than one row, or the row doesn't fit
-            the vector.
-        TypeError: A number or weight isn't a real number, or a sparse id isn't an
-            integer.
-    """
-    match binding:
-        # One name per kind: mypy gives a variable one type in the whole function
-        case DenseBinding(vector=vector, embedder=embedder):
-            numbers = embedder.embed_queries([query])
-            _check_one_row(numbers, vector=vector)
-            return vector.query(numbers[0])
-        case SparseBinding(vector=vector, embedder=embedder):
-            weights = embedder.embed_queries([query])
-            _check_one_row(weights, vector=vector)
-            return vector.query(weights[0])
-        case _:
-            assert_never(binding)
-
-
-def _fuse(lists: list[list[Candidate]], *, fusion: Fusion) -> list[Candidate]:
-    """Return the lists fused into one, best first, each candidate's trail joined.
-
-    Candidates are the same chunk when their ids are (a statement searches one index).
-    A fused candidate's trail holds the entries of every list that has it, in list
-    order, then its `Fused` entry. Ties keep the order of first appearance.
-    """
-    groups: dict[uuid.UUID, list[Candidate]] = defaultdict(list)
-    for candidates in lists:
-        for candidate in candidates:
-            groups[candidate.chunk.id].append(candidate)
-
-    match fusion:
-        case Rrf(k=k):
-            scorer = partial(_rrf, k=k)
-        case _:
-            assert_never(fusion)
-
-    scores = {chunk_id: scorer(group) for chunk_id, group in groups.items()}
-
-    sorted_groups = sorted(
-        groups.values(), key=lambda group: scores[group[0].chunk.id], reverse=True
-    )
-
-    return [
-        Candidate(
-            chunk=group[0].chunk,
-            trail=tuple(entry for candidate in group for entry in candidate.trail),
-        ).followed_by(Fused(rank=rank, score=scores[group[0].chunk.id]))
-        for rank, group in enumerate(sorted_groups, start=1)
-    ]
-
-
-def _rrf(group: list[Candidate], *, k: int) -> float:
-    """Return the RRF score of one chunk's candidates, one from each list that has it.
-
-    Each counts its current rank in its own list; a list without the chunk counts 0.
-    """
-    return sum(1 / (k + candidate.trail[-1].rank) for candidate in group)
-
-
-def _rerank(
-    candidates: list[Candidate],
-    *,
-    query: _QueryText,
-    reranker: Reranker,
-) -> list[Candidate]:
-    """Return `candidates` scored by `reranker` and sorted by its scores, best first.
-
-    The reranker judges `query.text` against each chunk's `embedded_text`, the text
-    the index embedded, context included, and each `Reranked` entry is labelled with
-    `query.label`. Ties keep their earlier order.
-
-    Raises:
-        ValueError: The reranker returned a score count other than the texts', or a
-            score that isn't finite.
-        TypeError: A score isn't a real number.
-    """
-    texts = [candidate.chunk.embedded_text for candidate in candidates]
-    scores = score_texts(query.text, texts, reranker=reranker)
-
-    reranked = sorted(
-        zip(scores, candidates, strict=True), key=lambda pair: pair[0], reverse=True
-    )
-
-    return [
-        candidate.followed_by(Reranked(rank=rank, score=score, query=query.label))
-        for rank, (score, candidate) in enumerate(reranked, start=1)
-    ]
-
-
-def _take(
-    candidates: list[Candidate],
-    *,
-    where: Filter,
-    window: Window | None,
-    index: Index,
-    validity: Validity,
-    limit: int | None,
-) -> list[Passage]:
-    """Return the best `limit` candidates that pass the final gate, as passages; every
-    one of them for None.
-
-    The gate runs before the cut, so the limit still fills when it can. Windows are
-    found after both, for the passages returned only. This is the one place passages
-    are built.
-    """
-    valid_ids = _valid_ids(
-        [candidate.chunk for candidate in candidates], validity=validity
-    )
-    kept = [c for c in candidates if c.chunk.id in valid_ids][:limit]
-    each_window_chunks = _window_chunks(
-        [candidate.chunk for candidate in kept],
-        window=window,
-        where=where,
-        index=index,
-        validity=validity,
-    )
-
-    return [
-        Passage.from_candidate(candidate, window_chunks=window_chunks)
-        for candidate, window_chunks in zip(kept, each_window_chunks, strict=True)
-    ]
-
-
-def _window_chunks(
-    kept: list[Chunk],
-    *,
-    window: Window | None,
-    where: Filter,
-    index: Index,
-    validity: Validity,
-) -> list[tuple[Chunk, ...]]:
-    """Return each kept chunk's window chunks, in `kept`'s order, in one index read."""
-    if window is None:
-        return [(chunk,) for chunk in kept]
-
-    # Nothing kept needs no read, and an empty or_() is refused
-    if not kept:
-        return []
-
-    neighbors = _find_neighbors(
-        kept, window=window, where=where, index=index, validity=validity
-    )
-    partitions: dict[tuple[object, ...], list[Chunk]] = defaultdict(list)
-    for chunk in [*kept, *neighbors]:
-        partitions[window.partition_of(chunk)].append(chunk)
-    return [
-        _window_chunks_of(chunk, partitions[window.partition_of(chunk)], window=window)
-        for chunk in kept
-    ]
-
-
-def _find_neighbors(
-    kept: list[Chunk],
-    *,
-    window: Window,
-    where: Filter,
-    index: Index,
-    validity: Validity,
-) -> list[Chunk]:
-    """Return the valid chunks near `kept` that `where` lets through, `kept` left out."""
-    near_any_kept = or_(*(_near(chunk, window=window) for chunk in kept))
-    # The kept chunks passed the gate already: asking again could drop one from its
-    # own window
-    kept_ids = {chunk.id for chunk in kept}
-    found = [
-        chunk
-        for chunk in index.find(where=and_(where, near_any_kept))
-        if chunk.id not in kept_ids
-    ]
-    valid_ids = _valid_ids(found, validity=validity)
-    return [chunk for chunk in found if chunk.id in valid_ids]
-
-
-def _near(chunk: Chunk, *, window: Window) -> Filter:
-    """Return a filter matching the chunks of `chunk`'s window."""
-    position = chunk[window.order_by]
-    each_side = window.chunks_each_side
-    same_partition = [field.eq(chunk[field]) for field in window.partition_by]
-    in_range = window.order_by.in_(
-        range(position - each_side, position + each_side + 1)
-    )
-    return and_(*same_partition, in_range)
-
-
-def _window_chunks_of(
-    chunk: Chunk, partition: list[Chunk], *, window: Window
-) -> tuple[Chunk, ...]:
-    """Return the chunks of `partition` within range of `chunk`, in `order_by` order."""
-    position = chunk[window.order_by]
-    nearby = [
-        other
-        for other in partition
-        if abs(other[window.order_by] - position) <= window.chunks_each_side
-    ]
-    # Repeated positions (allowed, if unusual) fall back to ids, the same every run
-    return tuple(sorted(nearby, key=window.order_of))
-
-
-def _valid_ids(
-    chunks: Sequence[Chunk], *, validity: Validity
-) -> AbstractSet[uuid.UUID]:
-    """Return the ids of `chunks` that may be served, asking once, and only if needed."""
-    # One chunk found by several scans is asked about once
-    unique = list({chunk.id: chunk for chunk in chunks}.values())
-    if not unique:
-        return frozenset()
-    return validity.valid_ids(unique)
-
-
-def _check_one_row(rows: Sized, *, vector: Vector) -> None:
-    """Check the embedder for `vector` returned exactly one row for the query.
-
-    Raises:
-        ValueError: It returned none or several; the message names the vector, to find
-            the embedder among several.
-    """
-    if len(rows) != 1:
-        raise ValueError(
-            f"the embedder for vector {vector.name!r} "
-            f"returned {len(rows)} rows for one query"
-        )
-
-
 def _names(registered: Iterable[str]) -> str:
     """Return the names `registered`, quoted and sorted, for a message; "none" if none."""
     return ", ".join(repr(name) for name in sorted(registered)) or "none"
-
-
-def _rewrite(
-    query: str, *, rewriters_used: AbstractSet[str], engine: Engine
-) -> _Rewrites:
-    """Run the rewriters named on `query` at once, and return what each gave.
-
-    A rewriter whose reply leaves no text once normalized fails as `"error"`.
-
-    Raises:
-        TypeError: A rewriter returned a single `str`, something other than a
-            sequence, or a text that isn't a `str`, breaking its contract.
-        RuntimeError: The engine is closed.
-        Exception: A rewriter raised something other than `RewriteError` by the
-            deadline.
-    """
-    calls: dict[str, Callable[[], object]] = {}
-    for name in rewriters_used:
-        rewriter = engine._query_rewriters[name]
-        calls[name] = partial(rewriter.rewrite, query)
-
-    try:
-        outcomes = engine._rewrite_pool.run_all(calls)
-    except RuntimeError as error:
-        raise RuntimeError("the engine is closed: no rewrite can start") from error
-
-    rewrites: dict[str, tuple[str, ...]] = {}
-    failed_rewrites: dict[str, RewriteFailure] = {}
-    for name in rewriters_used:
-        done_or_failure = _done_or_failure(outcomes[name])
-        if not isinstance(done_or_failure, Done):
-            failed_rewrites[name] = done_or_failure
-            continue
-        texts = _normalized_texts(
-            done_or_failure.value,
-            rewriter=name,
-            max_queries=engine._query_rewriters[name].max_queries,
-        )
-        if texts:
-            rewrites[name] = texts
-        else:
-            failed_rewrites[name] = "error"
-    return _Rewrites(
-        rewrites=MappingProxyType(rewrites),
-        failed_rewrites=MappingProxyType(failed_rewrites),
-    )
-
-
-def _rewriters_used(stages: Iterable[Stage]) -> set[str]:
-    """Return the names of the rewriters `stages` read."""
-    rewriters: set[str] = set()
-    for stage in stages:
-        match stage:
-            case (
-                WithSingleQuery(rewritten_by=rewriter)
-                | WithMultiQuery(rewritten_by=rewriter)
-            ):
-                rewriters.add(rewriter)
-            case Rerank(query_rewritten_by=rewriter):
-                if rewriter is not None:
-                    rewriters.add(rewriter)
-            case Union(branches=branches):
-                for branch in branches:
-                    rewriters.update(_rewriters_used(branch))
-            case Retrieve() | Merge() | Take():
-                pass
-            case _:
-                assert_never(stage)
-    return rewriters
-
-
-def _done_or_failure(outcome: Outcome[object]) -> Done[object] | RewriteFailure:
-    """Return the call that finished, or why the rewrite failed.
-
-    Raises:
-        Exception: The rewriter raised something other than `RewriteError`.
-    """
-    # The `Done` itself, not its value: a rewriter wrongly returning None must reach
-    # the contract check, not pass for a failed rewrite
-    match outcome:
-        case Done():
-            return outcome
-        case Late():
-            return "late"
-        case Refused():
-            return "refused"
-        case Raised(error=RewriteError()):
-            return "error"
-        case Raised(error=error):
-            # Not a rewrite failing but a bug: other errors pass through execute
-            raise error
-        case _:
-            assert_never(outcome)
-
-
-def _normalized_texts(
-    value: object, *, rewriter: str, max_queries: int
-) -> tuple[str, ...]:
-    """Return the texts a rewriter gave, stripped, without empty ones or repeats,
-    the first `max_queries` of them; empty when none is left.
-
-    Raises:
-        TypeError: `value` is a `str` or isn't a sequence, or one of its texts isn't
-            a `str`: a bug in the rewriter, not a model's bad reply.
-    """
-    # A `str` is a sequence of texts too, one per letter; a set's order would change
-    # the positions from run to run
-    if isinstance(value, str) or not isinstance(value, Sequence):
-        raise TypeError(
-            f"query rewriter {rewriter!r} returned a {type(value).__name__}, "
-            "expected a sequence of texts"
-        )
-    stripped: list[str] = []
-    for position, text in enumerate(value):
-        if not isinstance(text, str):
-            raise TypeError(
-                f"query rewriter {rewriter!r} returned a {type(text).__name__} "
-                f"at position {position}, expected a str"
-            )
-        stripped.append(text.strip())
-    # dict.fromkeys drops repeats and keeps first places: the main text stays first
-    kept = dict.fromkeys(text for text in stripped if text)
-    return tuple(kept)[:max_queries]

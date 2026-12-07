@@ -2677,9 +2677,15 @@ src/salemdex_retrieval/
     results.py             Candidate, the trail entries (Found, Fused, Reranked),
                            Passage
     validity.py            the Validity port, AlwaysValid
-    engine.py              Engine (the registry, prepare) and PreparedStatement (execute):
-                           the filter in every source, the validity gate where candidates
-                           enter and before Take
+    engine.py              Engine (the registry, prepare), PreparedStatement and
+                           PreparedDecomposedStatement (execute): checking a statement,
+                           then running its stages; what each stage does lives below
+    rewrites.py            running a run's rewriters at once, normalizing their replies
+    retrieves.py           a retrieve: each text by each scan, embedding or lookup, gated
+    ranking.py             a merge (fuse, RRF) and a rerank
+    takes.py               a take: the final gate, the cut, the windows; builds passages
+    gates.py               valid_ids: asking the validity port once per gate
+    stretches.py           arranging passages' windows into stretches
     call_pools.py          CallPool: model calls at once, one deadline, refused when full
 
   rerankers/               with the rerank stage
@@ -2701,7 +2707,9 @@ tests/                     mirrors the source folders, each with its own __init_
   index/                   test_contract.py holds the search cases too
   embedders/               test_embed_chunks.py
   engine/                  test_stages.py  test_statements.py  test_sources.py
-                           test_results.py  test_engine.py
+                           test_results.py  test_engine.py  test_rewrites.py
+                           test_fan_out.py  …: through Engine and the prepared
+                           statements, never a stage module's functions directly
   test_public_api.py       the top level's __all__, written out in full
 ```
 
