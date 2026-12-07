@@ -144,7 +144,8 @@ class Engine:
             by default. Any step reading a rewrite takes any of them:
             `with_single_query` and a rerank read its main text,
             `with_multi_query` every text. Each rewriter's `max_queries` bounds the
-            texts kept from it, so `PreparedStatement.max_candidates` counts with it.
+            texts kept from it, so a `with_multi_query` searches each scan at most
+            that many times.
         rewrite_timeout_seconds: How long a search waits for its rewrites, all
             together; 30 by default. A rewrite past it fails as `"late"` and keeps
             running until it ends, since a thread can't be stopped: a rewriter should
@@ -412,19 +413,7 @@ class PreparedStatement:
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
-    @property
-    def max_candidates(self) -> int:
-        """The most candidates the statement can find for any query.
-
-        Every retrieve's depths, summed over every text it searches with: one, or up to
-        the rewriter's `max_queries` after `with_multi_query`. A union's branches count
-        too.
-        """
-        return _count_candidates(
-            self._statement.stages, rewriters=self._engine._query_rewriters
-        )
-
-    def execute(self, query: str, *, limit: int, where: Filter) -> SearchResult:
+    def execute(self, query: str, *, limit: int | None, where: Filter) -> SearchResult:
         """Run the statement for `query`, and return its best passages, arranged too.
 
         The inputs are checked before any model is called or any index is read. Each
@@ -441,13 +430,14 @@ class PreparedStatement:
         Args:
             query: The query, as asked; stripped of whitespace at either end.
             limit: The most passages to return; a window adds chunks to each passage,
-                never more passages.
+                never more passages. None for every candidate that passes the final
+                gate, uncut, as an evaluation run asks for.
             where: Which chunks may be found, applied inside every read of the index,
                 windows included, before ranking; `Everything()` for every chunk. It
                 must fit the schema of the statement's index.
 
         Returns:
-            At most `limit` passages, best first, each with its window chunks and
+            At most `limit` passages (every candidate kept, for None), best first, each with its window chunks and
             trail, and the same chunks arranged into stretches for reading.
 
         Raises:
@@ -456,8 +446,8 @@ class PreparedStatement:
                 something other than a filter or `None`, or a rewriter returned a
                 single `str`, something other than a sequence, or a text that isn't
                 a `str`.
-            ValueError: `query` is empty or only whitespace, or `limit` isn't a
-                positive `int`; or an embedder or a reranker returned the wrong number
+            ValueError: `query` is empty or only whitespace, or `limit` isn't
+                None or a positive `int`; or an embedder or a reranker returned the wrong number
                 of rows or scores, or a number that doesn't fit. A rewriter's errors
                 other than `RewriteError` pass through.
             SchemaMismatchError: `where` uses a field that isn't in the schema of the
@@ -466,7 +456,8 @@ class PreparedStatement:
             RuntimeError: The statement names a rewriter and the engine is closed.
         """
         query = to_stripped_str(query, name="query")
-        check_positive_int(limit, name="limit")
+        if limit is not None:
+            check_positive_int(limit, name="limit")
         self._check_filter(where)
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
@@ -907,9 +898,10 @@ def _take(
     window: Window | None,
     index: Index,
     validity: Validity,
-    limit: int,
+    limit: int | None,
 ) -> list[Passage]:
-    """Return the best `limit` candidates that pass the final gate, as passages.
+    """Return the best `limit` candidates that pass the final gate, as passages; every
+    one of them for None.
 
     The gate runs before the cut, so the limit still fills when it can. Windows are
     found after both, for the passages returned only. This is the one place passages
@@ -1059,35 +1051,6 @@ def _rewriters_used(stages: Iterable[Stage]) -> set[str]:
             case _:
                 assert_never(stage)
     return rewriters
-
-
-def _count_candidates(
-    stages: Iterable[Stage], *, rewriters: Mapping[str, QueryRewriter]
-) -> int:
-    """Return the most candidates `stages` can find: their scans' depths, summed.
-
-    Each retrieve counts once per text it searches with: one, or the rewriter's
-    `max_queries` after a `WithMultiQuery`, the most texts kept from it. A union's
-    branches count too, every scan in each, with their own texts.
-    """
-    count = 0
-    # a chain searches with one text until with_multi_query gives it several
-    text_count = 1
-    for stage in stages:
-        match stage:
-            case WithMultiQuery(rewritten_by=rewriter):
-                text_count = rewriters[rewriter].max_queries
-            case Retrieve(scans=scans):
-                # A merge's union can exceed any one depth, never their sum
-                count += text_count * sum(scan.depth for scan in scans)
-            case Merge() | Rerank() | Take() | WithSingleQuery():
-                continue
-            case Union(branches=branches):
-                for branch in branches:
-                    count += _count_candidates(branch, rewriters=rewriters)
-            case _:
-                assert_never(stage)
-    return count
 
 
 def _done_or_failure(outcome: Outcome[object]) -> Done[object] | RewriteFailure:

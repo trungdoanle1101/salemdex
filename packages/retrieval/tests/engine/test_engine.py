@@ -205,7 +205,7 @@ def run(
     *,
     engine: Engine,
     query: str = "q",
-    limit: int = 5,
+    limit: int | None = 5,
     where: Filter = PUBLIC,
 ) -> list[Passage]:
     """Prepare `statement` on `engine`, run it once, and return its passages."""
@@ -886,6 +886,21 @@ def test_take_fills_its_limit_past_a_chunk_the_final_gate_drops() -> None:
     )
 
     assert ids(passages) == [B.id, C.id]
+
+
+def test_take_without_a_limit_keeps_every_candidate_past_the_final_gate() -> None:
+    found = [build_chunk(str(number)) for number in range(30)]
+    dropped = found[7]
+
+    passages = run(
+        search("chunks").retrieve(scan("dense", depth=50)).take(),
+        engine=build_engine(
+            scripted(dense=found), validity=SpyValidity(dropped, from_call=2)
+        ),
+        limit=None,
+    )
+
+    assert ids(passages) == [chunk.id for chunk in found if chunk is not dropped]
 
 
 # Union: branches side by side

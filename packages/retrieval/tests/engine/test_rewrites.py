@@ -22,7 +22,6 @@ from salemdex_retrieval.engine.stages import (
     Take,
     WithMultiQuery,
     WithSingleQuery,
-    scan,
 )
 from salemdex_retrieval.engine.statements import (
     CandidateLists,
@@ -596,7 +595,8 @@ def test_an_engine_refuses_a_rewriter_name_no_statement_could_give(name: str) ->
 def test_an_engine_refuses_a_rewriter_whose_max_queries_isnt_a_positive_int(
     max_queries: object,
 ) -> None:
-    # max_candidates counts with it, so a wrong one must stop the app at startup
+    # Every search cuts the rewriter's texts to it, so a wrong one must stop the app at
+    # startup rather than fail each rewrite
     rewriter = ScriptedRewriter(max_queries=max_queries)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="max_queries of rewriter 'hyde'"):
@@ -955,53 +955,3 @@ def test_a_multi_query_rewriter_in_a_union_branch_is_checked_when_prepared() -> 
 
     with pytest.raises(StatementError, match="'variants'"):
         engine.prepare(statement)
-
-
-# The most candidates a statement can find
-
-
-@pytest.mark.parametrize(
-    ("statement", "candidates"),
-    [
-        pytest.param(ASKED_BRANCH.take(), 10, id="one text"),
-        pytest.param(HYDE_BRANCH.take(), 10, id="a rewrite: one text"),
-        pytest.param(
-            chunks.with_single_query(rewritten_by="rewordings").retrieve(DENSE).take(),
-            10,
-            id="several texts read as one",
-        ),
-        pytest.param(REWORDED_BRANCH.take(), 30, id="up to three texts"),
-        pytest.param(
-            REWORDED.retrieve(DENSE, scan("title", depth=5)).merge(Rrf()).take(),
-            45,
-            id="three texts, two scans",
-        ),
-        pytest.param(
-            union(ASKED_BRANCH, REWORDED.retrieve(DENSE)).merge(Rrf()).take(),
-            40,
-            id="a union: each branch its own texts",
-        ),
-        pytest.param(
-            union(
-                REWORDED.retrieve(DENSE),
-                chunks.with_multi_query(rewritten_by="variants").retrieve(DENSE),
-            )
-            .merge(Rrf())
-            .take(),
-            50,
-            id="each rewriter its own max_queries",
-        ),
-    ],
-)
-def test_the_most_candidates_count_every_text_each_rewriter_may_keep(
-    statement: Statement, candidates: int
-) -> None:
-    engine = rewriting_engine(
-        query_rewriters={
-            "hyde": ScriptedRewriter(max_queries=1),
-            "rewordings": ScriptedRewriter(REWORDINGS, max_queries=3),
-            "variants": ScriptedRewriter(REWORDINGS, max_queries=2),
-        },
-    )
-
-    assert engine.prepare(statement).max_candidates == candidates

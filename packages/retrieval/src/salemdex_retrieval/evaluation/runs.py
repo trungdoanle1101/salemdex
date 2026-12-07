@@ -90,9 +90,9 @@ def run_statement(
 ) -> Run:
     """Return what `prepared` returns for each of `questions`, ungraded.
 
-    Each question is asked once, for every candidate the statement can find: the sum of
-    its sources' depths. Unanswerable questions are asked like the others; their top
-    scores serve abstention. It trusts the evaluator: question ids are unique (a second
+    Each question is asked once, with no limit, so every candidate the statement found
+    and the final gate kept comes back. Unanswerable questions are asked like the
+    others; their top scores serve abstention. It trusts the evaluator: question ids are unique (a second
     question with an id would replace the first's chunks), and the engine keeps every
     chunk (`AlwaysValid`), so no gate hides one.
 
@@ -118,12 +118,9 @@ def run_statement(
             where=Everything(),
         )
     """
-    every_candidate = prepared.max_candidates
     record: dict[str, tuple[ReturnedPassage, ...]] = {}
     for question in questions:
-        search_result = prepared.execute(
-            question.text, limit=every_candidate, where=where
-        )
+        search_result = prepared.execute(question.text, limit=None, where=where)
         record[question.id] = tuple(
             ReturnedPassage(
                 chunk_id=passage.chunk.id,

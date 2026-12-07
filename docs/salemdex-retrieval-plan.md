@@ -154,7 +154,7 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `with_multi_query`: the `MultiQuery` state, the `WithMultiQuery` stage,
   `MultiRewritten(rewriter, position)` in `Found.query`, `SearchResult.multi_rewrites`,
   the engine's cap `max_multi_queries`, and `PreparedStatement.max_candidates`, which
-  evaluation's runs now ask for. **Built** (2026-12-03): the rewriters run at once with
+  evaluation's runs asked for (replaced by `limit=None`, 2026-12-07). **Built** (2026-12-03): the rewriters run at once with
   one deadline, in the engine's `CallPool` (`engine/call_pools.py`), whose `run_all`
   reports outcomes and leaves the policy to the rewrites;
   `Engine(rewrite_timeout_seconds=…, max_concurrent_rewrites=…)`, `Engine.close()` and
@@ -514,8 +514,21 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
     (Elasticsearch's `window_size`, Vespa's `rerank-count`), returns as an output bound on
     `merge` when fusing deep lists leaves too many to rerank.
 - **Each run checks its inputs where they enter:** the question is stripped and refused when
-  empty, the limit must be a positive `int`, and the filter must be a `Filter` fitting every
-  searched schema; all before any model is called or any index is read.
+  empty, the limit must be a positive `int` or `None`, and the filter must be a `Filter`
+  fitting every searched schema; all before any model is called or any index is read.
+- **`limit=None` keeps every candidate past the final gate, uncut** (decided
+  2026-12-07): `execute(query, *, limit: int | None, where)`, the parameter still
+  required, so a server chooses its number and mypy holds it to that. As in
+  SQLAlchemy, where `Select.limit(None)` removes the limit. Evaluation's runs ask for
+  it. Replacing `PreparedStatement.max_candidates` (built 2026-12-02), a number worked
+  out from the statement only to be at least the candidates a run could find: its one
+  reader wanted no cut, every technique widening the search (multi-query,
+  decomposition, later following links and generated entries) needed its own counting
+  rule, and a count too low silently cut evaluation runs, hiding chunks the rerank left
+  low. The candidates are already in memory when `Take` cuts them, so no limit costs
+  nothing the run didn't hold. The rule taken from it: **count ahead only what must be
+  decided ahead.** Depths and `max_queries` bound a search's cost, so they're
+  settings; how many candidates came back is a fact the run already knows.
 - **Rewrites keep the same split (designed, "Branches and rewrites" below):** the
   statement names the rewrites, the run holds the texts they produce, and the result
   returns those texts, each `Found` naming which text found the candidate. Why: a
@@ -637,8 +650,8 @@ union(
     stay strict; checks on each reply forgive what has one safe meaning. Adapters get
     simpler: they parse and raise `RewriteError` when they can't, and an app's own
     rewriter (a pasted list split into lines) returns its texts uncleaned.
-  - **No cap on the engine:** the rewriter's `max_queries` bounds a search's work, and
-    `max_candidates` counts with it. Why: it is the one number the framework reads;
+  - **No cap on the engine:** the rewriter's `max_queries` bounds a search's work. Why:
+    it is the one number the framework reads;
     the engine's cap had to be kept in step with the adapter's ("set both from one
     setting"), and a second cap for decomposition would have doubled that. The prompt
     still states a count, the app's text: build both from one constant
@@ -742,8 +755,7 @@ union(
     rewriter.
   - **A cap on texts, declared by the rewriter** (`max_queries`; until 2026-12-04 the
     engine's `max_multi_queries`, 5 by default). Every text costs a search of each
-    scan after it, and `max_candidates` (section 13, "Rules") needs a bound known
-    before any query runs. Why not the statement (`with_multi_query(…, at_most=3)`):
+    scan after it, so a search's cost needs a bound known before it runs. Why not the statement (`with_multi_query(…, at_most=3)`):
     how many texts come back is the prompt's choice, so a statement's cap could only
     cut texts the model already wrote, and two branches naming one rewriter with
     different caps would contradict the one run per search. For another count,
@@ -943,34 +955,56 @@ union(
     included. Its order may be shown: the protocol puts the main text first. A
     rewriter of `max_queries` 1 is allowed: one decomposed query, a grouped result of
     one.
-  - **Two waits on LLMs, one after the other:** the decomposition must finish before the
-    rewrites reading the decomposed queries can start, so a decomposed search with
-    rewrites can wait up to two rewrite deadlines. The decomposed queries' rewrites run
-    together, in one `run_all`. Open: whether the second deadline should be shorter
-    (below).
+  - **Two waits on LLMs, one deadline** (leaning, 2026-12-07): the decomposition must
+    finish before the rewrites reading the decomposed queries can start. Both waits
+    share `rewrite_timeout_seconds`, the second getting what the first left, so a search
+    waits no longer with decomposition than without. The decomposed queries' rewrites
+    run together, in one `run_all`. The deadline cuts waits, never stages (section 6,
+    "Failing closed, degrading gracefully"):
+
+    | When the deadline passes | What happens |
+    |---|---|
+    | during the decomposition | the decomposer fails as `"late"`: one decomposed query, the query as asked; the rewrites after it get no time and fail as `"late"` too |
+    | during the decomposed queries' rewrites | each decomposed query keeps the rewrites that came back, the rest in its own `failed_rewrites`; every decomposed query's chain runs |
+    | before the second wait starts | its calls aren't started, each failing as `"late"`: a late call keeps a pool slot until it ends, refusing other searches' rewrites for nothing |
+
+    Not started and started too late share `"late"`: both point at the same fix, a
+    faster model or a longer deadline.
   - **`str()` and `replay`:** `for_each_query(decomposed_by='subquestions')` is written
     and replayed as a step, like `with_single_query`.
   - Left out of a first version: a union of decomposed chains (`union` takes `Single`
     branches only; lifting it needs every branch decomposed by the same decomposer, run
-    once and shared); removing passages found by several decomposed queries (a passage
+    once and shared; reopened below, since without it a decomposed chain can't keep a
+    branch on the query as asked); removing passages found by several decomposed queries (a passage
     answering two belongs to both); running the decomposed queries' chains in parallel
     (the engine's concern, invisible in the API).
   - **Open, to settle before `prepare` and `execute`:**
-    - `max_candidates` of a decomposed statement: per decomposed query (as `limit`
-      is) or the total. A bare `PreparedStatement` means `PreparedStatement[Single]`,
-      so evaluation's `run_statement` refuses a decomposed one under mypy; evaluating
-      decomposed statements is out of the first version unless a way to grade them is
-      decided.
+    - Evaluating a decomposed statement: a bare `PreparedStatement` means
+      `PreparedStatement[Single]`, so evaluation's `run_statement` refuses a
+      decomposed one under mypy; it is out of the first version unless a way to grade
+      one is decided. `limit`, `None` included, applies to each decomposed query.
     - The rewrite threads: the second wait sends up to the decomposer's `max_queries`
       times the chain's rewriters to one `run_all` (4 × 2 = 8, the default
       `max_concurrent_rewrites`), so one search can fill the pool and refuse the
       rewrites of every search beside it. The `max_concurrent_rewrites` docstring
-      must count the decomposer; a `PreparedStatement.max_rewrite_calls`, worked out
-      as `max_candidates` is, would let the wiring check it at startup.
-    - The deadline (above): leaning towards one deadline for the whole `execute`,
-      the second wait getting what's left, so a search waits no longer with
-      decomposition than without. It needs a deadline per call on `CallPool.run_all`,
+      must count the decomposer, and the `"refused"` codes on each result show a pool
+      too small. Rejected: a `PreparedStatement.max_rewrite_calls` for the wiring to
+      check at startup, a count growing with each technique as `max_candidates` did
+      (section 5, "`limit=None`").
+    - The one deadline (above) needs a deadline per call on `CallPool.run_all`,
       which has only the pool's `timeout_seconds` today.
+    - **A decomposed chain can't keep a branch on the query as asked.** It is a
+      straight line, since `union` takes `Single` branches only. In
+      `for_each_query(…).with_single_query(rewritten_by="hyde").retrieve(…)`, a failed
+      HyDE leaves every decomposed query with nothing (a degraded step searches with
+      nothing it wasn't named, section 6), so the search does worse than without
+      decomposing, and the shared deadline makes that likely: a slow decomposition
+      leaves HyDE no time. Either a union of decomposed branches comes into the first
+      version (every branch decomposed by the same rewriter, checked by `prepare`;
+      the decomposition already runs once, by the rule of one run per rewriter per
+      query it reads), or the first version keeps rewrites out of decomposed chains,
+      said in `for_each_query`'s docstring. Leaning: the union, if evaluation is to
+      compare decomposition with HyDE or rewordings inside it.
   - **Build order:** first the rewriters unified ("One rewriter protocol": the
     protocol, the registration, the engine's normalizing of replies,
     `rewrites` and `Rewritten(rewriter, position)`, one `LlmQueryRewriter`; built
@@ -985,7 +1019,8 @@ union(
   is searched, or splits it into questions known up front, is a step; one that needs
   results first, chooses the statement or reads more than the query is the
   controller's or the app's.
-- **A rewrite that fails raises `RewriteError`** (decided 2026-11-30; `errors.py`):
+- **A rewrite that fails raises `RewriteError`** (decided 2026-11-30; `errors.py`; one
+  case of the rule in section 6, "Failing closed, degrading gracefully"):
   adapters raise it for the failures a search should survive (a timeout, output that
   doesn't parse, too few texts, a prompt longer than the model's window), with the
   model's error chained; any other error is a bug and passes
@@ -2206,6 +2241,70 @@ One word per idea, since all four narrow the results:
   by score. Neither is a
   gate: a gate always runs, and a statement can leave a stage out.
 
+### Failing closed, degrading gracefully (decided 2026-12-07)
+
+A search calls several things that can fail for reasons outside the code: models over a
+network, an index, the app's validity check. Without a rule, each failure is handled as
+it comes up, and two bad outcomes become easy: a search failing because an optional
+model was slow, or a search going on without a check it promised.
+
+- **A step that only improves the ranking degrades; a step holding a guarantee or
+  supplying the evidence fails.** Rewrites, reranks and, later, generated entries only
+  add candidates found in the same filtered index, or reorder them: without them the
+  result is worse, and every guarantee still holds. The filter and validity fail
+  closed: if validity can't be asked, nothing is served. An index that can't be read
+  fails too: an empty result would say "nothing found" when the truth is "search
+  unavailable", and the app answers the two differently (a 503, not "no documents say
+  this"). This is graceful degradation for the first kind and failing closed for the
+  second.
+- **A fallback only ever shows less, never more.** Rewrites and reranks keep it by
+  construction: everything they touch has passed the filter, and the gates still run.
+  A fallback that could widen what's shown is not a fallback but a hole.
+- **Each role protocol names its own error for "the model failed"; only that error
+  degrades.** `RewriteError` today, `RerankError` with the rerank fallback. Anything
+  else is a bug and passes through. Why: the adapter is the only part that knows which
+  failures are the model's (a timeout, a server down, a reply cut off) and which are
+  code's; a blanket `except Exception` would let a broken adapter hide in fallbacks.
+  Errors from the engine's own pool keep the codes they have (`"late"`, `"refused"`).
+- **A degraded step does what it does without the part that failed; it never searches
+  with something the statement didn't name.** A retrieve reading a failed rewrite gives
+  empty lists; a rerank whose rewritten question failed judges against its default, the
+  query as asked; a rerank whose reranker failed keeps the order it was given. Why not
+  the query as asked in place of a failed rewrite: in a union that only repeats the
+  branch on the query as asked, and the result would disagree with its statement and
+  its trail (section 5, "Branches and rewrites").
+- **Every fallback is on the result, by name and code** (`failed_rewrites`; later a
+  sibling for reranks, the code type renamed from `RewriteFailure` to one shared by
+  every step). The engine reports and the app decides: log, count, retry, or answer
+  that search is unavailable. Why the app: only it knows whether a worse answer beats
+  none.
+- **A deadline cuts waits, never stages.** `rewrite_timeout_seconds` bounds the wait for
+  rewriters; scans, merges and reranks always run in full on the texts there are. Why:
+  a stage runs in the calling thread and can't be stopped; a result cut by load
+  couldn't be repeated, so evaluation couldn't trust a run; and a decomposed result
+  missing some groups could pass for complete. A stage's cost is known from the
+  statement (the scans' depths, the rewriters' and the decomposer's `max_queries`), so
+  a statement too slow is changed, and a bound on the whole request is the app's (the
+  server's request timeout).
+- **The risk: degradation hides outages.** A reranker that always fails makes every
+  search quietly worse. Bounded by the report on every result, by evaluation treating a
+  fallback as a spoiled measurement (a run with fallbacks doesn't measure the statement
+  it names, so runs record them per question and a comparison flags them), and later by
+  a circuit breaker.
+- **Later:**
+  - **The rerank fallback:** a `RerankError` in the `Reranker` protocol, raised by
+    remote rerankers (an HTTP timeout, a server down); the stage keeps the order it was
+    given, with no rerank entry in the trail. Scores then change meaning: thresholds
+    (`KB_MIN_SCORE`, `KB_MIN_PASSAGE_SCORE`) read rerank scores, and an RRF score
+    against them is nonsense, so the result must say the rerank was skipped and the app
+    chooses (skip the threshold, or decline to answer). A local CrossEncoder fails
+    mostly from bugs or memory, which raise. A deadline on reranks (a pool, as for
+    rewrites) is a separate decision.
+  - **A circuit breaker:** while a model is down, every search still waits for it or
+    takes a pool slot before falling back. After repeated failures the engine would
+    skip its calls for a while, reporting them as failed. Not needed while the pool's
+    refusals bound the damage.
+
 ### How the slots plug in
 
 **Validity: a port the engine holds.**
@@ -3343,15 +3442,11 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   in-memory index and the quote judge, so a filter means the same in search and grading.
   Each quote's `where` is checked against the index's schema once, when the evaluator is
   built: a chunk doesn't know its schema, so the matcher can't check it.
-- **A run asks for every candidate:** the limit is `PreparedStatement.max_candidates`, the
-  sum of the scans' depths, each counted once per text its retrieve searches with (up to
-  the rewriter's `max_queries` after `with_multi_query`, one after `with_single_query`),
-  worked out from the
-  statement and the engine rather than given (after a merge, the union can exceed any
-  one depth but never their sum). It's an upper bound: a rewriter giving fewer texts
-  than the cap only raises the limit, which costs nothing. Why on the prepared
-  statement: it is what knows both the stages and the engine's cap. A metric takes its own cut-off, so no caller needs fewer, and
-  a smaller limit would hide a chunk a source found but the rerank left low. The engine runs with `AlwaysValid` on a
+- **A run asks for every candidate:** it runs with `limit=None`, so every candidate the
+  statement found and the final gate kept comes back (section 5, "`limit=None`"; until
+  2026-12-07 a limit counted from the statement, `max_candidates`). A metric takes its
+  own cut-off, so no caller needs fewer, and a limit would hide a chunk a source found
+  but the rerank left low. The engine runs with `AlwaysValid` on a
   fixed corpus, so no gate hides a chunk; `where` is `Everything()` unless the caller
   evaluates under one asker's access.
 - **A question's rank** is the best rank of any passage supplying a key point (hit@k,
