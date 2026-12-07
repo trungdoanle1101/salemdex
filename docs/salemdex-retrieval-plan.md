@@ -57,8 +57,9 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   - `llms/`: the `Llm` protocol (`generate(messages, *, system_prompt,
     max_output_tokens, temperature, output_schema)` returning an `LlmResponse` of text and
     `reached_output_limit`), `LlmMessage`, `check_messages`, `errors.LlmError`, and
-    `FakeLlm` (scripted replies, recorded calls); `rewriters/`: the two rewriter
-    protocols, and `LlmQueryRewriter` and `LlmMultiQueryRewriter` over any `Llm`;
+    `FakeLlm` (scripted replies, recorded calls); `rewriters/`: the `QueryRewriter`
+    protocol, declaring `max_queries`, and `LlmQueryRewriter` over any `Llm` (one
+    protocol and one adapter since 2026-12-06: section 5, "One rewriter protocol");
   - `engine/stages.py`: `Retrieve` (scans by name, `scan(name, depth=…)`), `Merge`
     with `Rrf`, `Rerank` (a reranker by name), `Take` (no limit, an optional `Window`),
     as plain data naming what the engine registered;
@@ -144,8 +145,9 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `rerank(…, query_rewritten_by=…)`. Build order: `union` over chains on the question
   as asked, then rewriters (tested with a fake), then the LLM protocol under them
   (section 11), then evaluation. **Built** (2026-12-01): `union`; the two rewriter
-  protocols (`QueryRewriter`, `MultiQueryRewriter`); `with_query`, from statement to
-  result: the `WithQuery` stage, `Engine(query_rewriters=…, multi_query_rewriters=…)`,
+  protocols (`QueryRewriter`, `MultiQueryRewriter`); `with_query` (renamed
+  `with_single_query` on 2026-12-06), from statement to result: the `WithQuery`
+  stage, `Engine(query_rewriters=…, multi_query_rewriters=…)`,
   each named rewriter run once per search, `Found.query`, and `SearchResult.rewrites`
   and `failed_rewrites`. Tested in `tests/engine/test_rewrites.py`. Then
   `rerank(…, query_rewritten_by=…)` (`Reranked.query`). **Built** (2026-12-02):
@@ -164,12 +166,19 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   (`rewriters/llm.py`). **Built** (2026-12-04): `OpenAICompatibleLlm`
   (`llms/openai_compatible.py`, the `openai-compatible` extra), run against Ollama with
   `qwen3:4b-instruct`, which keeps to a JSON schema. Tested in `tests/llms/` and
-  `tests/rewriters/`. Next: evaluation of HyDE and multi-query against the dense
-  baseline, which needs the prompts in Vietnamese (the app's; where they live is to
-  decide) and the run on the question set. Rough shape
-  (2026-12-01): parallel decomposition as
-  `for_each_query(decomposed_by=…)`, each part searched as the query with a grouped
-  result.
+  `tests/rewriters/`. **Built** (2026-12-06): the rewriters unified (section 5, "One
+  rewriter protocol"): one `QueryRewriter` protocol declaring `max_queries`, one
+  `query_rewriters` mapping, no engine cap, the engine normalizing every reply, one
+  `LlmQueryRewriter` always asking for JSON, `Rewritten(rewriter, position)`,
+  `SearchResult.rewrites` as name → texts, and `with_query` renamed
+  `with_single_query`. Tested in `tests/engine/test_rewrites.py`,
+  `tests/engine/test_rewrites_at_once.py` and `tests/rewriters/test_llm.py`. Next:
+  parallel decomposition as `Query.for_each_query(decomposed_by=…)`, each decomposed
+  query searched as the query, the result grouped by query, starting with the type
+  parameter on the states (section 5, "Branches and rewrites"). Then evaluation of
+  HyDE and multi-query against the dense baseline, which needs the prompts in
+  Vietnamese (the app's; where they live is to decide) and the run on the question
+  set.
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
   it (expand, migrate, contract; section 10, "Migration"). Nothing else in the framework
   imports `document_processor.retrieval` or `integrations.{huggingface,qdrant}`: only the
@@ -459,8 +468,8 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
   Candidates     → .take(window=None)                → Statement   (complete)
 
   built, with rewrites ("Branches and rewrites" below):
-  Query          → .with_query(rewritten_by=…)      → Query (its scans read the rewrite)
-  Query          → .with_multi_query(rewritten_by=…) → MultiQuery (several texts)
+  Query          → .with_single_query(rewritten_by=…) → Query (its scans read the first text)
+  Query          → .with_multi_query(rewritten_by=…)  → MultiQuery (several texts)
   MultiQuery     → .retrieve(a, …)                   → CandidateLists (always, even one scan)
   union(a, b, …), each Candidates | CandidateLists  → CandidateLists (one index)
   ```
@@ -538,8 +547,8 @@ results. So branches are visible at the call site, and each branch is an ordinar
 ```python
 chunks = search("chunks")  # states are immutable: name the start once, reuse it
 asked = chunks.retrieve(scan("dense", depth=50), scan("sparse", depth=50))
-clarified = chunks.with_query(rewritten_by="clarify").retrieve(scan("dense", depth=50))
-hyde = chunks.with_query(rewritten_by="hyde").retrieve(scan("dense", depth=50))
+clarified = chunks.with_single_query(rewritten_by="clarify").retrieve(scan("dense", depth=50))
+hyde = chunks.with_single_query(rewritten_by="hyde").retrieve(scan("dense", depth=50))
 
 statement = (
     union(asked, clarified, hyde)  # every branch's lists, side by side
@@ -549,7 +558,7 @@ statement = (
 )
 
 # a branch is a statement on its own: the linear form needs no union
-chunks.with_query(rewritten_by="hyde").retrieve(scan("dense", depth=50)).rerank("cross_encoder").take()
+chunks.with_single_query(rewritten_by="hyde").retrieve(scan("dense", depth=50)).rerank("cross_encoder").take()
 
 # merging inside a branch weighs it: the question as asked counts once here, not twice
 union(asked.merge(Rrf()), hyde).merge(Rrf())
@@ -564,30 +573,98 @@ chunks.with_multi_query(rewritten_by="rewordings").retrieve(scan("dense", depth=
 
 ```text
 union(
- ├─ search("chunks")                        ┬─ dense  (50) ─┐
- │                                          └─ sparse (50) ─┤
- ├─ search("chunks").with_query(clarify) ── dense  (50) ─┤
- └─ search("chunks").with_query(hyde) ───── dense  (50) ─┤
-)                                                           └─ merge(Rrf()) → rerank (against clarify) → take
+ ├─ search("chunks")                               ┬─ dense  (50) ─┐
+ │                                                 └─ sparse (50) ─┤
+ ├─ search("chunks").with_single_query(clarify) ── dense  (50) ─┤
+ └─ search("chunks").with_single_query(hyde) ───── dense  (50) ─┤
+)                                                                  └─ merge(Rrf()) → rerank (against clarify) → take
 ```
 
 - **A rewrite is registered by role, and named by statements,** as a reranker is:
-  `Engine(…, query_rewriters={"hyde": …}, multi_query_rewriters={"rewordings": …})`,
-  each with an empty default so every `Engine(…)` call written before keeps working.
-  The prompts are the app's, in its language; the framework knows a question in, texts
-  out.
-  - **Two mappings, one per protocol** (decided 2026-12-01): a rewriter's kind is the
-    one it was registered as, and `prepare` refuses a statement reading the wrong kind.
-    Why not one mapping told apart by `isinstance`: a runtime-checkable protocol checks
-    only that a method's name exists, one adapter may offer both methods, and mypy
-    couldn't check a registration.
-  - **One namespace across both:** the engine refuses a name registered as both kinds.
-    Why: the result and the trail name a rewrite by its name alone.
-- **Each rewriter runs at most once per `execute`,** however many branches and reranks
-  name it: the run computes the texts of every rewriter the statement names, and every
-  stage reads them from there, beside the question as asked. Why: several branches
-  naming `"clarify"` share one LLM call and one text, and the result has one text per
-  name to report. A text first needed at a rerank can be computed while the scans run.
+  `Engine(…, query_rewriters={"hyde": …, "rewordings": …, "subquestions": …})`, with an
+  empty default so every `Engine(…)` call written before keeps working. The prompts are
+  the app's, in its language; the framework knows a question in, texts out.
+- **One rewriter protocol** (decided 2026-12-04, replacing two protocols in two
+  mappings, built 2026-12-01 and 2026-12-02; built 2026-12-06):
+
+  ```python
+  class QueryRewriter(Protocol):
+      @property
+      def max_queries(self) -> int: ...          # the most texts kept; 1 for one text
+      def rewrite(self, query: str) -> Sequence[str]: ...   # the main text first
+
+  query_rewriters = {
+      "hyde": LlmQueryRewriter(llm=llm, system_prompt=HYDE, max_output_tokens=400, max_queries=1),
+      "rewordings": LlmQueryRewriter(..., system_prompt=REWORDINGS, max_queries=4),
+      "subquestions": LlmQueryRewriter(..., system_prompt=SUBQUESTIONS, max_queries=4),
+  }
+  search("chunks").with_single_query(rewritten_by="hyde")                # its first text
+  search("chunks").with_multi_query(rewritten_by="rewordings")    # merges the texts
+  search("chunks").for_each_query(decomposed_by="subquestions")   # searches each apart
+  ```
+
+  - **A rewriter turns the query into texts; the step decides how they're used:**
+    searched with (`with_single_query`, the first text), merged (`with_multi_query`),
+    searched apart and grouped (`for_each_query`). A single rewrite is a multi-query rewrite of one
+    text, and a decomposer is a rewriter whose texts a step keeps apart. Why: the split
+    made the app learn and register a mapping and a cap for every way texts are used
+    (`multi_query_rewriters`, `max_multi_queries`, and for decomposition
+    `query_decomposers` and `max_decomposed_queries`), and each kind needed its own
+    adapter and a name check across kinds. Now the app registers one mapping, and a
+    new way to use texts is a new step, not a new protocol.
+  - **The texts come in order of preference, the main one first** (decided
+    2026-12-04): the protocol's contract, which the app's prompts ask for ("the most
+    likely reading first"). Decomposed queries are shown in that order, and a step
+    reading one text reads the first.
+  - **Any step takes any rewriter** (decided 2026-12-04): `with_single_query` and a rerank's
+    `query_rewritten_by` read the first text, whatever `max_queries` is; `prepare`
+    checks only that the name is registered. Why: refusing `max_queries > 1` there
+    guarded one misuse (one sub-question searched as the whole question) of the kind
+    already accepted below, at the cost of a rule, and it kept one rewriter from
+    serving two steps: a `"rewordings"` call can feed a `with_multi_query` branch and
+    give a rerank its first rewording to judge against, one LLM call per search. The
+    cost: a `with_single_query` on a rewriter of `max_queries` 4 makes the model write three
+    texts nothing searches; they're still on the result. Rejected: the startup check
+    (first decided the same day).
+  - **The engine normalizes every reply** (decided 2026-12-04): it strips each text,
+    drops empty ones and duplicates, and keeps the first `max_queries`. Nothing left
+    is a failed rewrite (`"error"` in `failed_rewrites`), falling back like a
+    `RewriteError`. Only a code bug raises: a value that isn't a sequence of `str`, or
+    a bare `str`. Why: a reply's count and contents vary from call to call, so
+    refusing them made every search depend on the model's behaviour (a fourth text
+    under a cap of 3 failed the search, with no fallback); a code bug is
+    deterministic, and the first test finds it. Checks that run once, at startup,
+    stay strict; checks on each reply forgive what has one safe meaning. Adapters get
+    simpler: they parse and raise `RewriteError` when they can't, and an app's own
+    rewriter (a pasted list split into lines) returns its texts uncleaned.
+  - **No cap on the engine:** the rewriter's `max_queries` bounds a search's work, and
+    `max_candidates` counts with it. Why: it is the one number the framework reads;
+    the engine's cap had to be kept in step with the adapter's ("set both from one
+    setting"), and a second cap for decomposition would have doubled that. The prompt
+    still states a count, the app's text: build both from one constant
+    (`REWORDINGS.format(count=4)` and `max_queries=4`). A model writing more is cut,
+    fewer is fine.
+  - **One mapping, one namespace:** no name check across kinds.
+  - **The cost accepted: a role's intended use lives only in its name.** Nothing stops
+    `with_multi_query(rewritten_by="subquestions")`, which merges questions asking
+    different things with RRF, `for_each_query(decomposed_by="rewordings")`, which
+    runs the whole chain once per near-duplicate, or
+    `with_single_query(rewritten_by="subquestions")`, which searches one sub-question as the
+    whole question. The split refused these when the
+    engine was built; now the steps' docstrings say which kind of rewriter each
+    expects, and evaluation catches the effect.
+  - Rejected: keeping two protocols (`rewrite() -> str` and `rewrite_into_queries()`),
+    which checked the count by type and the intended use by mapping, at the cost of a
+    mapping, a cap and an adapter per kind, and a name check across them; telling the
+    kinds apart by `isinstance` on one mapping (a runtime-checkable protocol checks
+    only that a method's name exists).
+- **Each rewriter runs at most once per query it reads,** however many branches and
+  reranks name it: the run computes the texts of every rewriter the statement names,
+  and every stage reads them from there, beside the question as asked. Why: several
+  branches naming `"clarify"` share one LLM call and its texts, and the result has one
+  entry per name to report. After `for_each_query`, the decomposition runs once on the
+  query as asked, and a rewriter inside the chain once per decomposed query, each a
+  different input. A text first needed at a rerank can be computed while the scans run.
   `prepare` collects the names, walking union branches, and the prepared statement
   keeps them: they depend on the statement only, never on the query, and a rewriter
   registered but not named never runs.
@@ -605,12 +682,13 @@ union(
   - The cost: a stage inside a branch runs per branch. Three branches reranking 50
     candidates each score 150 pairs before the union merges. The caller chooses it, and
     the call site shows it.
-- **`with_query(*, rewritten_by)`, a method on `Query`, returning `Query`:** the
-  chain's scans read the rewrite's text instead of the question as asked. A chain without
+- **`with_single_query(*, rewritten_by)`, a method on `Query`, returning `Query`:** the
+  chain's scans read the rewrite's text (its first, since 2026-12-04) instead of the
+  question as asked. A chain without
   the step reads the question as asked.
   - It can return `Query`, the same state, because `union` is not a method: nothing
-    meaningless (`.with_query(…).union(…)`) can follow it.
-  - One text per chain: a second `with_query` (or a `with_multi_query` after it) is
+    meaningless (`.with_single_query(…).union(…)`) can follow it.
+  - One text per chain: a second `with_single_query` (or a `with_multi_query` after it) is
     refused when the chain is built (`StatementError`: a wrong order, not a wrong
     value), since `self.stages` shows a text was chosen. Why: two meanings, and both
     break something. "The last one wins" leaves a step that still calls its LLM and
@@ -618,10 +696,20 @@ union(
     in a run, so the result, the trail and `query_rewritten_by=` would be ambiguous.
     Refusing can be lifted later without changing a working statement; allowing can't
     be narrowed.
-  - It adds a stage, `WithQuery(rewritten_by)`, which finds nothing itself: everything a
+  - It adds a stage, `WithSingleQuery(rewritten_by)`, which finds nothing itself: everything a
     step says must be in `stages`, or `replay`, `str()` and `prepare` can't see it.
   - Inside, the text is a closed union, `AsAsked | Rewritten(rewriter)`, which `Found`
     records for every candidate as `Found.query` (settled 2026-12-01).
+  - **Named `with_single_query`** (renamed from `with_query`, decided 2026-12-04,
+    built 2026-12-06): any rewriter may be named, and the step searches with its first text, so
+    `with_query(rewritten_by="rewordings")` didn't say whether one rewording or all
+    were searched. "Single" says one, and pairs with `with_multi_query`: the count is
+    in the name of both steps. Which one, the first (the main text, by the protocol),
+    the docstring says. Rejected: `with_first_query` (exact, but odd for a rewriter of
+    one text, and no partner for `with_multi_query`); `with_query(first_of=…)`
+    (drops the `rewritten_by=` the steps share); `with_main_query` (read as the
+    question as asked). The rerank's `query_rewritten_by=` keeps its name: a rerank
+    judges against one query by nature; its docstring says it reads the first text.
   - `rewritten_by` names what was done to the question; `rewrite=` would read as an
     action ("rewrite into hyde").
   - `with_` also reads as SQL's `WITH`: a branch is close to a common table expression.
@@ -635,9 +723,9 @@ union(
   `CandidateLists`. Why: one text and one scan give one list (`Candidates`, so `rerank`
   may follow) and several texts give several (`CandidateLists`, so `merge` must). The
   statement holds only a name, so the type-state can't tell which unless the statement
-  says it. `prepare` checks that the registered rewriter gives one text or several, as
-  the statement says, and a refusal names the kind the rewriter was registered as
-  (`with_query` naming a multi-query rewriter is told it gives several texts).
+  says it: `with_single_query` reads one text, the first, and `with_multi_query` all of them,
+  whatever rewriter each names (until 2026-12-04, `prepare` checked the mapping the
+  rewriter was registered in).
   - **The state is `MultiQuery`** (settled 2026-12-02): "multi", like the rest of the
     step's names, and not `Queries`, one letter from `Query` (the reason `with_queries`
     was dropped).
@@ -645,21 +733,23 @@ union(
     `merge` weighs every list as one vote and `union` already sets lists side by side,
     and `Found` records both the scan and the text, so nesting would only make every
     reader flatten. All the texts' chunks are gated in one validity call per retrieve.
-  - **Each text is labelled `MultiRewritten(rewriter, position)` in `Found.query`,**
-    `position` counted from 0, so `multi_rewrites[rewriter][position]` is the text.
-    Why not `Rewritten` with a position: a single rewrite would carry a meaningless 0.
-    `Reranked.query` stays `AsAsked | Rewritten`: a rerank can't read several texts,
-    and the type says so (a type parameter on the engine's `_QueryText` keeps the two
-    apart).
-  - **A cap on texts, set on the engine:** `Engine(max_multi_queries=5)` by default.
-    Every text costs a search of each scan after it, and `max_candidates` (section 13,
-    "Rules") needs a bound known before any query runs. Why the engine and not the
-    statement (`with_multi_query(…, at_most=3)`): how many texts come back is the
-    prompt's choice, so a statement's cap could only cut texts the model already wrote,
-    and two branches naming one rewriter with different caps would contradict the one
-    run per search. For another count, register another adapter under another name.
-    A rewriter giving more raises `ValueError` rather than being cut: silent truncation
-    would hide a prompt asking for 8 under a cap of 5, wasting output on every search.
+  - **Each text is labelled `Rewritten(rewriter, position)` in `Found.query`,**
+    `position` counted from 0, so `rewrites[rewriter][position]` is the text; a
+    single text has position 0. Built as `MultiRewritten(rewriter, position)` beside a
+    positionless `Rewritten`, which kept a meaningless 0 off single rewrites; merged
+    with the one protocol (2026-12-04), since a rewrite is no longer of one kind or the
+    other. `with_single_query` and a rerank read position 0, the first text, of any
+    rewriter.
+  - **A cap on texts, declared by the rewriter** (`max_queries`; until 2026-12-04 the
+    engine's `max_multi_queries`, 5 by default). Every text costs a search of each
+    scan after it, and `max_candidates` (section 13, "Rules") needs a bound known
+    before any query runs. Why not the statement (`with_multi_query(…, at_most=3)`):
+    how many texts come back is the prompt's choice, so a statement's cap could only
+    cut texts the model already wrote, and two branches naming one rewriter with
+    different caps would contradict the one run per search. For another count,
+    register another adapter under another name. A reply with more texts is cut by
+    the engine, keeping the first (decided 2026-12-04, replacing a `ValueError`: a
+    model's count varies by call, and failing the search for it made apps brittle).
   - **A lookup scan after `with_multi_query` is allowed** (decided 2026-12-02). It
     parses each text, so texts naming the same reference give the same list, counted
     once per text in a merge; texts naming different references give different lists,
@@ -667,17 +757,17 @@ union(
     the query as asked: the engine runs what the statement says, and evaluation judges
     it. The docstring advises putting a lookup in a branch on the query as asked.
     Rejected: refusing it in `prepare`, which assumed every rewording keeps the
-    reference, and would have been inconsistent with `with_query`, which already lets a
+    reference, and would have been inconsistent with `with_single_query`, which already lets a
     lookup read a rewrite; collapsing equal parsed filters inside a retrieve, a rule the
     call site wouldn't show. A test pins the duplicate lists, so changing it is
     deliberate.
   - Named `with_multi_query` (renamed from `with_queries`, 2026-12-01): every rewrite
     is a variation of the query, so what tells the two steps apart is how many texts
-    come back, which the rest of the code already says with "multi"
-    (`MultiQueryRewriter`, `multi_query_rewriters`, `multi_rewrites`). It is also the
-    technique's usual name. Rejected: `with_queries`, one letter from `with_query` and
-    as true of `for_each_query`; `with_query_variations`, since a single rewrite is a
-    variation too.
+    come back, which the rest of the code said with "multi" (`MultiQueryRewriter`,
+    `multi_query_rewriters`, `multi_rewrites`, until the rewriters were unified). It is
+    also the technique's usual name. Rejected: `with_queries`, one letter from
+    `with_query` (now `with_single_query`) and as true of `for_each_query`;
+    `with_query_variations`, since a single rewrite is a variation too.
 - **`union(first, second, /, *more) → CandidateLists`, a top-level function** taking
   `Candidates | CandidateLists`, as SQLAlchemy's `union_all(s1, s2)`; each branch names
   its own `FROM`, as in SQL.
@@ -710,7 +800,7 @@ union(
   against, but a question rewrite (clarifying, correcting) is a better one when the
   question as asked is badly phrased. Scope comes from the name, not the step's position.
   - **The default is the question as asked everywhere,** inside a rewritten branch too:
-    `chunks.with_query(rewritten_by="hyde").retrieve(…).rerank("cross_encoder")` judges
+    `chunks.with_single_query(rewritten_by="hyde").retrieve(…).rerank("cross_encoder")` judges
     against the question as asked, not HyDE's passage. Why: a default meaning "the chain's
     current text" would change with what's upstream, failing the call-site test, and would
     have no single meaning after a union or a `with_multi_query`. The docstring names this
@@ -739,12 +829,14 @@ union(
   - Built as `rewrites` (name → text), `failed_rewrites` (name → why it failed, of
     either kind: `"late"`, `"refused"` or `"error"`; a set of names until 2026-12-03)
     and `multi_rewrites` (name → texts, in the order `MultiRewritten.position` counts).
-    A failed name is in neither of the others. Why apart: a reader of the texts gets a
-    plain `str`; a reader of the failures (logging, counting) gets one mapping whatever
-    the kind, which one namespace allows. Why the reason: each points at a different
+    With one protocol (2026-12-04): `rewrites` (name → texts, a tuple, in the order
+    `Rewritten.position` counts; one text for a rewriter of `max_queries` 1) and
+    `failed_rewrites`; `multi_rewrites` goes. A failed name isn't in `rewrites`. Why
+    the failures apart: a reader of them (logging, counting) gets one mapping. Why the reason: each points at a different
     fix (a slow model, too few rewrite threads, unusable output), and codes are safe
-    to log. The engine reports them and the app logs them: the package logs nothing. The cost: "each name in exactly one of them" holds by construction (all are
-    built from one value per run) and by a test, not by type.
+    to log. The engine reports them and the app logs them: the package logs nothing.
+    The cost: "each name in exactly one of them" holds by construction (both are built
+    from one value per run) and by a test, not by type.
   - The texts come from the asker's query and may quote it: log the names, not the
     texts.
 - **Each retrieve gates its own chunks, inside a branch as anywhere** ("The guarantee
@@ -767,63 +859,124 @@ union(
   each replayed and checked as a statement would be, without the `take`. A statement
   starting with a union replays from `union(…)`; `str()` writes it the same way, each
   branch with its own `search(…)`.
-- **Parallel decomposition: `for_each_query(*, decomposed_by)`** (rough shape,
-  2026-12-01; not built). The query splits into sub-questions known up front, and every
-  step after it runs once per part:
+- **Parallel decomposition: `for_each_query(*, decomposed_by)`** (designed 2026-12-04;
+  not built). The query is decomposed into queries known up front, and every step after
+  it runs once per decomposed query:
 
   ```python
   statement = (
       search("chunks")
-      .for_each_query(decomposed_by="subquestions")
-      .with_query(rewritten_by="hyde")      # HyDE on each part
+      .for_each_query(decomposed_by="subquestions")   # Query[Decomposed]
+      .with_single_query(rewritten_by="hyde")                # HyDE on each decomposed query
       .retrieve(scan("dense", depth=30))
-      .rerank("cross_encoder")              # judged against each part
-      .take()
+      .rerank("cross_encoder")                        # judged against each one
+      .take()                                         # Statement[Decomposed]
   )
-  result = prepared.execute(question, limit=3, where=access)
-  result.parts  # one per part: its query and an ordinary SearchResult
+  result = engine.prepare(statement).execute(question, limit=3, where=access)
+  for decomposed in result.decomposed_queries:        # DecomposedSearchResult
+      decomposed.query, decomposed.result.passages    # an ordinary SearchResult each
   ```
 
-  - **One rule: after `for_each_query`, each part is the query.** The rest follows from
-    what the steps already do: `rerank` and `with_query` read the query as asked, now
-    the part; `AsAsked` in a part's trail means the part; `limit` applies to each part's
-    own `SearchResult`.
-  - **Why not `with_multi_query`:** sub-questions ask different things. RRF rewards chunks
-    several lists found, which for sub-questions is overlap, not agreement, and one
-    fused ranking can fill the limit from one part and miss another. The answer needs
-    passages per part, so the result is grouped and nothing is fused.
-  - Rejected: `for_each_query(chain, decomposed_by=…)` wrapping an inner chain and
-    returning `CandidateLists` to merge. It squeezed the parts into one ranking, and a
-    sound statement needed rules the types don't show: merge with a round-robin fusion,
-    never RRF; the rerank's default meaning the sub-question inside and the question
-    outside; the limit split evenly only because of that fusion.
+  - **One rule: after `for_each_query`, each decomposed query is the query.** The rest
+    follows from what the steps already do: `rerank` and `with_single_query` read the query as
+    asked, now the decomposed query; `AsAsked` in its trail means it; `limit` applies to
+    each one's own `SearchResult`.
+  - **Why not `with_multi_query`:** decomposed queries ask different things. RRF rewards
+    chunks several lists found, which for them is overlap, not agreement, and one fused
+    ranking can fill the limit from one query and miss another. The answer needs
+    passages per query, so the result is grouped and nothing is fused.
+  - **What it serves:** any query that splits into questions searched apart, each kept
+    as its own evidence: sub-questions ("conditions and fees for renewing a licence"),
+    a comparison per entity, a pasted list per item (a decomposer needs no LLM), an
+    ambiguous question per reading. A lookup inside the chain parses its filter from the
+    decomposed query, so "Điều 12 and Điều 15" decomposed per article looks up each.
+    Not served: rewordings meant to agree (`with_multi_query`), sub-questions formed
+    from earlier answers (the controller, below), queries differing by filter or needing
+    different statements (several statements).
+  - **Named `for_each_query(decomposed_by=…)`, a method of `Query`** (decided
+    2026-12-04): a step like the others, read in the chain, not a separate thing to keep
+    track of; and decomposition, the technique's standard name: the rewriter's role
+    names the use (`decomposed_by="subquestions"`). Rejected:
+    `for_each_part(split_by=…)` and a `QuerySplitter` ("part" and "split" too vague to a
+    reader); a top-level `for_each_query(statement, decomposed_by=…)` wrapping a finished
+    statement, which needed no type parameter but read from the outside in; SQL's
+    `lateral`, exact but little known; `for_each_subquery`, which clashes with SQL's
+    subquery.
+  - **The names, all from "decompose":**
+
+    | Piece | Name |
+    |---|---|
+    | step | `Query.for_each_query(*, decomposed_by: str)`, naming a rewriter in `query_rewriters` |
+    | type parameter | `Single` (the default) / `Decomposed` |
+    | result | `DecomposedSearchResult`: `decomposed_queries`, a tuple of `DecomposedQuery(query, result)`, each `result` a `SearchResult`; `failed_rewrites` holding the decomposing rewriter's name when it failed |
+
+    No protocol, mapping, cap or adapter of its own (decided 2026-12-04, first designed
+    as `QueryDecomposer`, `query_decomposers`, `max_decomposed_queries` and
+    `LlmQueryDecomposer`): the decomposer is a rewriter like any other, with a prompt
+    asking for sub-questions (section 5, "One rewriter protocol").
+
+  - **Type-state: a type parameter on every state** (decided 2026-12-04): `Query`,
+    `MultiQuery`, `CandidateLists`, `Candidates`, `Statement` and `PreparedStatement`
+    take `Single` or `Decomposed`, each step keeping it; `for_each_query` turns it to
+    `Decomposed`; `execute` is overloaded on `self`, giving a `SearchResult` or a
+    `DecomposedSearchResult`. The TypeVar defaults to `Single`, so a bare `Query` or
+    `Statement` means what it does today and no existing annotation changes. Checked
+    with a prototype (mypy 2.4, strict, 2026-12-04): mypy refuses `.passages` on a
+    grouped result, a second `for_each_query` (typed `self: Query[Single]`) and a
+    decomposed statement where a single one is expected. The cost: `typing_extensions`
+    for the default (`TypeVar(default=…)`), the core's first dependency, dropped once
+    the package requires Python 3.13. Without a default, strict mypy refuses a bare
+    generic, so every annotation would need `Query[Single]`. Passed over: a second set
+    of state classes (every step twice), a runtime check between `execute` and an
+    `execute_decomposed` (mypy can't see the mistake).
   - **Only first, straight after `search()`:** the decomposer reads the query as asked,
-    as every rewriter does, so a `with_query` before it would decompose a rewrite
-    (`StatementError`, like a second `with_query`).
-  - **A split that fails gives one part, the query as asked**, with the name in
-    `failed_rewrites`. Why this doesn't contradict the rule for rewrites: a question
-    that doesn't split is one part, so this is a valid decomposition, not another
-    search.
-  - **Its own protocol and mapping:** `QueryDecomposer.decompose(query) ->
-    Sequence[str]`, registered as `Engine(query_decomposers=…)` in the rewriters' one
-    namespace. Why not `MultiQueryRewriter`: its texts are rewordings, fused, their
-    order meaningless; sub-questions are separate questions whose order may be shown.
-  - **A cap on parts, set on the engine** (`max_parts`): every part costs a whole chain,
-    rerank included, and an adapter can't break an engine setting.
-  - Left out of a first version: a union holding a per-part chain (lifting it needs
-    every branch split by the same decomposer, run once and shared); removing passages
-    found by several parts (a passage answering two parts belongs to both); running
-    parts in parallel (the engine's concern, invisible in the API).
-  - **Open, to settle first:** how the type-state carries "per part" through to a
-    `PreparedStatement` whose `execute` returns the grouped result. Leaning: a type
-    parameter on every state (`Query[Single]`, `Query[PerPart]`, …), with `execute`
-    overloaded on `self`, so mypy rules out reading a grouped result as one; it needs a
-    TypeVar default (Python 3.13 or `typing_extensions`) so existing code keeps writing
-    `Query`. Passed over: a second set of state classes (every step twice), a runtime
-    check between `execute` and an `execute_parts` (mypy can't see the mistake).
-  - Open: the name. `for_each_query(decomposed_by=…)` matches `with_query` and
-    `with_multi_query`; `for_each_part(split_by=…)` is shorter but adds a word; SQL's
-    `lateral` is exact but little known.
+    as every rewriter does, so a `with_single_query` before it would decompose a rewrite
+    (`StatementError`, like a second `with_single_query`; the types can't see it, since a
+    `with_single_query` keeps `Single`). A second `for_each_query` the types refuse.
+  - **A decomposition that fails gives one decomposed query, the query as asked**, with
+    the rewriter's name in the grouped result's `failed_rewrites`. Why this doesn't
+    contradict the rule for rewrites: a question that doesn't decompose is one query, so
+    this is a valid decomposition, not another search. Each decomposed query's own
+    rewrite failures stay on its own `SearchResult`.
+  - **The decomposition is a rewrite:** the rewriter's texts, in its order, are the
+    decomposed queries, at most its `max_queries`, each costing a whole chain, rerank
+    included. Its order may be shown: the protocol puts the main text first. A
+    rewriter of `max_queries` 1 is allowed: one decomposed query, a grouped result of
+    one.
+  - **Two waits on LLMs, one after the other:** the decomposition must finish before the
+    rewrites reading the decomposed queries can start, so a decomposed search with
+    rewrites can wait up to two rewrite deadlines. The decomposed queries' rewrites run
+    together, in one `run_all`. Open: whether the second deadline should be shorter
+    (below).
+  - **`str()` and `replay`:** `for_each_query(decomposed_by='subquestions')` is written
+    and replayed as a step, like `with_single_query`.
+  - Left out of a first version: a union of decomposed chains (`union` takes `Single`
+    branches only; lifting it needs every branch decomposed by the same decomposer, run
+    once and shared); removing passages found by several decomposed queries (a passage
+    answering two belongs to both); running the decomposed queries' chains in parallel
+    (the engine's concern, invisible in the API).
+  - **Open, to settle before `prepare` and `execute`:**
+    - `max_candidates` of a decomposed statement: per decomposed query (as `limit`
+      is) or the total. A bare `PreparedStatement` means `PreparedStatement[Single]`,
+      so evaluation's `run_statement` refuses a decomposed one under mypy; evaluating
+      decomposed statements is out of the first version unless a way to grade them is
+      decided.
+    - The rewrite threads: the second wait sends up to the decomposer's `max_queries`
+      times the chain's rewriters to one `run_all` (4 × 2 = 8, the default
+      `max_concurrent_rewrites`), so one search can fill the pool and refuse the
+      rewrites of every search beside it. The `max_concurrent_rewrites` docstring
+      must count the decomposer; a `PreparedStatement.max_rewrite_calls`, worked out
+      as `max_candidates` is, would let the wiring check it at startup.
+    - The deadline (above): leaning towards one deadline for the whole `execute`,
+      the second wait getting what's left, so a search waits no longer with
+      decomposition than without. It needs a deadline per call on `CallPool.run_all`,
+      which has only the pool's `timeout_seconds` today.
+  - **Build order:** first the rewriters unified ("One rewriter protocol": the
+    protocol, the registration, the engine's normalizing of replies,
+    `rewrites` and `Rewritten(rewriter, position)`, one `LlmQueryRewriter`; built
+    2026-12-06); then the type parameter on the states (next), `for_each_query`,
+    `str()` and `replay`; `prepare` and `execute` (decompose, run the chain once per
+    query); the result types.
 - **Not in a statement:** condensing a conversation (its input is the history: the app
   passes the condensed question to `execute`, where it is the question as asked) and
   sequential decomposition (self-ask, IRCoT, least-to-most: each sub-question is formed
@@ -851,15 +1004,15 @@ union(
     instead would make the result disagree with the statement and its trail.
     `failed_rewrites` tells the app, which can retry or answer that search is
     unavailable. A serving statement keeps a branch on the query as asked.
-  - **A rewriter breaking its contract raises** (decided 2026-12-01): an empty text is a
-    `ValueError`, a text that isn't a `str` a `TypeError`; for a multi-query rewriter
-    (built 2026-12-02) also no texts, two alike after stripping, or more than
-    `max_multi_queries` (`ValueError`), and a bare `str` instead of a sequence
+  - **Only a code bug in a rewriter raises** (decided 2026-12-04, narrowing the rule of
+    2026-12-01): a text that isn't a `str`, or a bare `str` instead of a sequence
     (`TypeError`: a `str` is a `Sequence[str]`, so mypy accepts it, and `"abc"` would
-    be searched as three letters). Why not fall back: an adapter that never works would
-    only make every search fall back, unnoticed. The adapter should trim, remove
-    duplicates and turn its model's empty output into `RewriteError` itself; the
-    engine's check is the backstop.
+    be searched as three letters). Built (2026-12-01, 2026-12-02) to raise also for an
+    empty text, no texts, two alike after stripping and more than `max_multi_queries`
+    (`ValueError`), so a broken adapter wouldn't hide in fallbacks. Now the engine
+    normalizes those ("One rewriter protocol"): they come from the model, vary by
+    call, and a reply left with nothing still shows in `failed_rewrites` as
+    `"error"`.
 
 ### Candidates: what flows between stages
 
@@ -2351,9 +2504,9 @@ src/salemdex_retrieval/
     protocol.py  fake.py
     huggingface.py         HuggingFaceReranker: a one-label CrossEncoder, same extra
 
-  rewriters/               with the with_query and with_multi_query stages
-    protocol.py            QueryRewriter, MultiQueryRewriter
-    llm.py                 LlmQueryRewriter, LlmMultiQueryRewriter: over any Llm
+  rewriters/               with the with_single_query and with_multi_query stages
+    protocol.py            QueryRewriter (one protocol, from 2026-12-04)
+    llm.py                 LlmQueryRewriter: over any Llm, always a JSON list
 
   llms/                    the models writing text, for the roles built on them
     protocol.py            Llm, LlmMessage, LlmResponse, check_messages
@@ -2628,7 +2781,7 @@ in its trace (planned, section 5).
 - **The rewriter protocol and the LLM protocol under it** (built 2026-12-03 and
   2026-12-04, for "Branches and rewrites", section 5):
   - **Two layers.** The engine calls only role protocols, named by what they do
-    (`QueryRewriter`, `MultiQueryRewriter`, `Reranker`, later a decomposer); the LLM
+    (`QueryRewriter`, which decomposes too, and `Reranker`); the LLM
     protocol is one way to fill a role, which the engine never sees. Role adapters
     (`LlmQueryRewriter`) pair an `Llm` with the app's prompt, so prompts in the domain's
     language never enter the engine. It covers every call where a model writes text:
@@ -2666,9 +2819,20 @@ in its trace (planned, section 5).
     embedders. Model quality is evaluation's concern, not the framework's tests'.
   - **Rewriter settings are checked at construction** (the prompt, the token limit, a
     temperature from 0 to 1): unchecked, a setting the backend refuses would fail every
-    rewrite, and every search would quietly go on without it. A multi-query rewriter's
-    `max_multi_queries` must be at most the engine's; the wiring sets both from one
-    setting.
+    rewrite, and every search would quietly go on without it. Built with
+    `max_multi_queries` kept at most the engine's; with one protocol (2026-12-04) the
+    adapter's `max_queries` is the only count.
+  - **One LLM adapter, always JSON** (decided 2026-12-04, built 2026-12-06): `LlmQueryRewriter(
+    *, llm, system_prompt, max_output_tokens, max_queries, temperature=0.0)` asks for
+    `{"queries": [text, …]}` by schema whatever the count, and returns the list
+    uncleaned; the engine strips, drops empty ones and duplicates, and cuts to
+    `max_queries`. It raises `RewriteError` for a reply it can't parse. HyDE's passage
+    comes as `{"queries": ["…"]}`. Why: one parse path and one set of failures for every
+    count. Rejected: free text when `max_queries` is 1 and JSON otherwise, a reply form
+    changing silently with a number. The cost: a passage inside a JSON string takes a
+    few more tokens (the wrapper, escaped newlines), so `max_output_tokens` needs room,
+    and the HyDE prompt describes the JSON. If evaluation shows a small model writes
+    worse passages in JSON, an `output="text"` setting comes back, not a second class.
   - **`OpenAICompatibleLlm`** covers Ollama, vLLM, llama.cpp and LM Studio over plain
     `httpx`, not OpenAI's SDK, which follows OpenAI's API and retries by default. One
     client for every call, so connections are reused; closed after the engine. No
@@ -2676,7 +2840,53 @@ in its trace (planned, section 5).
     Its timeout applies per step, and the read covers the generation, so it sits a
     little under `rewrite_timeout_seconds`. Error messages name status codes, never the
     body, which may quote the prompt. Ollama keeps to a schema through `response_format`
-    (checked 2026-12-04 with `qwen3:4b-instruct`). An Anthropic adapter is later.
+    (checked 2026-12-04 with `qwen3:4b-instruct`).
+  - **Later: an Anthropic adapter** (`llms/anthropic.py`, an `anthropic` extra), over
+    the official SDK, not raw HTTP: the SDK resolves credentials, sends the API
+    version and raises typed errors. It waits on the remote-model decision below,
+    since evaluating with it sends the question set to Anthropic. What differs from
+    the OpenAI-compatible adapter (as of 2026-12-04):
+    - The system prompt is the top-level `system` parameter; the reply is a list of
+      blocks (`thinking`, then `text`), of which the text blocks are joined. The schema
+      goes in `output_config.format` (`output_format` is deprecated). `stop_reason`:
+      `end_turn` is a finished reply, `max_tokens` a cut-off one, `refusal` (an HTTP
+      200, with `stop_details.category`) and anything else `LlmError`. The SDK's
+      typed errors become `LlmError`, most specific first. The SDK retries twice by
+      default, timeouts included, so `max_retries=0`, as for the other adapter.
+    - **Temperature is refused**: current Claude models answer `temperature`,
+      `top_p` or `top_k` with a 400, as every model will from API version
+      `2026-10-21`. The rewriters default to 0.0, which over Claude would fail every
+      call, each search quietly going on without its rewrites. So a Claude-backed
+      rewriter is built with `temperature=None`, and the adapter raises `ValueError`
+      when given one, failing loudly on the first search instead.
+    - Refusal fallbacks (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`)
+      re-run a declined request on another model in the same call; on by default when
+      the adapter is written, unless declined. Without them a refusal still falls back
+      to the query as asked.
+    - The model is the app's setting per role: Claude Opus 5.5 by default, Claude
+      Sonnet 5.5 or Claude Haiku 5.5 if evaluation shows they're good enough.
+  - **Open: the thinking budget, for models that think.** On Claude Opus 5.5 thinking
+    is always on, its depth set by `output_config.effort` (default `medium`), and its
+    tokens count against `max_tokens`, so a rewriter's 300 tokens may go to thinking
+    and the reply stop empty. How much a model thinks varies by query, so no number
+    means "a reply of up to 300 tokens" any more. A guess too small fails safe (the
+    reply is refused as cut off and the search falls back), and evaluation shows how
+    often in `failed_rewrites`. Options, simplest first:
+    1. A model that doesn't think for this role: Claude Haiku 5.5 takes thinking
+       `disabled` at effort `high` or below, Claude Sonnet 5.5 `between_tools`; Claude
+       Opus 5.5 can't turn it off.
+    2. The protocol keeps `max_output_tokens` as the reply's limit, and the adapter,
+       the only part that knows its model thinks, adds a setting of its own:
+       `max_tokens = max_output_tokens + thinking_allowance_tokens`. The reply is then
+       bounded roughly, which serves the limit's purpose: stopping a runaway call.
+    3. `effort: "low"`, an adapter setting (no other backend has it): short thinking
+       for a simple task, shrinking the allowance without bounding it.
+    4. Measure, don't guess: thinking counts in `usage.output_tokens`; record it over
+       the evaluation's questions and set the allowance from its distribution (the 99th
+       percentile and a margin). Token counts on `LlmResponse` would then have a reader.
+
+    The same holds for local reasoning models (`qwen3:4b`), which is why the rewrites
+    use the instruct model (`qwen3:4b-instruct`), which doesn't think.
   - **Open: what identifies a model** in runs and provenance: an Ollama tag can move
     after a `pull`, so its digest; a cloud model's dated id. Generated texts vary across
     model versions even at temperature 0, so runs record the texts and the model.
@@ -2714,8 +2924,8 @@ manuals instead? If not, it's the app's.
 | Hybrid dense + sparse | a `Sparse` vector on the schema, `SparseEmbedder` and `SparseBinding`, Qdrant sparse vectors, RRF merge, the BM25 and `SparseEncoder` adapters (all built) | the model, e.g. a SPLADE model or bge-m3's lexical weights; BM25's tokenizer |
 | Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
 | Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
-| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over the LLM protocol (section 5, "Branches and rewrites"; built, with an OpenAI-compatible adapter; evaluation next) | the prompts in the domain's language, the model |
-| Parallel decomposition | a decomposer registered by role, read by `for_each_query`: every later step runs per part, the result grouped by part (section 5, "Branches and rewrites"; rough shape) | the prompt, the most parts worth searching |
+| Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_single_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over the LLM protocol (section 5, "Branches and rewrites"; built, with an OpenAI-compatible adapter; evaluation next) | the prompts in the domain's language, the model |
+| Parallel decomposition | a rewriter registered by role, read by `Query.for_each_query`: every later step runs once per decomposed query, the result grouped by query (section 5, "Branches and rewrites"; designed 2026-12-04, the rewriters it reads built 2026-12-06) | the prompt, the most decomposed queries worth searching |
 | Generated entries | the resolving source (section 6), an entries schema, a generator protocol | what to generate, the prompts |
 | Small-to-big | a `Take`'s `Window`: the chunks around each hit by position, in the partition of fields the hit shares (designed); a step arranging passages for display (later) | the fields (document, Điều, a recipe's step list), the window's size, set from evaluation |
 | Following links | expand over a field of ids, with the kinds of link as data | extracting references from text; the kinds (amends, replaces) |
@@ -3135,7 +3345,8 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   built: a chunk doesn't know its schema, so the matcher can't check it.
 - **A run asks for every candidate:** the limit is `PreparedStatement.max_candidates`, the
   sum of the scans' depths, each counted once per text its retrieve searches with (up to
-  the engine's `max_multi_queries` after `with_multi_query`), worked out from the
+  the rewriter's `max_queries` after `with_multi_query`, one after `with_single_query`),
+  worked out from the
   statement and the engine rather than given (after a merge, the union can exceed any
   one depth but never their sum). It's an upper bound: a rewriter giving fewer texts
   than the cap only raises the limit, which costs nothing. Why on the prepared

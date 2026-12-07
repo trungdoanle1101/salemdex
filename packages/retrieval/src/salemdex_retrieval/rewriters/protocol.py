@@ -33,7 +33,7 @@ class QueryRewriter(Protocol):
     def max_queries(self) -> int:
         """The most texts the engine keeps from one reply, the first ones; at least 1.
 
-        Read once when the engine is built, which checks it, and by
+        Checked when the engine is built, and read again by every search and by
         `PreparedStatement.max_candidates`: keep it fixed. A plain attribute does.
         """
         ...
