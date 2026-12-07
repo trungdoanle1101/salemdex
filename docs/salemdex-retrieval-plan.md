@@ -173,9 +173,10 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   `SearchResult.rewrites` as name → texts, and `with_query` renamed
   `with_single_query`. Tested in `tests/engine/test_rewrites.py`,
   `tests/engine/test_rewrites_at_once.py` and `tests/rewriters/test_llm.py`. Next:
-  parallel decomposition as `Query.for_each_query(decomposed_by=…)`, each decomposed
-  query searched as the query, the result grouped by query, starting with the type
-  parameter on the states (section 5, "Branches and rewrites"). Then evaluation of
+  parallel decomposition as `fan_out(statement, query_decomposed_by=…)`, a function
+  wrapping a finished statement, run once per decomposed query, the result grouped by
+  query, starting with `fan_out` and `DecomposedStatement` (section 5, "Branches and
+  rewrites"). Then evaluation of
   HyDE and multi-query against the dense baseline, which needs the prompts in
   Vietnamese (the app's; where they live is to decide) and the run on the question
   set.
@@ -613,12 +614,12 @@ union(
   }
   search("chunks").with_single_query(rewritten_by="hyde")                # its first text
   search("chunks").with_multi_query(rewritten_by="rewordings")    # merges the texts
-  search("chunks").for_each_query(decomposed_by="subquestions")   # searches each apart
+  fan_out(statement, query_decomposed_by="subquestions")          # searches each apart
   ```
 
   - **A rewriter turns the query into texts; the step decides how they're used:**
     searched with (`with_single_query`, the first text), merged (`with_multi_query`),
-    searched apart and grouped (`for_each_query`). A single rewrite is a multi-query rewrite of one
+    searched apart and grouped (`fan_out`). A single rewrite is a multi-query rewrite of one
     text, and a decomposer is a rewriter whose texts a step keeps apart. Why: the split
     made the app learn and register a mapping and a cap for every way texts are used
     (`multi_query_rewriters`, `max_multi_queries`, and for decomposition
@@ -660,8 +661,8 @@ union(
   - **One mapping, one namespace:** no name check across kinds.
   - **The cost accepted: a role's intended use lives only in its name.** Nothing stops
     `with_multi_query(rewritten_by="subquestions")`, which merges questions asking
-    different things with RRF, `for_each_query(decomposed_by="rewordings")`, which
-    runs the whole chain once per near-duplicate, or
+    different things with RRF, `fan_out(…, query_decomposed_by="rewordings")`,
+    which runs the whole statement once per near-duplicate, or
     `with_single_query(rewritten_by="subquestions")`, which searches one sub-question as the
     whole question. The split refused these when the
     engine was built; now the steps' docstrings say which kind of rewriter each
@@ -675,9 +676,9 @@ union(
   reranks name it: the run computes the texts of every rewriter the statement names,
   and every stage reads them from there, beside the question as asked. Why: several
   branches naming `"clarify"` share one LLM call and its texts, and the result has one
-  entry per name to report. After `for_each_query`, the decomposition runs once on the
-  query as asked, and a rewriter inside the chain once per decomposed query, each a
-  different input. A text first needed at a rerank can be computed while the scans run.
+  entry per name to report. With `fan_out`, the decomposition runs once on the
+  query as asked, and a rewriter inside the wrapped statement once per decomposed
+  query, each a different input. A text first needed at a rerank can be computed while the scans run.
   `prepare` collects the names, walking union branches, and the prepared statement
   keeps them: they depend on the statement only, never on the query, and a rewriter
   registered but not named never runs.
@@ -712,7 +713,8 @@ union(
   - It adds a stage, `WithSingleQuery(rewritten_by)`, which finds nothing itself: everything a
     step says must be in `stages`, or `replay`, `str()` and `prepare` can't see it.
   - Inside, the text is a closed union, `AsAsked | Rewritten(rewriter)`, which `Found`
-    records for every candidate as `Found.query` (settled 2026-12-01).
+    records for every candidate as `Found.query` (settled 2026-12-01; with `fan_out`,
+    `AsAsked | Decomposed | Rewritten`, "Trail labels under `fan_out`" below).
   - **Named `with_single_query`** (renamed from `with_query`, decided 2026-12-04,
     built 2026-12-06): any rewriter may be named, and the step searches with its first text, so
     `with_query(rewritten_by="rewordings")` didn't say whether one rewording or all
@@ -778,7 +780,7 @@ union(
     come back, which the rest of the code said with "multi" (`MultiQueryRewriter`,
     `multi_query_rewriters`, `multi_rewrites`, until the rewriters were unified). It is
     also the technique's usual name. Rejected: `with_queries`, one letter from
-    `with_query` (now `with_single_query`) and as true of `for_each_query`;
+    `with_query` (now `with_single_query`) and as true of decomposition (`fan_out`);
     `with_query_variations`, since a single rewrite is a variation too.
 - **`union(first, second, /, *more) → CandidateLists`, a top-level function** taking
   `Candidates | CandidateLists`, as SQLAlchemy's `union_all(s1, s2)`; each branch names
@@ -871,28 +873,28 @@ union(
   each replayed and checked as a statement would be, without the `take`. A statement
   starting with a union replays from `union(…)`; `str()` writes it the same way, each
   branch with its own `search(…)`.
-- **Parallel decomposition: `for_each_query(*, decomposed_by)`** (designed 2026-12-04;
-  not built). The query is decomposed into queries known up front, and every step after
-  it runs once per decomposed query:
+- **Parallel decomposition: `fan_out(statement, *, query_decomposed_by)`** (designed
+  2026-12-04 as a step, redesigned 2026-12-07 as a function wrapping a finished
+  statement; not built). The query is decomposed into queries known up front, and the
+  statement runs once per decomposed query, each result kept apart:
 
   ```python
-  statement = (
-      search("chunks")
-      .for_each_query(decomposed_by="subquestions")   # Query[Decomposed]
-      .with_single_query(rewritten_by="hyde")                # HyDE on each decomposed query
-      .retrieve(scan("dense", depth=30))
-      .rerank("cross_encoder")                        # judged against each one
-      .take()                                         # Statement[Decomposed]
-  )
+  chunks = search("chunks")
+  asked = chunks.retrieve(scan("dense", depth=30))
+  hyde = chunks.with_single_query(rewritten_by="hyde").retrieve(scan("dense", depth=30))
+  per_query = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
+
+  statement = fan_out(per_query, query_decomposed_by="subquestions")  # DecomposedStatement
   result = engine.prepare(statement).execute(question, limit=3, where=access)
   for decomposed in result.decomposed_queries:        # DecomposedSearchResult
       decomposed.query, decomposed.result.passages    # an ordinary SearchResult each
   ```
 
-  - **One rule: after `for_each_query`, each decomposed query is the query.** The rest
-    follows from what the steps already do: `rerank` and `with_single_query` read the query as
-    asked, now the decomposed query; `AsAsked` in its trail means it; `limit` applies to
-    each one's own `SearchResult`.
+  - **One rule: inside `fan_out`, each decomposed query is the query.** The rest follows
+    from what the steps already do: `rerank` and `with_single_query` read the query as
+    asked, now the decomposed query; `limit`, `None` included, applies to each one's
+    own `SearchResult`. The trail names the decomposed query absolutely
+    (`Decomposed`, below), never as `AsAsked`.
   - **Why not `with_multi_query`:** decomposed queries ask different things. RRF rewards
     chunks several lists found, which for them is overlap, not agreement, and one fused
     ranking can fill the limit from one query and miss another. The answer needs
@@ -900,91 +902,167 @@ union(
   - **What it serves:** any query that splits into questions searched apart, each kept
     as its own evidence: sub-questions ("conditions and fees for renewing a licence"),
     a comparison per entity, a pasted list per item (a decomposer needs no LLM), an
-    ambiguous question per reading. A lookup inside the chain parses its filter from the
-    decomposed query, so "Điều 12 and Điều 15" decomposed per article looks up each.
-    Not served: rewordings meant to agree (`with_multi_query`), sub-questions formed
-    from earlier answers (the controller, below), queries differing by filter or needing
-    different statements (several statements).
-  - **Named `for_each_query(decomposed_by=…)`, a method of `Query`** (decided
-    2026-12-04): a step like the others, read in the chain, not a separate thing to keep
-    track of; and decomposition, the technique's standard name: the rewriter's role
-    names the use (`decomposed_by="subquestions"`). Rejected:
-    `for_each_part(split_by=…)` and a `QuerySplitter` ("part" and "split" too vague to a
-    reader); a top-level `for_each_query(statement, decomposed_by=…)` wrapping a finished
-    statement, which needed no type parameter but read from the outside in; SQL's
-    `lateral`, exact but little known; `for_each_subquery`, which clashes with SQL's
-    subquery.
-  - **The names, all from "decompose":**
+    ambiguous question per reading. A lookup inside the statement parses its filter
+    from the decomposed query, so "Điều 12 and Điều 15" decomposed per article looks up
+    each. Not served: rewordings meant to agree (`with_multi_query`), sub-questions
+    formed from earlier answers (the controller, below), queries differing by filter or
+    needing different statements (several statements).
+  - **A function wrapping a finished statement, not a step** (decided 2026-12-07,
+    replacing the step `Query.for_each_query` of 2026-12-04). `fan_out` takes a
+    `Statement` and returns a `DecomposedStatement`; `Engine.prepare` is overloaded on
+    its argument's type (`Statement` → `PreparedStatement`, `DecomposedStatement` →
+    `PreparedDecomposedStatement`), and the second's `execute` returns a
+    `DecomposedSearchResult`. Why:
+    - **Any statement can be fanned out,** a union with a branch on the query as asked
+      included. As a step, a decomposed chain was a straight line (`union` took
+      undecomposed branches only), so it couldn't keep that branch: a failed HyDE
+      inside left every decomposed query with nothing, worse than not decomposing, and
+      the shared deadline made that likely. A union of decomposed branches is no longer
+      a feature to build.
+    - **No type parameter on the states.** The step needed `Single` / `Decomposed` on
+      `Query`, `MultiQuery`, `CandidateLists`, `Candidates`, `Statement` and
+      `PreparedStatement`, a TypeVar default (`typing_extensions`, the core's first
+      dependency, until Python 3.13), `execute` overloaded on `self`, and every state
+      added later carrying the parameter. Plain overloads on `prepare`'s argument need
+      none of that, and mypy still refuses `.passages` on a grouped result and a
+      decomposed statement where a single one is expected.
+    - **Two runtime rules become structure.** "Only first, straight after `search()`"
+      held because the decomposer reads the query as asked: now the wrapped statement
+      starts from `search()` or `union()` by construction. A second decomposition: the
+      function takes a `Statement`, never a `DecomposedStatement` (mypy, and a
+      `TypeError` where the input enters, for a statement built at run time).
+    - **The wrapped statement is an ordinary statement,** prepared and checked as one,
+      and run once per decomposed query by the code that runs any statement.
+    - The cost: it reads from the outside in, the decomposition written around the
+      statement it runs before.
+  - **Named `fan_out(statement, *, query_decomposed_by)`** (decided 2026-12-07). The
+    function's object is the statement, but the decomposition acts on the query, so a
+    name taking the statement as the object of "decompose" misreads
+    (`decompose(statement)`, `for_each_query(statement)`: "each query of the
+    statement"). The name says what's done to the statement, run along several paths
+    from one query: fan-out, the standard term for one input sent down several paths.
+    `query_decomposed_by=` says what was done to the query, as the rerank's
+    `query_rewritten_by=` does, and keeps "decomposed", the technique's standard name
+    and the word in the result types; "decomposed" rather than "rewritten" says the
+    texts are searched apart. A function, as `search()` and `union()` build statements.
+    `str()` writes it as called: `fan_out(search('chunks')…take(),
+    query_decomposed_by='subquestions')`. The risk accepted: a fan-out is often
+    followed by a fan-in (a merge); the return type, and `merge` being its own step, say
+    there is none.
+    Rejected: `Query.for_each_query(decomposed_by=…)`, the step (above);
+    `Statement.for_each_query(…)`, a method on the finished statement, written last
+    though it runs first; `DecomposedStatement(…)` as the constructor, not built the way
+    statements are; SQL's `lateral`, exact but little known; `per_query(…)`, a phrase
+    and a likely variable name; `decompose` and `decomposition`, which say the statement
+    is decomposed; `group_by_query`, since SQL's `GROUP BY` collapses rows; `split`,
+    `scatter`, `map_queries` and `search_each`, too vague or misread;
+    `for_each_part(split_by=…)` and a `QuerySplitter` ("part" and "split" too vague);
+    `for_each_subquery`, which clashes with SQL's subquery. For the parameter:
+    `decomposed_by=`, which after a statement reads as the statement decomposed;
+    `queries_rewritten_by=`, which loses "decomposed" and doesn't say the texts are
+    kept apart; `across=`, which on its own doesn't say it names a rewriter;
+    `decomposer=`, outside the `…_by` family.
+  - **The names:**
 
     | Piece | Name |
     |---|---|
-    | step | `Query.for_each_query(*, decomposed_by: str)`, naming a rewriter in `query_rewriters` |
-    | type parameter | `Single` (the default) / `Decomposed` |
-    | result | `DecomposedSearchResult`: `decomposed_queries`, a tuple of `DecomposedQuery(query, result)`, each `result` a `SearchResult`; `failed_rewrites` holding the decomposing rewriter's name when it failed |
+    | function | `fan_out(statement, /, *, query_decomposed_by: str) -> DecomposedStatement`, naming a rewriter in `query_rewriters` |
+    | statement | `DecomposedStatement`: `statement` (the wrapped `Statement`) and `query_decomposed_by`; frozen, compared by value, not a state (no step follows it) |
+    | prepared | `PreparedDecomposedStatement`, built only by `Engine.prepare`, as `PreparedStatement` is; `execute(query, *, limit, where) -> DecomposedSearchResult` |
+    | result | `DecomposedSearchResult`: `decomposed_queries`, a tuple of `DecomposedQuery(query, result)`, each `result` a `SearchResult`, `Decomposed(rewriter, position)` naming its place; `failed_rewrites` holding the decomposing rewriter's name when it failed |
+    | trail label | `Decomposed(rewriter, position)`, a query label beside `AsAsked` and `Rewritten`; `Rewritten.original: AsAsked \| Decomposed` |
 
     No protocol, mapping, cap or adapter of its own (decided 2026-12-04, first designed
     as `QueryDecomposer`, `query_decomposers`, `max_decomposed_queries` and
     `LlmQueryDecomposer`): the decomposer is a rewriter like any other, with a prompt
     asking for sub-questions (section 5, "One rewriter protocol").
 
-  - **Type-state: a type parameter on every state** (decided 2026-12-04): `Query`,
-    `MultiQuery`, `CandidateLists`, `Candidates`, `Statement` and `PreparedStatement`
-    take `Single` or `Decomposed`, each step keeping it; `for_each_query` turns it to
-    `Decomposed`; `execute` is overloaded on `self`, giving a `SearchResult` or a
-    `DecomposedSearchResult`. The TypeVar defaults to `Single`, so a bare `Query` or
-    `Statement` means what it does today and no existing annotation changes. Checked
-    with a prototype (mypy 2.4, strict, 2026-12-04): mypy refuses `.passages` on a
-    grouped result, a second `for_each_query` (typed `self: Query[Single]`) and a
-    decomposed statement where a single one is expected. The cost: `typing_extensions`
-    for the default (`TypeVar(default=…)`), the core's first dependency, dropped once
-    the package requires Python 3.13. Without a default, strict mypy refuses a bare
-    generic, so every annotation would need `Query[Single]`. Passed over: a second set
-    of state classes (every step twice), a runtime check between `execute` and an
-    `execute_decomposed` (mypy can't see the mistake).
-  - **Only first, straight after `search()`:** the decomposer reads the query as asked,
-    as every rewriter does, so a `with_single_query` before it would decompose a rewrite
-    (`StatementError`, like a second `with_single_query`; the types can't see it, since a
-    `with_single_query` keeps `Single`). A second `for_each_query` the types refuse.
+  - **Trail labels under `fan_out`: absolute, never relative to the group** (decided
+    2026-12-07). A third query label, `Decomposed(rewriter, position)`, names a
+    decomposed query, and `Rewritten` gains `original: AsAsked | Decomposed`, the query
+    the rewriter read, `AsAsked()` by default. A passage the HyDE branch found for
+    decomposed query 2:
+
+    ```text
+    Found(scan="dense", rank=4, …, query=Rewritten("hyde", 0, original=Decomposed("subquestions", 2)))
+    Fused(…)
+    Reranked(…, query=Decomposed("subquestions", 2))
+    ```
+
+    - **Every label means one thing everywhere.** `AsAsked` stays the person's
+      question, as its docstring says, and never appears inside a fan-out: there each
+      run's query is a `Decomposed`. Why: with `AsAsked` meaning "the query this group
+      was run for", a trail read alone (a log line, evaluation's `ReturnedPassage`,
+      passages flattened from several groups for an answer) would read as if the
+      person's question found the chunk, and every reader would have to carry the
+      group beside the trail: knowledge living outside it.
+    - **A trail read alone is complete,** in names and positions only, so still safe to
+      log. Texts stay on the result, as for rewrites: `Rewritten(r, p, original=AsAsked())`
+      → `result.rewrites[r][p]`; `Decomposed(r, p)` →
+      `result.decomposed_queries[p].query`; a rewrite of a decomposed query →
+      `result.decomposed_queries[p].result.rewrites[r][…]`.
+    - **One level of nesting, by construction:** `fan_out` can't wrap a decomposed
+      statement, so `original` is `AsAsked | Decomposed`, never a chain.
+    - **Inside the engine:** each run gets its query's label beside its text, where it
+      writes `AsAsked()` today: a plain search passes `AsAsked()`, the fan-out's
+      internal entry `Decomposed(name, position)` per decomposed query. The label is
+      used for `Found` and `Reranked` entries reading the query, and as `original` of
+      the rewrites made from it.
+    - The cost: `QueryLabel` grows to `AsAsked | Decomposed | Rewritten` (mypy's
+      `assert_never` points at every reader to extend), and `Rewritten` a field with a
+      default, so nothing built today changes.
+    - Rejected: `AsAsked` relative to the group (above); one leading `Decomposed` entry
+      per trail, which breaks the entries' shared shape (each a place and score in one
+      ranking, `_TrailEntry`) and leaves `AsAsked` relative to it, a rule every reader
+      still needs. Named `original`, the query the rewriter read: `source` already
+      names scans and lookups, and `query` would read `Found.query.query`.
+  - **`prepare` and `replay`:** `replay` is overloaded as `prepare` is: a
+    `DecomposedStatement` replays its wrapped statement and is built again through
+    `fan_out`. `prepare` checks the wrapped statement as any statement, and that the
+    decomposer is registered.
   - **A decomposition that fails gives one decomposed query, the query as asked**, with
     the rewriter's name in the grouped result's `failed_rewrites`. Why this doesn't
     contradict the rule for rewrites: a question that doesn't decompose is one query, so
     this is a valid decomposition, not another search. Each decomposed query's own
     rewrite failures stay on its own `SearchResult`.
   - **The decomposition is a rewrite:** the rewriter's texts, in its order, are the
-    decomposed queries, at most its `max_queries`, each costing a whole chain, rerank
-    included. Its order may be shown: the protocol puts the main text first. A
+    decomposed queries, at most its `max_queries`, each costing a whole statement,
+    rerank included. Its order may be shown: the protocol puts the main text first. A
     rewriter of `max_queries` 1 is allowed: one decomposed query, a grouped result of
     one.
+  - **Each rewriter runs once per query it reads:** the decomposer once, on the query as
+    asked; each rewriter the wrapped statement names once per decomposed query. Their
+    calls go in one `run_all`, not one per decomposed query, so a search waits for the
+    decomposed queries' rewrites once: the prepared decomposed statement runs the
+    wrapped one's rewrites for every decomposed query together, then its stages per
+    decomposed query (an internal entry of `PreparedStatement`, taking the rewrites
+    already run).
   - **Two waits on LLMs, one deadline** (leaning, 2026-12-07): the decomposition must
     finish before the rewrites reading the decomposed queries can start. Both waits
     share `rewrite_timeout_seconds`, the second getting what the first left, so a search
-    waits no longer with decomposition than without. The decomposed queries' rewrites
-    run together, in one `run_all`. The deadline cuts waits, never stages (section 6,
-    "Failing closed, degrading gracefully"):
+    waits no longer with decomposition than without. The deadline cuts waits, never
+    stages (section 6, "Failing closed, degrading gracefully"):
 
     | When the deadline passes | What happens |
     |---|---|
     | during the decomposition | the decomposer fails as `"late"`: one decomposed query, the query as asked; the rewrites after it get no time and fail as `"late"` too |
-    | during the decomposed queries' rewrites | each decomposed query keeps the rewrites that came back, the rest in its own `failed_rewrites`; every decomposed query's chain runs |
+    | during the decomposed queries' rewrites | each decomposed query keeps the rewrites that came back, the rest in its own `failed_rewrites`; every decomposed query's statement runs |
     | before the second wait starts | its calls aren't started, each failing as `"late"`: a late call keeps a pool slot until it ends, refusing other searches' rewrites for nothing |
 
     Not started and started too late share `"late"`: both point at the same fix, a
-    faster model or a longer deadline.
-  - **`str()` and `replay`:** `for_each_query(decomposed_by='subquestions')` is written
-    and replayed as a step, like `with_single_query`.
-  - Left out of a first version: a union of decomposed chains (`union` takes `Single`
-    branches only; lifting it needs every branch decomposed by the same decomposer, run
-    once and shared; reopened below, since without it a decomposed chain can't keep a
-    branch on the query as asked); removing passages found by several decomposed queries (a passage
-    answering two belongs to both); running the decomposed queries' chains in parallel
-    (the engine's concern, invisible in the API).
-  - **Open, to settle before `prepare` and `execute`:**
-    - Evaluating a decomposed statement: a bare `PreparedStatement` means
-      `PreparedStatement[Single]`, so evaluation's `run_statement` refuses a
-      decomposed one under mypy; it is out of the first version unless a way to grade
-      one is decided. `limit`, `None` included, applies to each decomposed query.
+    faster model or a longer deadline. With a branch on the query as asked inside, a
+    late rewrite costs that branch only.
+  - Left out of a first version: removing passages found by several decomposed queries
+    (a passage answering two belongs to both); running the decomposed queries'
+    statements in parallel, or batching their reranks into one call (the engine's
+    concern, invisible in the API; one phase per kind of call, as rewrites already are,
+    when a trace shows it's needed).
+  - **Open, to settle before `execute`:**
+    - Evaluating a decomposed statement: `run_statement` takes a `PreparedStatement`,
+      so mypy refuses a `PreparedDecomposedStatement`; it is out of the first version
+      unless a way to grade one is decided.
     - The rewrite threads: the second wait sends up to the decomposer's `max_queries`
-      times the chain's rewriters to one `run_all` (4 × 2 = 8, the default
+      times the wrapped statement's rewriters to one `run_all` (4 × 2 = 8, the default
       `max_concurrent_rewrites`), so one search can fill the pool and refuse the
       rewrites of every search beside it. The `max_concurrent_rewrites` docstring
       must count the decomposer, and the `"refused"` codes on each result show a pool
@@ -993,24 +1071,14 @@ union(
       (section 5, "`limit=None`").
     - The one deadline (above) needs a deadline per call on `CallPool.run_all`,
       which has only the pool's `timeout_seconds` today.
-    - **A decomposed chain can't keep a branch on the query as asked.** It is a
-      straight line, since `union` takes `Single` branches only. In
-      `for_each_query(…).with_single_query(rewritten_by="hyde").retrieve(…)`, a failed
-      HyDE leaves every decomposed query with nothing (a degraded step searches with
-      nothing it wasn't named, section 6), so the search does worse than without
-      decomposing, and the shared deadline makes that likely: a slow decomposition
-      leaves HyDE no time. Either a union of decomposed branches comes into the first
-      version (every branch decomposed by the same rewriter, checked by `prepare`;
-      the decomposition already runs once, by the rule of one run per rewriter per
-      query it reads), or the first version keeps rewrites out of decomposed chains,
-      said in `for_each_query`'s docstring. Leaning: the union, if evaluation is to
-      compare decomposition with HyDE or rewordings inside it.
   - **Build order:** first the rewriters unified ("One rewriter protocol": the
     protocol, the registration, the engine's normalizing of replies,
     `rewrites` and `Rewritten(rewriter, position)`, one `LlmQueryRewriter`; built
-    2026-12-06); then the type parameter on the states (next), `for_each_query`,
-    `str()` and `replay`; `prepare` and `execute` (decompose, run the chain once per
-    query); the result types.
+    2026-12-06); then `fan_out` and `DecomposedStatement`, with `str()` and `replay`
+    (next); `prepare` overloaded and `PreparedDecomposedStatement`; the `Decomposed`
+    label and `Rewritten.original`, with each run given its query's label; a deadline per call
+    on `CallPool.run_all`; `execute` (decompose, the decomposed queries' rewrites in one
+    wait, the wrapped statement's stages per decomposed query); the result types.
 - **Not in a statement:** condensing a conversation (its input is the history: the app
   passes the condensed question to `execute`, where it is the question as asked) and
   sequential decomposition (self-ask, IRCoT, least-to-most: each sub-question is formed
@@ -2858,7 +2926,7 @@ in its trace (planned, section 5).
        outcomes inside the pool would build the rewriters' policy into the mechanism,
        and the next stage to use it would have to rewrite it.
      - **Built first for rewrites only:** the rewriters, and decomposers when
-       `for_each_query` arrives (they share the rewriters' namespace, failure type and
+       `fan_out` arrives (they share the rewriters' namespace, failure type and
        `failed_rewrites`), are the optional calls a search runs before its stages.
        Embedders and rerankers join when a deployment calls them remotely or branches
        run in parallel, with their own pool and their own policy (gap 3). Why not now:
@@ -3024,7 +3092,7 @@ manuals instead? If not, it's the app's.
 | Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
 | Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
 | Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_single_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over the LLM protocol (section 5, "Branches and rewrites"; built, with an OpenAI-compatible adapter; evaluation next) | the prompts in the domain's language, the model |
-| Parallel decomposition | a rewriter registered by role, read by `Query.for_each_query`: every later step runs once per decomposed query, the result grouped by query (section 5, "Branches and rewrites"; designed 2026-12-04, the rewriters it reads built 2026-12-06) | the prompt, the most decomposed queries worth searching |
+| Parallel decomposition | a rewriter registered by role, read by `fan_out(statement, query_decomposed_by=…)`: the statement runs once per decomposed query, the result grouped by query (section 5, "Branches and rewrites"; designed 2026-12-04, redesigned as a wrapper 2026-12-07, the rewriters it reads built 2026-12-06) | the prompt, the most decomposed queries worth searching |
 | Generated entries | the resolving source (section 6), an entries schema, a generator protocol | what to generate, the prompts |
 | Small-to-big | a `Take`'s `Window`: the chunks around each hit by position, in the partition of fields the hit shares (designed); a step arranging passages for display (later) | the fields (document, Điều, a recipe's step list), the window's size, set from evaluation |
 | Following links | expand over a field of ids, with the kinds of link as data | extracting references from text; the kinds (amends, replaces) |
