@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import math
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, ClassVar, Final
+from typing import Any, ClassVar, Final, Literal
 
 from salemdex_retrieval.declarations import Declaration
 from salemdex_retrieval.errors import SchemaError, SchemaMismatchError
@@ -386,3 +386,55 @@ class Schema:
         raise SchemaMismatchError(
             f"{kind} {name!r}{in_another} not in schema {cls.__name__}"
         )
+
+
+def describe_mismatch(
+    given: Collection[Declaration],
+    *,
+    schema: type[Schema],
+    kind: Literal["field", "vector"],
+) -> list[str]:
+    """Return how `given` differs from `schema`'s declarations of `kind`.
+
+    Declarations are compared as objects, so a same-named one of another schema
+    counts as extra, and is marked so. Words only: the caller decides whether to
+    raise, and adds what the declarations came from (a chunk's id, an embedder).
+
+    Args:
+        given: The declarations something holds, e.g. a chunk's fields or the
+            vectors given embedders.
+        schema: The schema they should match.
+        kind: Which of the schema's declarations to compare with, also the word
+            each problem starts with.
+
+    Returns:
+        The extra ones, then the missing ones, as "vectors missing: dense"; empty
+        when `given` matches.
+    """
+    declared = schema.fields() if kind == "field" else schema.vectors()
+    extra = [d for d in given if declared.get(d.name) is not d]
+    missing = [d for d in declared.values() if d not in given]
+
+    if not extra and not missing:
+        return []
+
+    problems: list[str] = []
+    if extra:
+        problems.append(
+            f"{kind}s not in {schema.__name__}: {_describe_extra(extra, declared, kind)}"
+        )
+    if missing:
+        problems.append(f"{kind}s missing: {', '.join(d.name for d in missing)}")
+    return problems
+
+
+def _describe_extra(
+    extra: list[Declaration],
+    declared: Mapping[str, Declaration],
+    kind: Literal["field", "vector"],
+) -> str:
+    """Return the extra declarations' names, marking any named like a declared one."""
+    return ", ".join(
+        f"{d.name} (another schema's {kind})" if d.name in declared else d.name
+        for d in extra
+    )

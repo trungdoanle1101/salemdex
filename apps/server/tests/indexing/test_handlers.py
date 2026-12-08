@@ -47,9 +47,9 @@ from kb_server.storage.files import (
     prepared_version_folder,
 )
 from salemdex_retrieval import Chunk as IndexChunk
-from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.index import Index, InMemoryIndex
+from salemdex_retrieval.index.embedding import EmbeddingIndex
 
 NOW = datetime(2026, 11, 9, 9, 0, tzinfo=UTC)
 
@@ -132,10 +132,13 @@ class RecordingEmbedder(FakeDenseEmbedder):
 
 
 def make_index_tools(embedder: RecordingEmbedder, index: Index) -> IndexTools:
+    chunk_index = EmbeddingIndex(index=index, embedders={KbChunks.dense: embedder})
+    # The embedding index probes the embedder once when built: tests check what the
+    # jobs embed, so the record starts after it
+    embedder.passages.clear()
     return IndexTools(
-        binding=DenseBinding(vector=KbChunks.dense, embedder=embedder),
+        chunk_index=chunk_index,
         embedder_identity=EMBEDDER,
-        index=index,
         index_label=INDEX_LABEL,
     )
 
@@ -170,6 +173,11 @@ def index() -> InMemoryIndex:
 @pytest.fixture
 def tools(embedder: RecordingEmbedder, index: InMemoryIndex) -> IndexTools:
     return make_index_tools(embedder, index)
+
+
+@pytest.fixture
+def chunk_index(tools: IndexTools) -> EmbeddingIndex:
+    return tools.chunk_index
 
 
 @pytest.fixture
@@ -909,6 +917,7 @@ def test_removing_other_versions_keeps_only_the_jobs_version(
     chooser: ProfileChooser,
     tools: IndexTools,
     index: InMemoryIndex,
+    chunk_index: EmbeddingIndex,
 ) -> None:
     document_id = uuid.uuid4()
     first, second, third = (
@@ -924,7 +933,7 @@ def test_removing_other_versions_keeps_only_the_jobs_version(
     for job in (first, second, third):
         run_index_job(job, tools=tools, store=store)
 
-    remove_other_versions(second, index=index)
+    remove_other_versions(second, chunk_index=chunk_index)
 
     assert set(versions_of(index, second)) == {2}
 
@@ -934,6 +943,7 @@ def test_removing_other_versions_leaves_other_documents_alone(
     chooser: ProfileChooser,
     tools: IndexTools,
     index: InMemoryIndex,
+    chunk_index: EmbeddingIndex,
 ) -> None:
     other = stage_prepared(store, text_bytes(PLAIN_TEXT), chooser=chooser)
     run_index_job(other, tools=tools, store=store)
@@ -941,7 +951,7 @@ def test_removing_other_versions_leaves_other_documents_alone(
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser, version=2)
     run_index_job(job, tools=tools, store=store)
 
-    remove_other_versions(job, index=index)
+    remove_other_versions(job, chunk_index=chunk_index)
 
     assert indexed(index, other) == before
 
@@ -951,13 +961,14 @@ def test_removing_other_versions_again_is_harmless(
     chooser: ProfileChooser,
     tools: IndexTools,
     index: InMemoryIndex,
+    chunk_index: EmbeddingIndex,
 ) -> None:
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
     run_index_job(job, tools=tools, store=store)
     before = indexed(index, job)
 
-    remove_other_versions(job, index=index)
-    remove_other_versions(job, index=index)
+    remove_other_versions(job, chunk_index=chunk_index)
+    remove_other_versions(job, chunk_index=chunk_index)
 
     assert indexed(index, job) == before
 
@@ -1099,11 +1110,12 @@ def test_deleting_removes_the_documents_chunks_from_the_index(
     chooser: ProfileChooser,
     tools: IndexTools,
     index: InMemoryIndex,
+    chunk_index: EmbeddingIndex,
 ) -> None:
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
     run_index_job(job, tools=tools, store=store)
 
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert indexed(index, job) == []
 
@@ -1113,6 +1125,7 @@ def test_deleting_leaves_other_documents_in_the_index(
     chooser: ProfileChooser,
     tools: IndexTools,
     index: InMemoryIndex,
+    chunk_index: EmbeddingIndex,
 ) -> None:
     other = stage_prepared(store, text_bytes(PLAIN_TEXT), chooser=chooser)
     run_index_job(other, tools=tools, store=store)
@@ -1120,13 +1133,13 @@ def test_deleting_leaves_other_documents_in_the_index(
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
     run_index_job(job, tools=tools, store=store)
 
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert indexed(index, other) == before
 
 
 def test_deleting_removes_every_prepared_version(
-    root: Path, store: FileStore, chooser: ProfileChooser, index: InMemoryIndex
+    root: Path, store: FileStore, chooser: ProfileChooser, chunk_index: EmbeddingIndex
 ) -> None:
     document_id = uuid.uuid4()
     stage_prepared(
@@ -1140,51 +1153,51 @@ def test_deleting_removes_every_prepared_version(
         version=2,
     )
 
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert not (root / prepared_folder(document_id)).exists()
 
 
 def test_the_delete_result_counts_the_prepared_files_it_deleted(
-    root: Path, store: FileStore, chooser: ProfileChooser, index: InMemoryIndex
+    root: Path, store: FileStore, chooser: ProfileChooser, chunk_index: EmbeddingIndex
 ) -> None:
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
     saved = len(saved_files(root, job))
 
-    result = run_delete_job(deleting(job), index=index, store=store)
+    result = run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert saved > 0
     assert result.prepared_files_deleted == saved
 
 
 def test_deleting_leaves_other_documents_prepared_output(
-    store: FileStore, chooser: ProfileChooser, index: InMemoryIndex
+    store: FileStore, chooser: ProfileChooser, chunk_index: EmbeddingIndex
 ) -> None:
     other = stage_prepared(store, text_bytes(PLAIN_TEXT), chooser=chooser)
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
 
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert load_prepared(store, other.document.id, other.version.version) is not None
 
 
 def test_deleting_leaves_the_original_for_the_worker_to_decide(
-    store: FileStore, chooser: ProfileChooser, index: InMemoryIndex
+    store: FileStore, chooser: ProfileChooser, chunk_index: EmbeddingIndex
 ) -> None:
     # another document may share the original; only the worker can tell
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
 
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert store.exists(job.file.storage_key)
 
 
 def test_deleting_a_document_never_prepared_or_indexed_does_nothing(
-    store: FileStore, index: InMemoryIndex
+    store: FileStore, index: InMemoryIndex, chunk_index: EmbeddingIndex
 ) -> None:
     job = stage(store, text_bytes(REGULATION))
 
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert indexed(index, job) == []
 
@@ -1194,12 +1207,13 @@ def test_deleting_again_after_a_crash_is_harmless(
     chooser: ProfileChooser,
     tools: IndexTools,
     index: InMemoryIndex,
+    chunk_index: EmbeddingIndex,
 ) -> None:
     job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
     run_index_job(job, tools=tools, store=store)
 
-    run_delete_job(deleting(job), index=index, store=store)
-    run_delete_job(deleting(job), index=index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
+    run_delete_job(deleting(job), chunk_index=chunk_index, store=store)
 
     assert indexed(index, job) == []
 

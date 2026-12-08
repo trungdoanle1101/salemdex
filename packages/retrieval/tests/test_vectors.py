@@ -191,6 +191,15 @@ def test_a_number_that_is_not_finite_is_rejected_naming_its_position(
 
 
 @pytest.mark.parametrize("build", BUILDS)
+def test_a_sparse_embedders_row_is_rejected_even_with_as_many_ids_as_numbers(
+    build: Build,
+) -> None:
+    # Iterating a mapping gives its ids, which would pass for numbers
+    with pytest.raises(TypeError, match="got a mapping of ids to weights"):
+        build(Chunks.dense, {1: 0.5, 2: 0.5, 3: 1.0})
+
+
+@pytest.mark.parametrize("build", BUILDS)
 def test_a_value_or_query_cannot_be_changed_after_it_is_built(build: Build) -> None:
     built = build(Chunks.dense, [1.0, 2.0, 3.0])
 
@@ -343,6 +352,16 @@ def test_a_weight_that_is_not_finite_is_rejected_naming_its_id(
         ValueError, match=re.escape(f"Sparse[5] is {wrong!r}; expected a finite number")
     ):
         build(Chunks.sparse, {1: 1.0, 5: wrong})
+
+
+@pytest.mark.parametrize("build", SPARSE_BUILDS)
+def test_a_dense_embedders_row_is_rejected_naming_what_was_expected(
+    build: SparseBuild,
+) -> None:
+    with pytest.raises(
+        TypeError, match="must be a mapping of ids to weights, got a list"
+    ):
+        build(Chunks.sparse, [0.5, 1.0])  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("build", SPARSE_BUILDS)

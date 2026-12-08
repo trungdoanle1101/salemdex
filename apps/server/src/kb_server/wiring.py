@@ -47,6 +47,7 @@ from salemdex_retrieval.embedders import DenseEmbedder, bind
 from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.errors import ModelLoadError, SchemaMismatchError
 from salemdex_retrieval.index import Index
+from salemdex_retrieval.index.embedding import EmbeddingIndex
 from salemdex_retrieval.rerankers import Reranker
 
 if TYPE_CHECKING:
@@ -177,10 +178,11 @@ def build_search_service(
 class ToolSetupError(Exception):
     """The worker's or the API's tools can't be built.
 
-    A setting is missing or wrong, a model can't be loaded, or Qdrant can't be reached
-    or holds a collection that doesn't fit the schema. The message says which step failed, followed by the underlying reason. It names a
-    KB_* variable only where this module checks that variable itself, so the name can't
-    go stale when a library starts failing for another reason.
+    A setting is missing or wrong, a model can't be loaded or gives rows that don't
+    fit its vector, or Qdrant can't be reached or holds a collection that doesn't fit
+    the schema. The message says which step failed, followed by the underlying reason.
+    It names a KB_* variable only where this module checks that variable itself, so
+    the name can't go stale when a library starts failing for another reason.
     """
 
 
@@ -189,8 +191,9 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
     """Yield the worker's tools, closing the Qdrant client however the worker stops.
 
     Built in this order: the embedder and its identity, the profile chooser (chunks
-    sized in words), then the index of `KbChunks`, whose payload indexes
-    `QdrantIndex.open` creates from the schema.
+    sized in words), the index of `KbChunks`, whose payload indexes `QdrantIndex.open`
+    creates from the schema, then the embedding index pairing the two, which probes
+    the embedder once.
 
     Args:
         services: What every process builds; only its settings and file store are used.
@@ -199,8 +202,9 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
         The profile chooser, the index tools and the file store.
 
     Raises:
-        ToolSetupError: A setting is missing or wrong, the model can't be loaded, or
-            Qdrant can't be reached or holds a collection that doesn't fit the schema.
+        ToolSetupError: A setting is missing or wrong, the model can't be loaded or
+            gives rows that don't fit `KbChunks.dense`, or Qdrant can't be reached or
+            holds a collection that doesn't fit the schema.
     """
     settings = services.settings
     profile_chooser = _build_profile_chooser(settings)
@@ -208,12 +212,12 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
     qdrant_client = _open_qdrant_client(settings)
     try:
         index = _open_index(settings, client=qdrant_client)
+        chunk_index = _build_chunk_index(index, embedder=embedder, settings=settings)
         yield JobTools(
             profile_chooser=profile_chooser,
             index_tools=IndexTools(
-                binding=bind(KbChunks.dense, embedder=embedder),
+                chunk_index=chunk_index,
                 embedder_identity=embedder_identity,
-                index=index,
                 index_label=f"qdrant:{settings.qdrant_collection}",
             ),
             file_store=services.files,
@@ -441,4 +445,22 @@ def _open_index(settings: Settings, *, client: "QdrantClient") -> Index:
     except SchemaMismatchError as error:
         raise ToolSetupError(
             f"can't open the Qdrant collection {settings.qdrant_collection}: {error}"
+        ) from error
+
+
+def _build_chunk_index(
+    index: Index, *, embedder: DenseEmbedder, settings: Settings
+) -> EmbeddingIndex:
+    """Return `index` paired with `embedder` for `KbChunks.dense`, probed once.
+
+    Raises:
+        ToolSetupError: The embedder's rows don't fit `KbChunks.dense`.
+    """
+    # SchemaMismatchError isn't caught: the mapping is written here, so a vector
+    # missing from it is a bug, shown with its traceback
+    try:
+        return EmbeddingIndex(index=index, embedders={KbChunks.dense: embedder})
+    except (ValueError, TypeError) as error:
+        raise ToolSetupError(
+            f"the embedder {settings.embedder_spec} doesn't fit KbChunks.dense: {error}"
         ) from error

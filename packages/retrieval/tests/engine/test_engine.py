@@ -274,8 +274,10 @@ def test_an_engine_exposes_none_of_what_it_registered() -> None:
     # Indexes are reached only through a prepared statement, which adds the filter
     engine = build_engine(scripted())
 
-    for name in ["validity", "indexes", "rerankers"]:
-        assert not hasattr(engine, name), name
+    # On the instance: a defaulted InitVar leaves its empty default on the class,
+    # which holds nothing registered
+    for name in ["validity", "indexes", "rerankers", "query_rewriters"]:
+        assert name not in vars(engine), name
 
 
 # Preparing a statement

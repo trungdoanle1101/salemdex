@@ -160,13 +160,19 @@ def worker(make_worker: MakeWorker) -> Worker:
 
 
 class UnreachableEmbedder(RecordingEmbedder):
-    """Fails every embedding with the error's message given, like a model server that's down."""
+    """Fails every embedding after the startup probe with the error's message given,
+    like a model server that went down once the worker had started.
+    """
 
     def __init__(self, message: str = "model server unreachable") -> None:
         super().__init__()
         self._message = message
+        self._probed = False
 
     def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
+        if not self._probed:
+            self._probed = True
+            return super().embed_passages(texts)
         raise ConnectionError(self._message)
 
 

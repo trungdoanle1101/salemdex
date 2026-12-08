@@ -89,7 +89,8 @@ class Dense(Vector):
             The value, holding the numbers as a tuple of `float`.
 
         Raises:
-            TypeError: A number isn't a real number (a `str` or a `bool`, say).
+            TypeError: `numbers` is a mapping, or a number isn't a real number (a
+                `str` or a `bool`, say).
             ValueError: There aren't exactly `size` numbers, or one isn't finite.
         """
         return DenseValue(vector=self, numbers=self._check(numbers))
@@ -105,7 +106,8 @@ class Dense(Vector):
             The query, holding the numbers as a tuple of `float`.
 
         Raises:
-            TypeError: A number isn't a real number (a `str` or a `bool`, say).
+            TypeError: `numbers` is a mapping, or a number isn't a real number (a
+                `str` or a `bool`, say).
             ValueError: There aren't exactly `size` numbers, or one isn't finite.
         """
         return DenseQuery(vector=self, numbers=self._check(numbers))
@@ -114,9 +116,15 @@ class Dense(Vector):
         """Return `values` as a tuple of `float`, checked against the vector.
 
         Raises:
-            TypeError: A number isn't a real number.
+            TypeError: `values` is a mapping, or a number isn't a real number.
             ValueError: There aren't exactly `size` numbers, or one isn't finite.
         """
+        # A mapping is iterable too, over its ids: a sparse embedder's row of the
+        # right length would pass as numbers
+        if isinstance(values, Mapping):
+            raise TypeError(
+                "dense values must be numbers in order, got a mapping of ids to weights"
+            )
         values = list(values)
         if len(values) != self.size:
             raise ValueError(
@@ -205,8 +213,8 @@ class Sparse(Vector):
             `float` weights.
 
         Raises:
-            TypeError: An id isn't an integer (a `str` or a `bool`, say), or a weight
-                isn't a real number.
+            TypeError: `weights` isn't a mapping, an id isn't an integer (a `str`
+                or a `bool`, say), or a weight isn't a real number.
             ValueError: An id is outside 0 to 2**32 - 1, or a weight isn't finite.
         """
         return SparseValue(vector=self, weights=MappingProxyType(self._check(weights)))
@@ -223,8 +231,8 @@ class Sparse(Vector):
             `float` weights.
 
         Raises:
-            TypeError: An id isn't an integer (a `str` or a `bool`, say), or a weight
-                isn't a real number.
+            TypeError: `weights` isn't a mapping, an id isn't an integer (a `str`
+                or a `bool`, say), or a weight isn't a real number.
             ValueError: An id is outside 0 to 2**32 - 1, or a weight isn't finite.
         """
         return SparseQuery(vector=self, weights=MappingProxyType(self._check(weights)))
@@ -233,9 +241,15 @@ class Sparse(Vector):
         """Return a copy of `weights` with plain `int` ids and `float` weights, checked.
 
         Raises:
-            TypeError: An id isn't an integer, or a weight isn't a real number.
+            TypeError: `weights` isn't a mapping, an id isn't an integer, or a
+                weight isn't a real number.
             ValueError: An id is outside 0 to 2**32 - 1, or a weight isn't finite.
         """
+        if not isinstance(weights, Mapping):
+            raise TypeError(
+                "sparse weights must be a mapping of ids to weights, "
+                f"got a {type(weights).__name__}"
+            )
         checked: dict[int, float] = {}
         for key, value in weights.items():
             sparse_id = _to_sparse_id(key)

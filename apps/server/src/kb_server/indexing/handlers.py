@@ -28,9 +28,8 @@ from kb_server.indexing.prepared import (
 )
 from kb_server.storage.files import FileStore
 from salemdex_retrieval import Chunk as IndexChunk
-from salemdex_retrieval.embedders import DenseBinding, embed_chunks
 from salemdex_retrieval.filters import and_, not_
-from salemdex_retrieval.index import Index
+from salemdex_retrieval.index.embedding import EmbeddingIndex
 
 logger = logging.getLogger(__name__)
 
@@ -127,20 +126,19 @@ class PrepareResult:
 
 @dataclass(frozen=True, kw_only=True)
 class IndexTools:
-    """What an index job writes with: the model, the index, and the names to record.
+    """What an index job writes with: the index and its model, and the names to record.
 
     Attributes:
-        binding: `KbChunks.dense`, paired with the model that fills it.
+        chunk_index: The index of `KbChunks` the chunks go into, with the model that
+            fills `KbChunks.dense`; it embeds the chunks as they're written.
         embedder_identity: Which model that is, recorded in each version's index
             provenance; the embedder itself doesn't say.
-        index: The index of `KbChunks` the chunks go into.
         index_label: Where that index lives, e.g. "qdrant:kb_chunks", for provenance;
             only the wiring knows it.
     """
 
-    binding: DenseBinding
+    chunk_index: EmbeddingIndex
     embedder_identity: str
-    index: Index
     index_label: str
 
 
@@ -217,13 +215,12 @@ def run_index_job(
     """
     parts = _load_parts(job, store=store)
     chunks = _to_index_chunks(parts.chunks, job=job)
-    embedded = embed_chunks(chunks, bindings=[tools.binding])
-    tools.index.replace(
+    tools.chunk_index.replace(
         where=and_(
             KbChunks.document_id.eq(job.document.id),
             KbChunks.document_version.eq(job.version.version),
         ),
-        with_=embedded,
+        with_=chunks,
     )
     logger.info(
         "document %s v%d indexed: %d chunks",
@@ -234,7 +231,7 @@ def run_index_job(
     return IndexResult(embedder=tools.embedder_identity, index=tools.index_label)
 
 
-def remove_other_versions(job: ClaimedJob, *, index: Index) -> None:
+def remove_other_versions(job: ClaimedJob, *, chunk_index: EmbeddingIndex) -> None:
     """Remove the document's chunks of every version but the job's.
 
     The worker calls it after the commit that makes the job's version the one search
@@ -243,9 +240,9 @@ def remove_other_versions(job: ClaimedJob, *, index: Index) -> None:
 
     Args:
         job: The index job just recorded; its version is the one to keep.
-        index: The index of `KbChunks` holding the document's chunks.
+        chunk_index: The index of `KbChunks` holding the document's chunks.
     """
-    index.delete(
+    chunk_index.delete(
         where=and_(
             KbChunks.document_id.eq(job.document.id),
             not_(KbChunks.document_version.eq(job.version.version)),
@@ -253,20 +250,22 @@ def remove_other_versions(job: ClaimedJob, *, index: Index) -> None:
     )
 
 
-def run_delete_job(job: ClaimedJob, *, index: Index, store: FileStore) -> DeleteResult:
+def run_delete_job(
+    job: ClaimedJob, *, chunk_index: EmbeddingIndex, store: FileStore
+) -> DeleteResult:
     """Remove the document's chunks from the index, then its prepared output.
 
     Safe to repeat: deleting what's already gone does nothing.
 
     Args:
         job: The claimed delete job.
-        index: The index of `KbChunks` holding the document's chunks.
+        chunk_index: The index of `KbChunks` holding the document's chunks.
         store: Where the document's prepared output is.
 
     Returns:
         How many prepared files were deleted.
     """
-    index.delete(where=KbChunks.document_id.eq(job.document.id))
+    chunk_index.delete(where=KbChunks.document_id.eq(job.document.id))
     files_deleted = delete_prepared(store, job.document.id)
     logger.info(
         "document %s removed from the index, %d prepared files deleted",

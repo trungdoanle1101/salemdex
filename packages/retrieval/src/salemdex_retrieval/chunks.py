@@ -1,12 +1,11 @@
 """The pieces of a source that an index stores and search returns."""
 
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, assert_never, overload
+from typing import Any, assert_never, overload
 
-from salemdex_retrieval.declarations import Declaration
 from salemdex_retrieval.errors import SchemaMismatchError
 from salemdex_retrieval.schema import (
     Field,
@@ -16,6 +15,7 @@ from salemdex_retrieval.schema import (
     One,
     OneValue,
     Schema,
+    describe_mismatch,
 )
 from salemdex_retrieval.vectors import Vector, VectorValue
 
@@ -136,9 +136,13 @@ class Chunk:
             SchemaMismatchError: The chunk holds fields `schema` doesn't have, or lacks
                 some it has. One error names the chunk id and every such field.
         """
-        problems = _field_problems(self, schema)
-        if problems:
-            raise SchemaMismatchError(f"chunk {self.id}: {'; '.join(problems)}")
+        field_problems = describe_mismatch(
+            list(self.field_values),
+            schema=schema,
+            kind="field",
+        )
+        if field_problems:
+            raise SchemaMismatchError(f"chunk {self.id}: {'; '.join(field_problems)}")
 
 
 @dataclass(frozen=True, kw_only=True, init=False)
@@ -196,10 +200,14 @@ class EmbeddedChunk:
                 have, or lacks some it has. One error names the chunk id and every
                 such field and vector.
         """
-        field_problems = _field_problems(self.chunk, schema)
+        field_problems = describe_mismatch(
+            list(self.chunk.field_values),
+            schema=schema,
+            kind="field",
+        )
 
-        vector_problems = _problems(
-            list(self.vector_values), schema.vectors(), schema=schema, kind="vector"
+        vector_problems = describe_mismatch(
+            list(self.vector_values), schema=schema, kind="vector"
         )
         problems = [*field_problems, *vector_problems]
         if problems:
@@ -224,53 +232,3 @@ class Hit:
 
     chunk: Chunk
     score: float
-
-
-def _field_problems(chunk: Chunk, schema: type[Schema]) -> list[str]:
-    """Return what's wrong with the chunk's fields for `schema`; none when they fit."""
-    return _problems(
-        list(chunk.field_values),
-        schema.fields(),
-        schema=schema,
-        kind="field",
-    )
-
-
-def _problems(
-    given: Collection[Declaration],
-    declared: Mapping[str, Declaration],
-    *,
-    schema: type[Schema],
-    kind: Literal["field", "vector"],
-) -> list[str]:
-    """Return how `given` differs from `declared`: the extra ones, then the missing.
-
-    Declarations are compared as objects. Each problem is labelled by `kind`
-    ("fields missing: …"); there are none when the two match.
-    """
-    extra = [d for d in given if declared.get(d.name) is not d]
-    missing = [d for d in declared.values() if d not in given]
-
-    if not extra and not missing:
-        return []
-
-    problems: list[str] = []
-    if extra:
-        problems.append(
-            f"{kind}s not in {schema.__name__}: {_describe_extra(extra, declared, kind)}"
-        )
-    if missing:
-        problems.append(f"{kind}s missing: {', '.join(d.name for d in missing)}")
-    return problems
-
-
-def _describe_extra(
-    extra: list[Declaration],
-    declared: Mapping[str, Declaration],
-    kind: Literal["field", "vector"],
-) -> str:
-    """Return the extra declarations' names, marking any named like a declared one."""
-    return ", ".join(
-        f"{d.name} (another schema's {kind})" if d.name in declared else d.name
-        for d in extra
-    )

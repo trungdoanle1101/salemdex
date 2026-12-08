@@ -234,7 +234,9 @@ class Worker:
         The job is already recorded, and validity hides those chunks anyway.
         """
         try:
-            remove_other_versions(claimed, index=self._tools.index_tools.index)
+            remove_other_versions(
+                claimed, chunk_index=self._tools.index_tools.chunk_index
+            )
         # the Index protocol names no errors, and Qdrant's are the backend's own; whatever
         # it raises, the job is done and must stay done
         except Exception as error:  # noqa: BLE001
@@ -338,7 +340,9 @@ def _run_handler(
             raise PermanentJobError("sync_attributes not yet supported")
         case "delete":
             return run_delete_job(
-                claimed, index=tools.index_tools.index, store=tools.file_store
+                claimed,
+                chunk_index=tools.index_tools.chunk_index,
+                store=tools.file_store,
             )
         case _:
             assert_never(claimed.job.kind)

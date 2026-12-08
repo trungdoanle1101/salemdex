@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Protocol, assert_never, cast, overload
 
 from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
-from salemdex_retrieval.vectors import Dense, Sparse, Vector, VectorValue
+from salemdex_retrieval.vectors import Dense, Sparse, Vector, VectorQuery, VectorValue
 
 
 class DenseEmbedder(Protocol):
@@ -230,7 +230,7 @@ def embed_chunks(
         return []
 
     texts = [chunk.embedded_text for chunk in chunks]
-    values_by_binding = [_embed_passages(texts, binding) for binding in bindings]
+    values_by_binding = [embed_passages(texts, binding) for binding in bindings]
 
     return [
         EmbeddedChunk(
@@ -241,7 +241,44 @@ def embed_chunks(
     ]
 
 
-def _embed_passages(texts: Sequence[str], binding: VectorBinding) -> list[VectorValue]:
+def embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
+    """Return the vector query searching `binding`'s vector for `query`.
+
+    Raises:
+        ValueError: The embedder returned other than one row, or the row doesn't fit
+            the vector.
+        TypeError: A number or weight isn't a real number, or a sparse id isn't an
+            integer.
+    """
+    match binding:
+        # One name per kind: mypy gives a variable one type in the whole function
+        case DenseBinding(vector=vector, embedder=embedder):
+            numbers = embedder.embed_queries([query])
+            _check_one_row(numbers, vector=vector)
+            return vector.query(numbers[0])
+        case SparseBinding(vector=vector, embedder=embedder):
+            weights = embedder.embed_queries([query])
+            _check_one_row(weights, vector=vector)
+            return vector.query(weights[0])
+        case _:
+            assert_never(binding)
+
+
+def _check_one_row(rows: Sized, *, vector: Vector) -> None:
+    """Check the embedder for `vector` returned exactly one row for the query.
+
+    Raises:
+        ValueError: It returned none or several; the message names the vector, to find
+            the embedder among several.
+    """
+    if len(rows) != 1:
+        raise ValueError(
+            f"the embedder for vector {vector.name!r} "
+            f"returned {len(rows)} rows for one query"
+        )
+
+
+def embed_passages(texts: Sequence[str], binding: VectorBinding) -> list[VectorValue]:
     """Return the values `binding`'s embedder gives `texts`, checked by its vector.
 
     Raises:
