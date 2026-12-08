@@ -153,7 +153,7 @@ class Engine:
 
     validity: InitVar[Validity]
     indexes: InitVar[Mapping[str, SearchableIndex]]
-    rerankers: InitVar[Mapping[str, Reranker]]
+    rerankers: InitVar[Mapping[str, Reranker]] = MappingProxyType({})
     query_rewriters: InitVar[Mapping[str, QueryRewriter]] = MappingProxyType({})
     rewrite_timeout_seconds: InitVar[float] = 120.0
     max_concurrent_rewrites: InitVar[int] = 8
