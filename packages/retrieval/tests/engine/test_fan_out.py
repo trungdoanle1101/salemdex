@@ -2,7 +2,8 @@
 query into, labels each run's trail with its decomposed query, and falls back to the
 query as asked when the decomposition fails."""
 
-from collections.abc import Iterator
+import threading
+from collections.abc import Iterator, Sequence
 
 import pytest
 
@@ -40,7 +41,12 @@ from tests.engine.test_rewrites import (
     ScriptedRewriter,
     rewriting_engine,
 )
-from tests.engine.test_rewrites_at_once import DEADLINE_SECONDS, HangingRewriter
+from tests.engine.test_rewrites_at_once import (
+    DEADLINE_SECONDS,
+    WAIT_SECONDS,
+    BarrierRewriter,
+    HangingRewriter,
+)
 
 FIRST = "thủ tục cấp lại giấy phép kinh doanh"
 SECOND = "lệ phí cấp lại giấy phép kinh doanh"
@@ -59,6 +65,15 @@ def decomposer(
 ) -> ScriptedRewriter:
     """Return a rewriter splitting any query into `texts`."""
     return ScriptedRewriter(texts, max_queries=max_queries)
+
+
+class EchoRewriter:
+    """A rewriter giving one text naming the query it read."""
+
+    max_queries = 5
+
+    def rewrite(self, query: str) -> Sequence[str]:
+        return [f"{query} (hyde)"]
 
 
 def found_labels(result: SearchResult) -> set[QueryLabel]:
@@ -231,7 +246,8 @@ def test_a_rewrite_under_a_fan_out_reads_each_decomposed_query_and_names_it() ->
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert hyde.queries == [FIRST, SECOND]
+    # The rewrites run at once, on threads, so they may start in either order
+    assert sorted(hyde.queries) == sorted([FIRST, SECOND])
     for position, decomposed in enumerate(result.decomposed_queries):
         assert found_labels(decomposed.result) == {
             Rewritten(
@@ -300,6 +316,38 @@ def test_a_decomposed_querys_failed_rewrite_stays_on_its_own_result() -> None:
     assert result.decomposition_failure is None
     for decomposed in result.decomposed_queries:
         assert decomposed.result.failed_rewrites == {"hyde": "error"}
+
+
+def test_every_decomposed_querys_rewrites_run_at_once() -> None:
+    # Run one after another, the first rewrite would wait alone until the barrier
+    # breaks
+    barrier = threading.Barrier(2, timeout=WAIT_SECONDS)
+    engine = rewriting_engine(
+        query_rewriters={
+            "subquestions": decomposer(),
+            "hyde": BarrierRewriter(barrier, [HYDE_TEXT]),
+        }
+    )
+    statement = fan_out(HYDE_BRANCH.take(), query_decomposed_by="subquestions")
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    for decomposed in result.decomposed_queries:
+        assert decomposed.result.rewrites == {"hyde": (HYDE_TEXT,)}
+
+
+def test_each_decomposed_query_holds_the_rewrites_of_its_own_text() -> None:
+    engine = rewriting_engine(
+        query_rewriters={"subquestions": decomposer(), "hyde": EchoRewriter()}
+    )
+    statement = fan_out(HYDE_BRANCH.take(), query_decomposed_by="subquestions")
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    assert [d.result.rewrites for d in result.decomposed_queries] == [
+        {"hyde": (f"{FIRST} (hyde)",)},
+        {"hyde": (f"{SECOND} (hyde)",)},
+    ]
 
 
 def test_the_decomposers_texts_are_cut_to_its_max_queries() -> None:
@@ -375,6 +423,27 @@ def test_a_decomposition_past_the_deadline_fails_as_late(
 
     assert result.decomposition_failure == "late"
     assert queries(result) == [QUERY]
+
+
+def test_a_late_decomposition_leaves_no_time_for_the_rewrites_after_it(
+    hanging: HangingRewriter,
+) -> None:
+    hyde = ScriptedRewriter()
+    engine = rewriting_engine(
+        query_rewriters={"subquestions": hanging, "hyde": hyde},
+        rewrite_timeout_seconds=DEADLINE_SECONDS,
+    )
+    per_query = union(ASKED_BRANCH, HYDE_BRANCH).merge(Rrf()).take()
+    statement = fan_out(per_query, query_decomposed_by="subquestions")
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    # The two waits share one deadline: the decomposition used all of it
+    assert result.decomposition_failure == "late"
+    assert hyde.queries == []
+    [only] = result.decomposed_queries
+    assert only.result.failed_rewrites == {"hyde": "late"}
+    assert found_labels(only.result) == {AsAsked()}
 
 
 def test_a_decomposition_finding_every_slot_taken_is_refused(

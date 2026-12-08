@@ -47,7 +47,8 @@ class OpenAICompatibleLlm:
         with OpenAICompatibleLlm(
             model="qwen3:4b-instruct",
             base_url="http://localhost:11434/v1",
-            timeout_seconds=25.0,
+            # A little under the engine's rewrite_timeout_seconds, 120 by default
+            timeout_seconds=110.0,
         ) as llm:
             hyde = LlmQueryRewriter(
                 llm=llm, system_prompt=HYDE_PROMPT, max_output_tokens=300

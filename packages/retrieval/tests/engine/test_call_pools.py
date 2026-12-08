@@ -1,4 +1,5 @@
-"""`CallPool`: calls run at once, one deadline, refusing calls when every slot is taken.
+"""`CallPool` and `Deadline`: calls run at once until a deadline, which several waits
+may share, refusing calls when every slot is taken.
 
 Calls that must stay running block on a `threading.Event` the test releases, so no
 test depends on how long a sleep takes; the timings checked are bounds far from the
@@ -14,6 +15,7 @@ import pytest
 
 from salemdex_retrieval.engine.call_pools import (
     CallPool,
+    Deadline,
     Done,
     Late,
     Raised,
@@ -54,13 +56,9 @@ def pools() -> Iterator[Callable[..., CallPool]]:
     """Build pools that are closed when the test ends."""
     built: list[CallPool] = []
 
-    def build(
-        *, max_concurrent_calls: int = 4, timeout_seconds: float = DEADLINE_SECONDS
-    ) -> CallPool:
+    def build(*, max_concurrent_calls: int = 4) -> CallPool:
         pool = CallPool(
-            max_concurrent_calls=max_concurrent_calls,
-            timeout_seconds=timeout_seconds,
-            thread_name_prefix="test-pool",
+            max_concurrent_calls=max_concurrent_calls, thread_name_prefix="test-pool"
         )
         built.append(pool)
         return pool
@@ -68,6 +66,16 @@ def pools() -> Iterator[Callable[..., CallPool]]:
     yield build
     for pool in built:
         pool.close()
+
+
+def soon(seconds: float = DEADLINE_SECONDS) -> Deadline:
+    """Return the deadline `seconds` from now."""
+    return Deadline.after(seconds)
+
+
+def passed() -> Deadline:
+    """Return a deadline that passed a second ago."""
+    return Deadline(monotonic_at=time.monotonic() - 1.0)
 
 
 def fails(error: Exception) -> Callable[[], object]:
@@ -93,7 +101,7 @@ def wait_until(condition: Callable[[], bool], *, seconds: float = 2.0) -> None:
 def test_a_call_that_returns_by_the_deadline_is_done(
     pools: Callable[..., CallPool],
 ) -> None:
-    outcomes = pools().run_all({"clarify": lambda: "rõ hơn"})
+    outcomes = pools().run_all({"clarify": lambda: "rõ hơn"}, deadline=soon())
 
     assert outcomes == {"clarify": Done(value="rõ hơn")}
 
@@ -103,7 +111,7 @@ def test_a_call_that_raises_is_reported_not_raised(
 ) -> None:
     error = KeyError("bug")
 
-    outcomes = pools().run_all({"hyde": fails(error)})
+    outcomes = pools().run_all({"hyde": fails(error)}, deadline=soon())
 
     assert outcomes == {"hyde": Raised(error=error)}
 
@@ -113,7 +121,7 @@ def test_a_call_past_the_deadline_is_late_and_the_pool_stops_waiting_for_it(
 ) -> None:
     started = time.monotonic()
 
-    outcomes = pools().run_all({"hyde": Hanging(release)})
+    outcomes = pools().run_all({"hyde": Hanging(release)}, deadline=soon())
 
     assert outcomes == {"hyde": Late()}
     assert time.monotonic() - started < DEADLINE_SECONDS + 0.5
@@ -123,11 +131,11 @@ def test_something_that_isnt_an_exception_passes_through(
     pools: Callable[..., CallPool],
 ) -> None:
     with pytest.raises(Bug):
-        pools().run_all({"hyde": fails(Bug())})  # type: ignore[arg-type]
+        pools().run_all({"hyde": fails(Bug())}, deadline=soon())  # type: ignore[arg-type]
 
 
 def test_no_calls_give_no_outcomes(pools: Callable[..., CallPool]) -> None:
-    assert pools().run_all({}) == {}
+    assert pools().run_all({}, deadline=soon()) == {}
 
 
 def test_outcomes_come_back_in_the_order_of_the_calls(
@@ -141,7 +149,8 @@ def test_outcomes_come_back_in_the_order_of_the_calls(
             "second": Hanging(release),
             "refused": lambda: "never runs",
             "fourth": lambda: "never runs either",
-        }
+        },
+        deadline=soon(),
     )
 
     assert list(outcomes) == ["first", "second", "refused", "fourth"]
@@ -158,7 +167,7 @@ def test_calls_run_at_the_same_time(pools: Callable[..., CallPool]) -> None:
         both_started.wait()
         return "met"
 
-    outcomes = pools().run_all({"hyde": meet, "clarify": meet})
+    outcomes = pools().run_all({"hyde": meet, "clarify": meet}, deadline=soon())
 
     assert outcomes == {"hyde": Done(value="met"), "clarify": Done(value="met")}
 
@@ -166,22 +175,49 @@ def test_calls_run_at_the_same_time(pools: Callable[..., CallPool]) -> None:
 def test_several_late_calls_share_one_deadline(
     pools: Callable[..., CallPool], release: threading.Event
 ) -> None:
-    pool = pools(timeout_seconds=0.5)
     started = time.monotonic()
 
-    outcomes = pool.run_all({"hyde": Hanging(release), "clarify": Hanging(release)})
+    outcomes = pools().run_all(
+        {"hyde": Hanging(release), "clarify": Hanging(release)}, deadline=soon(0.5)
+    )
 
     # Waiting for each in turn would take a deadline per call: 1.0s
     assert time.monotonic() - started < 0.9
     assert outcomes == {"hyde": Late(), "clarify": Late()}
 
 
-def test_a_timeout_given_as_an_int_is_taken_in_seconds(
-    pools: Callable[..., CallPool],
+def test_waits_sharing_a_deadline_end_by_it_together(
+    pools: Callable[..., CallPool], release: threading.Event
 ) -> None:
-    outcomes = pools(timeout_seconds=1).run_all({"clarify": lambda: "ok"})
+    pool = pools()
+    deadline = soon(0.5)
+    started = time.monotonic()
 
-    assert outcomes == {"clarify": Done(value="ok")}
+    first = pool.run_all({"hyde": Hanging(release)}, deadline=deadline)
+    second = pool.run_all({"clarify": Hanging(release)}, deadline=deadline)
+
+    # A deadline for each wait would take 1.0s
+    assert time.monotonic() - started < 0.9
+    assert first == {"hyde": Late()}
+    assert second == {"clarify": Late()}
+
+
+def test_once_the_deadline_has_passed_nothing_starts_and_every_call_is_late(
+    pools: Callable[..., CallPool], release: threading.Event
+) -> None:
+    pool = pools(max_concurrent_calls=1)
+    never_started = Hanging(release)
+
+    outcomes = pool.run_all(
+        {"hyde": never_started, "clarify": lambda: "ok"}, deadline=passed()
+    )
+
+    assert outcomes == {"hyde": Late(), "clarify": Late()}
+    assert not never_started.started.is_set()
+    # Nothing started, so the only slot is still free
+    assert pool.run_all({"clarify": lambda: "ok"}, deadline=soon()) == {
+        "clarify": Done(value="ok")
+    }
 
 
 # Slots
@@ -193,7 +229,9 @@ def test_a_call_beyond_the_free_slots_is_refused_without_starting(
     pool = pools(max_concurrent_calls=1)
     refused = Hanging(release)
 
-    outcomes = pool.run_all({"hyde": Hanging(release), "clarify": refused})
+    outcomes = pool.run_all(
+        {"hyde": Hanging(release), "clarify": refused}, deadline=soon()
+    )
 
     assert outcomes == {"hyde": Late(), "clarify": Refused()}
     assert not refused.started.is_set()
@@ -203,20 +241,29 @@ def test_a_late_call_holds_its_slot_until_it_ends(
     pools: Callable[..., CallPool], release: threading.Event
 ) -> None:
     pool = pools(max_concurrent_calls=1)
-    pool.run_all({"hyde": Hanging(release)})
+    pool.run_all({"hyde": Hanging(release)}, deadline=soon())
 
     # The late call still runs: the next search is refused at once
-    assert pool.run_all({"clarify": lambda: "ok"}) == {"clarify": Refused()}
+    assert pool.run_all({"clarify": lambda: "ok"}, deadline=soon()) == {
+        "clarify": Refused()
+    }
 
     release.set()
-    wait_until(lambda: pool.run_all({"clarify": lambda: "ok"})["clarify"] != Refused())
+    wait_until(
+        lambda: (
+            pool.run_all({"clarify": lambda: "ok"}, deadline=soon())["clarify"]
+            != Refused()
+        )
+    )
 
 
 def test_a_call_that_raised_frees_its_slot(pools: Callable[..., CallPool]) -> None:
     pool = pools(max_concurrent_calls=1)
-    pool.run_all({"hyde": fails(KeyError("bug"))})
+    pool.run_all({"hyde": fails(KeyError("bug"))}, deadline=soon())
 
-    assert pool.run_all({"clarify": lambda: "ok"}) == {"clarify": Done(value="ok")}
+    assert pool.run_all({"clarify": lambda: "ok"}, deadline=soon()) == {
+        "clarify": Done(value="ok")
+    }
 
 
 def test_slots_are_shared_by_every_caller(
@@ -225,13 +272,14 @@ def test_slots_are_shared_by_every_caller(
     pool = pools(max_concurrent_calls=2)
     hyde, clarify = Hanging(release), Hanging(release)
     other_search = threading.Thread(
-        target=pool.run_all, kwargs={"calls": {"hyde": hyde, "clarify": clarify}}
+        target=pool.run_all,
+        kwargs={"calls": {"hyde": hyde, "clarify": clarify}, "deadline": soon()},
     )
     other_search.start()
     # Both running: both slots taken
     wait_until(lambda: hyde.started.is_set() and clarify.started.is_set())
 
-    outcomes = pool.run_all({"rewordings": lambda: ["một", "hai"]})
+    outcomes = pool.run_all({"rewordings": lambda: ["một", "hai"]}, deadline=soon())
 
     assert outcomes == {"rewordings": Refused()}
     release.set()
@@ -256,7 +304,7 @@ def test_close_returns_without_waiting_for_a_running_call(
 ) -> None:
     pool = pools()
     hanging = Hanging(release)
-    pool.run_all({"hyde": hanging})
+    pool.run_all({"hyde": hanging}, deadline=soon())
     started = time.monotonic()
 
     pool.close()
@@ -275,7 +323,23 @@ def test_a_closed_pool_refuses_to_run_and_keeps_every_slot(
     for _ in range(2):
         # The same error the second time: the first refusal didn't keep the slot
         with pytest.raises(RuntimeError, match="closed"):
-            pool.run_all({"clarify": lambda: "ok"})
+            pool.run_all({"clarify": lambda: "ok"}, deadline=soon())
+
+
+# Deadlines
+
+
+def test_a_deadline_has_its_seconds_left_until_it_passes() -> None:
+    deadline = Deadline.after(60.0)
+
+    assert 59.0 < deadline.seconds_left() <= 60.0
+    assert not deadline.has_passed()
+    assert passed().has_passed()
+    assert passed().seconds_left() < 0
+
+
+def test_a_deadline_given_in_whole_seconds_is_taken_in_seconds() -> None:
+    assert 0.0 < Deadline.after(1).seconds_left() <= 1.0
 
 
 # Settings
@@ -284,11 +348,11 @@ def test_a_closed_pool_refuses_to_run_and_keeps_every_slot(
 @pytest.mark.parametrize("count", [0, -1, True, 2.0])
 def test_a_count_of_calls_that_isnt_a_positive_int_is_refused(count: object) -> None:
     with pytest.raises(ValueError, match="max_concurrent_calls"):
-        CallPool(max_concurrent_calls=count, timeout_seconds=1.0)  # type: ignore[arg-type]
+        CallPool(max_concurrent_calls=count)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
-    ("timeout", "error"),
+    ("seconds", "error"),
     [
         pytest.param(0.0, ValueError, id="zero"),
         pytest.param(-1.0, ValueError, id="negative"),
@@ -298,8 +362,8 @@ def test_a_count_of_calls_that_isnt_a_positive_int_is_refused(count: object) -> 
         pytest.param(True, TypeError, id="a bool"),
     ],
 )
-def test_a_timeout_that_isnt_a_positive_number_is_refused(
-    timeout: object, error: type[Exception]
+def test_a_deadline_that_isnt_a_positive_number_of_seconds_away_is_refused(
+    seconds: object, error: type[Exception]
 ) -> None:
-    with pytest.raises(error, match="timeout_seconds"):
-        CallPool(max_concurrent_calls=1, timeout_seconds=timeout)  # type: ignore[arg-type]
+    with pytest.raises(error, match="seconds"):
+        Deadline.after(seconds)  # type: ignore[arg-type]

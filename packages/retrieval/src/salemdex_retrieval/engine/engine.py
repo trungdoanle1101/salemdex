@@ -36,7 +36,7 @@ stops (`close`, or a `with` block).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType, TracebackType
@@ -50,6 +50,7 @@ from salemdex_retrieval.checks import (
 )
 from salemdex_retrieval.engine.call_pools import (
     CallPool,
+    Deadline,
 )
 from salemdex_retrieval.engine.ranking import fuse, rerank
 from salemdex_retrieval.engine.results import (
@@ -63,7 +64,7 @@ from salemdex_retrieval.engine.results import (
     SearchResult,
 )
 from salemdex_retrieval.engine.retrieves import QueryText, retrieve
-from salemdex_retrieval.engine.rewrites import Rewrites, rewrite, rewriters_used
+from salemdex_retrieval.engine.rewrites import Rewrites, rewrite_each, rewriters_used
 from salemdex_retrieval.engine.sources import (
     LookupScan,
     SearchableIndex,
@@ -117,7 +118,6 @@ class Engine:
             },
             rerankers={"bge": reranker},
             query_rewriters={"hyde": hyde},
-            rewrite_timeout_seconds=2.0,
         ) as engine:
             prepared = engine.prepare(statement)
             ...
@@ -134,27 +134,35 @@ class Engine:
             texts kept from it, so a `with_multi_query` searches each scan at most
             that many times.
         rewrite_timeout_seconds: How long a search waits for its rewrites, all
-            together; 30 by default. A rewrite past it fails as `"late"` and keeps
-            running until it ends, since a thread can't be stopped: a rewriter should
-            bound its own work near this, e.g. with an HTTP timeout.
+            together; 120 by default, generous so a local model answering one call
+            at a time still finishes a fan-out's rewrites: a deployment sets it from
+            the rewrites' measured latency. A rewrite past it fails as `"late"` and
+            keeps running until it ends, since a thread can't be stopped: a rewriter
+            should bound its own work near this, e.g. with an HTTP timeout. A fan-out's
+            decomposition and its decomposed queries' rewrites share it: the
+            rewrites get what the decomposition left, so a fan-out waits no longer
+            than a search without one.
         max_concurrent_rewrites: The most rewrites running at once, across every
             search; 8 by default. A rewrite finding none free fails as `"refused"`
             instead of waiting, so a slow model makes answers worse, never the
             search slower. Allow for the rewriters a statement names times the
-            searches run at once, or rewrites are refused under ordinary load.
+            searches run at once, or rewrites are refused under ordinary load. A
+            fan-out's rewrites run together, for every decomposed query: up to its
+            decomposer's `max_queries` times the rewriters its statement names.
     """
 
     validity: InitVar[Validity]
     indexes: InitVar[Mapping[str, SearchableIndex]]
     rerankers: InitVar[Mapping[str, Reranker]]
     query_rewriters: InitVar[Mapping[str, QueryRewriter]] = MappingProxyType({})
-    rewrite_timeout_seconds: InitVar[float] = 30.0
+    rewrite_timeout_seconds: InitVar[float] = 120.0
     max_concurrent_rewrites: InitVar[int] = 8
 
     _validity: Validity = field(init=False, repr=False)
     _indexes: Mapping[str, SearchableIndex] = field(init=False, repr=False)
     _rerankers: Mapping[str, Reranker] = field(init=False, repr=False)
     _query_rewriters: Mapping[str, QueryRewriter] = field(init=False, repr=False)
+    _rewrite_timeout_seconds: float = field(init=False, repr=False)
     _rewrite_pool: CallPool = field(init=False, repr=False)
 
     def __post_init__(
@@ -208,13 +216,13 @@ class Engine:
         object.__setattr__(
             self, "_query_rewriters", MappingProxyType(dict(query_rewriters))
         )
+        object.__setattr__(self, "_rewrite_timeout_seconds", rewrite_timeout_seconds)
 
         object.__setattr__(
             self,
             "_rewrite_pool",
             CallPool(
                 max_concurrent_calls=max_concurrent_rewrites,
-                timeout_seconds=rewrite_timeout_seconds,
                 thread_name_prefix="rewrite",
             ),
         )
@@ -305,18 +313,26 @@ class Engine:
         """
         self._rewrite_pool.close()
 
-    def _rewrite(self, query: str, *, rewriters_used: AbstractSet[str]) -> Rewrites:
-        """Run the registered rewriters named in `rewriters_used` on `query` at once.
+    def _rewrite_each(
+        self,
+        queries: Sequence[str],
+        *,
+        rewriters_used: AbstractSet[str],
+        deadline: Deadline,
+    ) -> list[Rewrites]:
+        """Run the registered rewriters named in `rewriters_used` on every query at
+        once, and return one `Rewrites` per query, in the order of `queries`.
 
         Raises:
-            TypeError: A rewriter broke its contract (see `rewrites.rewrite`).
+            TypeError: A rewriter broke its contract (see `rewrites.rewrite_each`).
             RuntimeError: The engine is closed.
             Exception: A rewriter raised something other than `RewriteError`.
         """
-        return rewrite(
-            query,
+        return rewrite_each(
+            queries,
             rewriters={name: self._query_rewriters[name] for name in rewriters_used},
             pool=self._rewrite_pool,
+            deadline=deadline,
         )
 
     def _check_stage(
@@ -400,6 +416,10 @@ class Engine:
             f"registered: {_names(self._query_rewriters)}"
         )
 
+    def _rewrite_deadline(self) -> Deadline:
+        """Return when a search starting now stops waiting for its rewrites."""
+        return Deadline.after(self._rewrite_timeout_seconds)
+
 
 class PreparedStatement:
     """A statement an engine checked, run for any query with `execute`.
@@ -451,8 +471,9 @@ class PreparedStatement:
         `rewrite_timeout_seconds`. Each rewriter's texts are stripped, and empty ones
         and repeats dropped, before the first `max_queries` are kept. A rewrite that
         fails is skipped: past the deadline (`"late"`), finding no free thread
-        (`"refused"`), raising `RewriteError` or leaving no text (`"error"`). The chains searching with its texts find nothing, and the rest of
-        the statement runs, so a statement with a chain on the query as asked never
+        (`"refused"`), raising `RewriteError` or leaving no text (`"error"`). The
+        chains searching with its texts find nothing, and the rest of the statement
+        runs, so a statement with a chain on the query as asked never
         does worse than without the rewrite. A statement whose every chain reads a
         failed rewrite returns no passages, with the rewrite in `failed_rewrites`.
 
@@ -466,8 +487,9 @@ class PreparedStatement:
                 must fit the schema of the statement's index.
 
         Returns:
-            At most `limit` passages (every candidate kept, for None), best first, each with its window chunks and
-            trail, and the same chunks arranged into stretches for reading.
+            At most `limit` passages (every candidate kept, for None), best first,
+            each with its window chunks and trail, and the same chunks arranged into
+            stretches for reading.
 
         Raises:
             TypeError: `query` isn't a `str`, `where` isn't a filter, a score or
@@ -476,25 +498,44 @@ class PreparedStatement:
                 single `str`, something other than a sequence, or a text that isn't
                 a `str`.
             ValueError: `query` is empty or only whitespace, or `limit` isn't
-                None or a positive `int`; or an embedder or a reranker returned the wrong number
-                of rows or scores, or a number that doesn't fit. A rewriter's errors
-                other than `RewriteError` pass through.
+                None or a positive `int`; or an embedder or a reranker returned the
+                wrong number of rows or scores, or a number that doesn't fit. A
+                rewriter's errors other than `RewriteError` pass through.
             SchemaMismatchError: `where` uses a field that isn't in the schema of the
                 statement's index, or a lookup's parsed filter does. An error from a
                 lookup's parser passes through.
             RuntimeError: The statement names a rewriter and the engine is closed.
         """
-        query = to_stripped_str(query, name="query")
-        if limit is not None:
-            check_positive_int(limit, name="limit")
-        self._check_filter(where)
+        query = self._check_inputs(query, limit=limit, where=where)
+        deadline = self._engine._rewrite_deadline()
+        [rewrites] = self._engine._rewrite_each(
+            [query], rewriters_used=self._rewriters_used, deadline=deadline
+        )
         return self._execute(
             query,
             limit=limit,
             where=where,
-            rewritten=self._engine._rewrite(query, rewriters_used=self._rewriters_used),
+            rewritten=rewrites,
             query_label=AS_ASKED,
         )
+
+    def _check_inputs(self, query: str, *, limit: int | None, where: Filter) -> str:
+        """Return `query` stripped, once the run's inputs are checked.
+
+        Raises:
+            TypeError: `query` isn't a `str`, or `where` isn't a filter.
+            ValueError: `query` is empty or only whitespace, or `limit` isn't None or
+                a positive `int`.
+            SchemaMismatchError: `where` uses a field outside the schema of the
+                statement's index.
+        """
+        query = to_stripped_str(query, name="query")
+        if limit is not None:
+            check_positive_int(limit, name="limit")
+        check_is_filter(where, owner="execute")
+        schema = self._engine._indexes[self.statement.index].index.schema
+        check_filter_matches_schema(where, schema=schema)
+        return query
 
     def _execute(
         self,
@@ -673,17 +714,6 @@ class PreparedStatement:
                     assert_never(stage)
         return lists
 
-    def _check_filter(self, where: Filter) -> None:
-        """Check that `where` is a filter fitting the statement's index.
-
-        Raises:
-            TypeError: `where` isn't a filter.
-            SchemaMismatchError: `where` uses a field that isn't in the index's schema.
-        """
-        check_is_filter(where, owner="execute")
-        schema = self._engine._indexes[self.statement.index].index.schema
-        check_filter_matches_schema(where, schema=schema)
-
     @classmethod
     def _create(
         cls,
@@ -744,11 +774,15 @@ class PreparedDecomposedStatement:
         """Decompose `query`, and run the statement once for each decomposed query.
 
         The inputs are checked before any model is called or any index is read. The
-        decomposer runs first, alone; each of its texts, in its order, then runs the
-        wrapped statement as `PreparedStatement.execute` does, rewrites included,
-        with its trail labels naming it (`Decomposed`). A decomposition that fails
-        (`"late"`, `"refused"` or `"error"`, as a rewrite does) runs the statement
-        once on the query as asked, with the failure in `decomposition_failure`.
+        decomposer runs first, alone. Then the wrapped statement's rewrites run for
+        every decomposed query at once, in one wait. Both waits share the engine's
+        `rewrite_timeout_seconds`: the rewrites get what the decomposition left, and
+        none starts once it's gone (`"late"`). Each decomposed query, in the
+        decomposer's order, then runs the wrapped statement's stages as
+        `PreparedStatement.execute` does, with its trail labels naming it
+        (`Decomposed`). A decomposition that fails (`"late"`, `"refused"` or
+        `"error"`, as a rewrite does) runs the statement once on the query as asked,
+        with the failure in `decomposition_failure`.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
@@ -768,48 +802,39 @@ class PreparedDecomposedStatement:
             SchemaMismatchError: As `PreparedStatement.execute`.
             RuntimeError: The engine is closed: the decomposer always runs.
         """
-        query = to_stripped_str(query, name="query")
-        if limit is not None:
-            check_positive_int(limit, name="limit")
         prepared = self._per_query_statement
-        prepared._check_filter(where)
+        query = prepared._check_inputs(query, limit=limit, where=where)
         engine = prepared._engine
         decomposer = self._statement.query_decomposed_by
-        decomposition = engine._rewrite(query, rewriters_used={decomposer})
+        deadline = engine._rewrite_deadline()
+        [decomposition] = engine._rewrite_each(
+            [query], rewriters_used={decomposer}, deadline=deadline
+        )
         if (texts := decomposition.rewrites.get(decomposer)) is not None:
-            rewrites_each = [
-                engine._rewrite(text, rewriters_used=prepared._rewriters_used)
-                for text in texts
+            labeled: list[tuple[str, OriginalQuery]] = [
+                (text, Decomposed(rewriter=decomposer, position=position))
+                for position, text in enumerate(texts)
             ]
-            decomposed_queries = tuple(
-                DecomposedQuery(
-                    query=text,
-                    result=prepared._execute(
-                        text,
-                        limit=limit,
-                        where=where,
-                        rewritten=rewritten,
-                        query_label=Decomposed(rewriter=decomposer, position=position),
-                    ),
-                )
-                for position, (text, rewritten) in enumerate(
-                    zip(texts, rewrites_each, strict=True)
-                )
-            )
         else:
-            rewritten = engine._rewrite(query, rewriters_used=prepared._rewriters_used)
-            decomposed_queries = (
-                DecomposedQuery(
-                    query=query,
-                    result=prepared._execute(
-                        query,
-                        limit=limit,
-                        where=where,
-                        rewritten=rewritten,
-                        query_label=AS_ASKED,
-                    ),
+            labeled = [(query, AS_ASKED)]
+        rewrites_each = engine._rewrite_each(
+            [text for text, _ in labeled],
+            rewriters_used=prepared._rewriters_used,
+            deadline=deadline,
+        )
+        decomposed_queries = tuple(
+            DecomposedQuery(
+                query=text,
+                result=prepared._execute(
+                    text,
+                    limit=limit,
+                    where=where,
+                    rewritten=rewritten,
+                    query_label=label,
                 ),
             )
+            for (text, label), rewritten in zip(labeled, rewrites_each, strict=True)
+        )
 
         return DecomposedSearchResult(
             decomposed_queries=decomposed_queries,

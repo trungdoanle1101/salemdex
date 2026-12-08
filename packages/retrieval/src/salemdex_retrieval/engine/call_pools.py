@@ -7,6 +7,9 @@ decides nothing: each stage maps the outcomes to its own policy, such as falling
 to the query as asked, or failing the search.
 """
 
+from __future__ import annotations
+
+import time
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -63,6 +66,51 @@ class Raised:
     error: Exception
 
 
+@dataclass(frozen=True, kw_only=True)
+class Deadline:
+    """A moment by which waiting for calls stops, on the monotonic clock.
+
+    A moment, not a duration, so several waits can share it: each `run_all` given the
+    same deadline waits only for what's left of it. Read on `time.monotonic()`,
+    which never jumps as the wall clock can, so a clock change can't cut a deadline
+    short or stretch it.
+
+    Example:
+        deadline = Deadline.after(30.0)
+        first = pool.run_all(calls, deadline=deadline)
+        second = pool.run_all(more_calls, deadline=deadline)  # what's left of it
+
+    Attributes:
+        monotonic_at: The moment, as a `time.monotonic()` reading; build one with
+            `after`.
+    """
+
+    monotonic_at: float
+
+    @classmethod
+    def after(cls, seconds: float) -> Deadline:
+        """Return the deadline `seconds` from now.
+
+        Args:
+            seconds: How long from now; an `int` is taken as seconds too.
+
+        Raises:
+            ValueError: `seconds` is NaN, infinite or not above 0.
+            TypeError: `seconds` isn't a real number.
+        """
+        seconds = to_finite_float(seconds, name="seconds")
+        check_positive_float(seconds, name="seconds")
+        return cls(monotonic_at=time.monotonic() + seconds)
+
+    def seconds_left(self) -> float:
+        """Return the seconds until the deadline; 0 or less once it has passed."""
+        return self.monotonic_at - time.monotonic()
+
+    def has_passed(self) -> bool:
+        """Return whether no time is left before the deadline."""
+        return self.seconds_left() <= 0
+
+
 class CallPool:
     """A pool of threads running calls at once, waiting for them until one deadline.
 
@@ -74,12 +122,13 @@ class CallPool:
     it exits.
 
     Example:
-        pool = CallPool(max_concurrent_calls=8, timeout_seconds=2.0)
+        pool = CallPool(max_concurrent_calls=8)
         outcomes = pool.run_all(
             {
                 "hyde": partial(hyde.rewrite, query),
                 "clarify": partial(clarify.rewrite, query),
-            }
+            },
+            deadline=Deadline.after(2.0),
         )
         match outcomes["hyde"]:
             case Done(value=text): ...
@@ -91,7 +140,6 @@ class CallPool:
         self,
         *,
         max_concurrent_calls: int,
-        timeout_seconds: float,
         thread_name_prefix: str = "",
     ) -> None:
         """Check the settings; no thread starts until the first call.
@@ -100,39 +148,37 @@ class CallPool:
             max_concurrent_calls: The most calls running at once, across every
                 `run_all`; also the number of threads, so a call given a slot starts
                 at once.
-            timeout_seconds: How long one `run_all` waits for its calls, all together.
             thread_name_prefix: The start of the threads' names, e.g. "rewrite", to
                 tell them apart in a thread dump.
 
         Raises:
-            ValueError: `max_concurrent_calls` isn't a positive `int`, or
-                `timeout_seconds` is NaN, infinite or not above 0.
-            TypeError: `timeout_seconds` isn't a real number.
+            ValueError: `max_concurrent_calls` isn't a positive `int`.
         """
         check_positive_int(max_concurrent_calls, name="max_concurrent_calls")
-        timeout = to_finite_float(timeout_seconds, name="timeout_seconds")
-        check_positive_float(timeout, name="timeout_seconds")
         self._executor: Final = ThreadPoolExecutor(
             max_workers=max_concurrent_calls, thread_name_prefix=thread_name_prefix
         )
         self._slots: Final = BoundedSemaphore(max_concurrent_calls)
-        self._timeout_seconds: Final = timeout
 
-    def run_all(
-        self, calls: Mapping[str, Callable[[], object]]
-    ) -> dict[str, Outcome[object]]:
+    def run_all[K](
+        self, calls: Mapping[K, Callable[[], object]], *, deadline: Deadline
+    ) -> dict[K, Outcome[object]]:
         """Run `calls` at once, and return what became of each by the deadline.
 
         Each call takes a free slot and starts, or is refused at once. The pool then
-        waits for every started call until one deadline: so the slowest sets the time,
+        waits for every started call until `deadline`: so the slowest sets the time,
         never their sum. It decides nothing: a call's error is reported, not raised.
+        Once the deadline has passed, nothing starts and every call is `Late`: a call
+        started then couldn't finish in time, and would hold a slot until it ended.
 
         Args:
-            calls: The calls to run, by name, none started yet, e.g.
-                `partial(rewriter.rewrite, query)`.
+            calls: The calls to run, by any key the caller chooses (a rewriter's
+                name, or a query's position and a rewriter's name), none started
+                yet, e.g. `partial(rewriter.rewrite, query)`.
+            deadline: When to stop waiting; several `run_all` may share one.
 
         Returns:
-            One outcome per name, in the order of `calls`: `Done`, `Late`, `Refused`
+            One outcome per key, in the order of `calls`: `Done`, `Late`, `Refused`
             or `Raised`. A `Late` call keeps running and holds its slot until it ends.
 
         Raises:
@@ -140,13 +186,14 @@ class CallPool:
             BaseException: A call raised something that isn't an `Exception`, such as
                 `KeyboardInterrupt`.
         """
-        futures = {name: self._submit(call) for name, call in calls.items()}
+        if deadline.has_passed():
+            return {key: Late() for key in calls}
+        futures = {key: self._submit(call) for key, call in calls.items()}
         running = [future for future in futures.values() if future is not None]
-
-        done, _ = wait(running, timeout=self._timeout_seconds)
+        done, _ = wait(running, timeout=deadline.seconds_left())
         return {
-            name: Refused() if future is None else _outcome(future, done=done)
-            for name, future in futures.items()
+            key: Refused() if future is None else _outcome(future, done=done)
+            for key, future in futures.items()
         }
 
     def close(self) -> None:

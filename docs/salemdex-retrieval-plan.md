@@ -1051,11 +1051,15 @@ union(
     wrapped one's rewrites for every decomposed query together, then its stages per
     decomposed query (an internal entry of `PreparedStatement`, taking the rewrites
     already run).
-  - **Two waits on LLMs, one deadline** (leaning, 2026-12-07): the decomposition must
-    finish before the rewrites reading the decomposed queries can start. Both waits
-    share `rewrite_timeout_seconds`, the second getting what the first left, so a search
-    waits no longer with decomposition than without. The deadline cuts waits, never
-    stages (section 6, "Failing closed, degrading gracefully"):
+  - **Two waits on LLMs, one deadline** (decided 2026-12-07, built 2026-12-08): the
+    decomposition must finish before the rewrites reading the decomposed queries can
+    start. Both waits share `rewrite_timeout_seconds`, the second getting what the
+    first left, so a search waits no longer with decomposition than without. Each
+    `execute` makes one `Deadline` (`engine/call_pools.py`: a moment on
+    `time.monotonic()`, not a duration, so waits can share it, and a wall-clock change
+    can't move it) and passes it to every `run_all`; a `run_all` given a deadline
+    already passed starts nothing. The deadline cuts waits, never stages (section 6,
+    "Failing closed, degrading gracefully"):
 
     | When the deadline passes | What happens |
     |---|---|
@@ -1071,7 +1075,7 @@ union(
     statements in parallel, or batching their reranks into one call (the engine's
     concern, invisible in the API; one phase per kind of call, as rewrites already are,
     when a trace shows it's needed).
-  - **Open, to settle before `execute`:**
+  - **Open:**
     - Evaluating a decomposed statement: `run_statement` takes a `PreparedStatement`,
       so mypy refuses a `PreparedDecomposedStatement`; it is out of the first version
       unless a way to grade one is decided.
@@ -1079,21 +1083,20 @@ union(
       times the wrapped statement's rewriters to one `run_all` (4 × 2 = 8, the default
       `max_concurrent_rewrites`), so one search can fill the pool and refuse the
       rewrites of every search beside it. The `max_concurrent_rewrites` docstring
-      must count the decomposer, and the `"refused"` codes on each result show a pool
-      too small. Rejected: a `PreparedStatement.max_rewrite_calls` for the wiring to
+      counts the fan-out (2026-12-08), and the `"refused"` codes on each result show a
+      pool too small. Rejected: a `PreparedStatement.max_rewrite_calls` for the wiring to
       check at startup, a count growing with each technique as `max_candidates` did
       (section 5, "`limit=None`").
-    - The one deadline (above) needs a deadline per call on `CallPool.run_all`,
-      which has only the pool's `timeout_seconds` today.
   - **Build order:** first the rewriters unified ("One rewriter protocol": the
     protocol, the registration, the engine's normalizing of replies,
     `rewrites` and `Rewritten(rewriter, position)`, one `LlmQueryRewriter`; built
     2026-12-06); then `fan_out` and `DecomposedStatement`, with `str()` and the checks
-    in `__post_init__` (next); `prepare` overloaded and `PreparedDecomposedStatement`;
-    the `Decomposed` label and `Rewritten.original`, with each run given its query's
-    label; a deadline per call on `CallPool.run_all`; `execute` (decompose, the
-    decomposed queries' rewrites in one wait, the wrapped statement's stages per
-    decomposed query); the result types.
+    in `__post_init__`; `prepare` overloaded and `PreparedDecomposedStatement`; the
+    `Decomposed` label and `Rewritten.original`, with each run given its query's
+    label; the result types (built 2026-12-07); a deadline per call on
+    `CallPool.run_all` (`Deadline`); `execute` (decompose, the decomposed queries'
+    rewrites in one wait, the wrapped statement's stages per decomposed query; built
+    2026-12-08). Tested in `tests/engine/test_fan_out.py`.
 - **Not in a statement:** condensing a conversation (its input is the history: the app
   passes the condensed question to `execute`, where it is the question as asked) and
   sequential decomposition (self-ask, IRCoT, least-to-most: each sub-question is formed
@@ -2686,7 +2689,7 @@ src/salemdex_retrieval/
     takes.py               a take: the final gate, the cut, the windows; builds passages
     gates.py               valid_ids: asking the validity port once per gate
     stretches.py           arranging passages' windows into stretches
-    call_pools.py          CallPool: model calls at once, one deadline, refused when full
+    call_pools.py          CallPool: model calls at once until a Deadline, refused when full
 
   rerankers/               with the rerank stage
     protocol.py  fake.py
@@ -2923,8 +2926,10 @@ in its trace (planned, section 5).
      answers don't need it: an async route can run `execute` in a thread and stream
      the LLM's answer itself.
      - **Built for rewrites** (2026-12-03). The engine builds its own `CallPool` from
-       `rewrite_timeout_seconds` (30 by default) and `max_concurrent_rewrites` (8),
-       never taking one from the app. Why: the pool must never be shared with calls a
+       `max_concurrent_rewrites` (8 by default), never taking one from the app, and
+       keeps `rewrite_timeout_seconds` (120 by default) to start one `Deadline` per
+       search, which every `run_all` of that search is given (2026-12-08: the pool
+       holds no duration, so a fan-out's two waits share one deadline). Why: the pool must never be shared with calls a
        search can't do without (the bulkhead below), and only the engine can keep that
        promise if it owns the pool. Every rewriter a statement names, of either kind,
        runs in one `run_all`, so one deadline covers them all (their names share one
@@ -2934,9 +2939,12 @@ in its trace (planned, section 5).
        on a finished value, so a broken contract still raises from `execute`. The
        engine has `close()` and `with`; the server closes it with its Qdrant client in
        `open_search_tools`. After `close`, a statement naming a rewriter raises
-       `RuntimeError`. Open: the 30 s default is a placeholder, to be set from a
-       measured rewrite latency once the LLM adapter exists; the server's own search
-       concurrency limit (`503` when full) isn't built.
+       `RuntimeError`. The default deadline is 120 s (2026-12-08, was 30 s): generous,
+       so a fan-out on a local model answering one call at a time finishes rather than
+       falling back, and the results are what the statement says; a slow search is
+       easier to notice than a degraded one. A deployment sets it from the rewrites'
+       measured latency, with the adapter's timeout a little under it. Open: the
+       server's own search concurrency limit (`503` when full) isn't built.
      - **One mechanism, a policy per stage** (decided 2026-12-02). Embedding, reranking
        and rewriting are all model calls, and whether each runs locally or in the cloud
        is the app's choice, so nothing here is tied to a role or to where a model runs.
@@ -3115,7 +3123,7 @@ manuals instead? If not, it's the app's.
 | Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
 | Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
 | Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_single_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over the LLM protocol (section 5, "Branches and rewrites"; built, with an OpenAI-compatible adapter; evaluation next) | the prompts in the domain's language, the model |
-| Parallel decomposition | a rewriter registered by role, read by `fan_out(statement, query_decomposed_by=…)`: the statement runs once per decomposed query, the result grouped by query (section 5, "Branches and rewrites"; designed 2026-12-04, redesigned as a wrapper 2026-12-07, the rewriters it reads built 2026-12-06) | the prompt, the most decomposed queries worth searching |
+| Parallel decomposition | a rewriter registered by role, read by `fan_out(statement, query_decomposed_by=…)`: the statement runs once per decomposed query, the result grouped by query (section 5, "Branches and rewrites"; designed 2026-12-04, redesigned as a wrapper 2026-12-07, the rewriters it reads built 2026-12-06, built 2026-12-08) | the prompt, the most decomposed queries worth searching |
 | Generated entries | the resolving source (section 6), an entries schema, a generator protocol | what to generate, the prompts |
 | Small-to-big | a `Take`'s `Window`: the chunks around each hit by position, in the partition of fields the hit shares (designed); a step arranging passages for display (later) | the fields (document, Điều, a recipe's step list), the window's size, set from evaluation |
 | Following links | expand over a field of ids, with the kinds of link as data | extracting references from text; the kinds (amends, replaces) |
