@@ -7,9 +7,7 @@ import pytest
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.embedders.protocol import (
-    DenseBinding,
     DenseEmbedder,
-    embed_chunks,
 )
 from salemdex_retrieval.filters import Everything
 from salemdex_retrieval.index import InMemoryIndex
@@ -69,15 +67,10 @@ def test_a_query_finds_the_identical_passage_first() -> None:
         Chunk(id=uuid.uuid4(), text=text, field_values=[Chunks.position.value(index)])
         for index, text in enumerate(TEXTS)
     ]
-    index = InMemoryIndex(schema=Chunks)
-    index.put(
-        embed_chunks(
-            chunks, bindings=[DenseBinding(vector=Chunks.dense, embedder=embedder)]
-        )
-    )
+    index = InMemoryIndex(schema=Chunks, embedders={Chunks.dense: embedder})
+    index.put(chunks)
 
-    [query_row] = embedder.embed_queries([TEXTS[1]])
-    hits = index.search(Chunks.dense.query(query_row), where=Everything(), limit=3)
+    hits = index.search(TEXTS[1], vector=Chunks.dense, where=Everything(), limit=3)
 
     assert hits[0].chunk == chunks[1]
     assert hits[0].score == pytest.approx(1.0)

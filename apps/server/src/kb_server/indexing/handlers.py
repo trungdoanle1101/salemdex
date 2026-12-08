@@ -29,7 +29,7 @@ from kb_server.indexing.prepared import (
 from kb_server.storage.files import FileStore
 from salemdex_retrieval import Chunk as IndexChunk
 from salemdex_retrieval.filters import and_, not_
-from salemdex_retrieval.index.embedding import EmbeddingIndex
+from salemdex_retrieval.index import Index
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +137,7 @@ class IndexTools:
             only the wiring knows it.
     """
 
-    chunk_index: EmbeddingIndex
+    chunk_index: Index
     embedder_identity: str
     index_label: str
 
@@ -231,7 +231,7 @@ def run_index_job(
     return IndexResult(embedder=tools.embedder_identity, index=tools.index_label)
 
 
-def remove_other_versions(job: ClaimedJob, *, chunk_index: EmbeddingIndex) -> None:
+def remove_other_versions(job: ClaimedJob, *, chunk_index: Index) -> None:
     """Remove the document's chunks of every version but the job's.
 
     The worker calls it after the commit that makes the job's version the one search
@@ -251,7 +251,7 @@ def remove_other_versions(job: ClaimedJob, *, chunk_index: EmbeddingIndex) -> No
 
 
 def run_delete_job(
-    job: ClaimedJob, *, chunk_index: EmbeddingIndex, store: FileStore
+    job: ClaimedJob, *, chunk_index: Index, store: FileStore
 ) -> DeleteResult:
     """Remove the document's chunks from the index, then its prepared output.
 

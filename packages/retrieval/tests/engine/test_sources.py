@@ -26,8 +26,8 @@ class Entries(Schema):
     dense = Dense(size=8, distance="cosine")
 
 
-CHUNKS = InMemoryIndex(schema=Chunks)
 EMBEDDER = FakeDenseEmbedder(size=8)
+CHUNKS = InMemoryIndex(schema=Chunks, embedders={Chunks.dense: EMBEDDER})
 DENSE = VectorScan(binding=DenseBinding(vector=Chunks.dense, embedder=EMBEDDER))
 LOOKUP = LookupScan(parse_filter=lambda query: None)
 

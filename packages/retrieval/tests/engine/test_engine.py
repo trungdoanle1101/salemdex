@@ -7,13 +7,9 @@ from typing import Any, ClassVar
 
 import pytest
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk, Hit
+from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import (
-    DenseBinding,
-    SparseBinding,
-    embed_chunks,
-)
+from salemdex_retrieval.embedders.protocol import DenseBinding, SparseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
 from salemdex_retrieval.engine.results import AsAsked, Found, Fused, Passage, Reranked
 from salemdex_retrieval.engine.sources import (
@@ -25,12 +21,12 @@ from salemdex_retrieval.engine.stages import Retrieve, Rrf, Take, scan
 from salemdex_retrieval.engine.statements import Statement, search, union
 from salemdex_retrieval.engine.validity import AlwaysValid, Validity
 from salemdex_retrieval.errors import SchemaMismatchError, StatementError
-from salemdex_retrieval.filters import Everything, Filter, and_, not_
+from salemdex_retrieval.filters import Everything, Filter, FilterParser, and_, not_
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from salemdex_retrieval.index.protocol import Index
 from salemdex_retrieval.rerankers.protocol import Reranker
 from salemdex_retrieval.schema import One, Schema
-from salemdex_retrieval.vectors import Dense, Sparse, Vector, VectorQuery
+from salemdex_retrieval.vectors import Dense, Sparse, Vector
 
 SIZE = 16
 
@@ -85,24 +81,43 @@ class SpyEmbedder(FakeDenseEmbedder):
 
 class ScriptedIndex:
     """An index of `schema` returning fixed hits per vector, whatever the query, and
-    recording each search."""
+    recording each search and the query it was given.
+
+    Given an `embedder`, it embeds each query with it before searching, as a real
+    index embeds with its vector's embedder, so a spy sees what the index embedded.
+    """
 
     def __init__(
-        self, hits: dict[Vector, list[Hit]], *, schema: type[Schema] = Chunks
+        self,
+        hits: dict[Vector, list[Hit]],
+        *,
+        schema: type[Schema] = Chunks,
+        embedder: FakeDenseEmbedder | None = None,
     ) -> None:
         self.hits = hits
         self._schema = schema
+        self._embedder = embedder
         self.searches: list[tuple[Vector, Filter, int]] = []
+        self.queries: list[str] = []
 
     @property
     def schema(self) -> type[Schema]:
         return self._schema
 
-    def search(self, query: VectorQuery, *, where: Filter, limit: int) -> list[Hit]:
-        self.searches.append((query.vector, where, limit))
-        return self.hits.get(query.vector, [])[:limit]
+    @property
+    def lookups(self) -> Mapping[str, FilterParser]:
+        return {}
 
-    def put(self, embedded_chunks: Iterable[EmbeddedChunk]) -> None:
+    def search(
+        self, query: str, *, vector: Vector, where: Filter, limit: int
+    ) -> list[Hit]:
+        self.queries.append(query)
+        if self._embedder is not None:
+            self._embedder.embed_queries([query])
+        self.searches.append((vector, where, limit))
+        return self.hits.get(vector, [])[:limit]
+
+    def put(self, chunks: Iterable[Chunk]) -> None:
         raise NotImplementedError
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -111,7 +126,7 @@ class ScriptedIndex:
     def delete(self, *, where: Filter) -> None:
         raise NotImplementedError
 
-    def replace(self, *, where: Filter, with_: Iterable[EmbeddedChunk]) -> None:
+    def replace(self, *, where: Filter, with_: Iterable[Chunk]) -> None:
         raise NotImplementedError
 
 
@@ -142,8 +157,13 @@ class SpyReranker:
         return [self.scores.get(text, 0.0) for text in texts]
 
 
-def scripted(**hits_by_vector: list[Chunk]) -> ScriptedIndex:
-    """Return an index giving each named vector's chunks, scored 0.9, 0.8, …"""
+def scripted(
+    *, embedder: FakeDenseEmbedder | None = None, **hits_by_vector: list[Chunk]
+) -> ScriptedIndex:
+    """Return an index giving each named vector's chunks, scored 0.9, 0.8, …
+
+    `embedder`, if given, embeds each query the index searches.
+    """
     return ScriptedIndex(
         {
             Chunks.vectors()[name]: [
@@ -151,18 +171,18 @@ def scripted(**hits_by_vector: list[Chunk]) -> ScriptedIndex:
                 for position, chunk in enumerate(chunks)
             ]
             for name, chunks in hits_by_vector.items()
-        }
+        },
+        embedder=embedder,
     )
 
 
-def vector_scan(
-    vector: Dense = Chunks.dense, *, embedder: FakeDenseEmbedder | None = None
-) -> VectorScan:
-    """Return a registered scan searching `vector`."""
+def vector_scan(vector: Dense = Chunks.dense) -> VectorScan:
+    """Return a registered scan searching `vector`.
+
+    Its embedder is never used: the index embeds the query with its own.
+    """
     return VectorScan(
-        binding=DenseBinding(
-            vector=vector, embedder=embedder or FakeDenseEmbedder(size=SIZE)
-        ),
+        binding=DenseBinding(vector=vector, embedder=FakeDenseEmbedder(size=SIZE)),
     )
 
 
@@ -186,15 +206,11 @@ def build_engine(
     *,
     validity: Validity | None = None,
     rerankers: Mapping[str, Reranker] | None = None,
-    embedder: FakeDenseEmbedder | None = None,
 ) -> Engine:
     """Return an engine registering `index` as "chunks", with "dense" and "title"."""
     return engine_on(
         index,
-        {
-            "dense": vector_scan(Chunks.dense, embedder=embedder),
-            "title": vector_scan(Chunks.title, embedder=embedder),
-        },
+        {"dense": vector_scan(Chunks.dense), "title": vector_scan(Chunks.title)},
         validity=validity,
         rerankers=rerankers,
     )
@@ -446,13 +462,12 @@ def test_a_retrieve_searching_one_vector_under_two_names_is_refused() -> None:
 
 
 def test_a_refused_statement_calls_no_model_and_reads_no_index() -> None:
-    embedder, reranker, index = SpyEmbedder(), SpyReranker(), scripted(dense=[A])
-    engine = build_engine(index, embedder=embedder, rerankers={"bge": reranker})
+    reranker, index = SpyReranker(), scripted(dense=[A])
+    engine = build_engine(index, rerankers={"bge": reranker})
 
     with pytest.raises(StatementError):
         engine.prepare(search("chunks").retrieve(DENSE).rerank("other").take())
 
-    assert embedder.calls == []
     assert reranker.texts == []
     assert index.searches == []
 
@@ -485,17 +500,15 @@ def test_a_prepared_statement_cannot_be_copied_with_another_statement() -> None:
 
 
 def test_one_prepared_statement_runs_for_every_query_limit_and_filter() -> None:
-    embedder, index = SpyEmbedder(), scripted(dense=[A, B, C])
-    prepared = build_engine(index, embedder=embedder).prepare(
-        search("chunks").retrieve(DENSE).take()
-    )
+    index = scripted(dense=[A, B, C])
+    prepared = build_engine(index).prepare(search("chunks").retrieve(DENSE).take())
 
     first = prepared.execute("first", limit=1, where=PUBLIC).passages
     second = prepared.execute("second", limit=3, where=Everything()).passages
 
     assert ids(first) == [A.id]
     assert ids(second) == [A.id, B.id, C.id]
-    assert [texts for _, texts in embedder.calls] == [["first"], ["second"]]
+    assert index.queries == ["first", "second"]
     assert [where for _, where, _ in index.searches] == [PUBLIC, Everything()]
 
 
@@ -541,29 +554,26 @@ def test_one_prepared_statement_runs_for_every_query_limit_and_filter() -> None:
 def test_wrong_inputs_are_refused_before_any_model_or_index_is_used(
     inputs: dict[str, Any], error: type[Exception], message: str
 ) -> None:
-    embedder, index = SpyEmbedder(), scripted(dense=[A])
-    prepared = build_engine(index, embedder=embedder).prepare(
-        search("chunks").retrieve(DENSE).take()
-    )
+    index = scripted(dense=[A])
+    prepared = build_engine(index).prepare(search("chunks").retrieve(DENSE).take())
     given: dict[str, Any] = {"query": "q", "limit": 5, "where": PUBLIC, **inputs}
 
     with pytest.raises(error, match=re.escape(message)):
         prepared.execute(**given)
 
-    assert embedder.calls == []
     assert index.searches == []
 
 
-def test_the_query_is_stripped_before_it_is_embedded() -> None:
-    embedder = SpyEmbedder()
+def test_the_query_is_stripped_before_the_index_searches_it() -> None:
+    index = scripted()
 
     run(
         search("chunks").retrieve(DENSE).take(),
-        engine=build_engine(scripted(), embedder=embedder),
+        engine=build_engine(index),
         query=" q\n",
     )
 
-    assert embedder.calls == [("queries", ["q"])]
+    assert index.queries == ["q"]
 
 
 # The filter: inside every scan's search
@@ -573,16 +583,10 @@ def test_a_hidden_chunk_never_appears_even_when_it_matches_best() -> None:
     hidden = build_chunk("thời hạn nộp hồ sơ", group="finance")
     visible = build_chunk("lương cơ bản")
     embedder = FakeDenseEmbedder(size=SIZE)
-    index = InMemoryIndex(schema=Chunks)
-    index.put(
-        embed_chunks(
-            [hidden, visible],
-            bindings=[
-                DenseBinding(vector=Chunks.dense, embedder=embedder),
-                DenseBinding(vector=Chunks.title, embedder=embedder),
-            ],
-        )
+    index = InMemoryIndex(
+        schema=Chunks, embedders={Chunks.dense: embedder, Chunks.title: embedder}
     )
+    index.put([hidden, visible])
 
     passages = run(
         search("chunks").retrieve(DENSE).take(),
@@ -634,29 +638,6 @@ def test_each_scan_searches_its_own_vector_to_its_depth() -> None:
         (Chunks.dense, 50),
         (Chunks.title, 20),
     ]
-
-
-def test_the_query_is_embedded_by_embed_queries_not_as_a_passage() -> None:
-    embedder = SpyEmbedder()
-
-    run(
-        search("chunks").retrieve(DENSE).take(),
-        engine=build_engine(scripted(), embedder=embedder),
-    )
-
-    assert [kind for kind, _ in embedder.calls] == ["queries"]
-
-
-def test_an_embedder_giving_no_row_for_the_query_is_refused() -> None:
-    class Silent(FakeDenseEmbedder):
-        def embed_queries(self, texts: Sequence[str]) -> list[list[float]]:
-            return []
-
-    with pytest.raises(ValueError, match="returned 0 rows for one query"):
-        run(
-            search("chunks").retrieve(DENSE).take(),
-            engine=build_engine(scripted(), embedder=Silent(size=SIZE)),
-        )
 
 
 def test_one_scan_gives_its_hits_in_order_each_found_by_it() -> None:
@@ -1142,8 +1123,11 @@ def hybrid_engine(*, counter: WordCounter | None = None) -> tuple[Engine, list[C
         Chunk(id=uuid.uuid4(), text=text, field_values=[Hybrid.group.value("public")])
         for text in [LEAVE, LATE, SCOPE]
     ]
-    index = InMemoryIndex(schema=Hybrid)
-    index.put(embed_chunks(chunks, bindings=[dense, terms]))
+    index = InMemoryIndex(
+        schema=Hybrid,
+        embedders={Hybrid.dense: dense.embedder, Hybrid.terms: terms.embedder},
+    )
+    index.put(chunks)
     engine = engine_on(
         index, {"dense": VectorScan(binding=dense), "terms": VectorScan(binding=terms)}
     )
@@ -1153,9 +1137,10 @@ def hybrid_engine(*, counter: WordCounter | None = None) -> tuple[Engine, list[C
 TERMS = scan("terms", depth=10)
 
 
-def test_a_sparse_scan_embeds_the_query_through_its_binding() -> None:
+def test_a_sparse_scan_embeds_the_query_with_its_vectors_embedder() -> None:
     counter = WordCounter()
     engine, _ = hybrid_engine(counter=counter)
+    batches_after_the_probe = len(counter.query_batches)
 
     run(
         search("chunks").retrieve(TERMS).take(),
@@ -1164,7 +1149,7 @@ def test_a_sparse_scan_embeds_the_query_through_its_binding() -> None:
         where=Hybrid.group.eq("public"),
     )
 
-    assert counter.query_batches == [["late payment"]]
+    assert counter.query_batches[batches_after_the_probe:] == [["late payment"]]
 
 
 def test_a_sparse_scan_finds_only_the_chunks_sharing_the_query_terms() -> None:
@@ -1200,23 +1185,3 @@ def test_a_hybrid_statement_fuses_dense_and_sparse_hits_by_rank() -> None:
     assert ids(dense_only)[0] == leave.id
     assert set(ids(fused)) == {leave.id, late.id, scope.id}
     assert ids(fused)[0] == late.id
-
-
-@pytest.mark.parametrize("rows", [0, 2])
-def test_a_sparse_embedder_giving_other_than_one_mapping_for_the_query_is_refused(
-    rows: int,
-) -> None:
-    class Miscounting(WordCounter):
-        def embed_queries(self, texts: Sequence[str]) -> list[dict[int, float]]:
-            return [{0: 1.0}] * rows
-
-    engine, _ = hybrid_engine(counter=Miscounting())
-
-    with pytest.raises(
-        ValueError, match=f"vector 'terms' returned {rows} rows for one query"
-    ):
-        run(
-            search("chunks").retrieve(TERMS).take(),
-            engine=engine,
-            where=Hybrid.group.eq("public"),
-        )

@@ -47,7 +47,6 @@ from salemdex_retrieval.embedders import DenseEmbedder, bind
 from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.errors import ModelLoadError, SchemaMismatchError
 from salemdex_retrieval.index import Index
-from salemdex_retrieval.index.embedding import EmbeddingIndex
 from salemdex_retrieval.rerankers import Reranker
 
 if TYPE_CHECKING:
@@ -211,8 +210,7 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
     embedder, embedder_identity = _build_embedder(settings)
     qdrant_client = _open_qdrant_client(settings)
     try:
-        index = _open_index(settings, client=qdrant_client)
-        chunk_index = _build_chunk_index(index, embedder=embedder, settings=settings)
+        chunk_index = _open_index(settings, client=qdrant_client, embedder=embedder)
         yield JobTools(
             profile_chooser=profile_chooser,
             index_tools=IndexTools(
@@ -258,7 +256,9 @@ def open_search_tools(
             validity=ServedVersionsOnly(services.session_factory),
             indexes={
                 CHUNKS: SearchableIndex(
-                    index=_open_index(settings, client=qdrant_client),
+                    index=_open_index(
+                        settings, client=qdrant_client, embedder=embedder
+                    ),
                     scans={
                         DENSE: VectorScan(
                             binding=bind(KbChunks.dense, embedder=embedder)
@@ -410,15 +410,23 @@ def _build_profile_chooser(settings: Settings) -> ProfileChooser:
         raise ToolSetupError(f"can't set up the profiles: {error.args[0]}") from error
 
 
-def _open_index(settings: Settings, *, client: "QdrantClient") -> Index:
-    """Return the index of `KbChunks` in the Qdrant collection, created on first use.
+def _open_index(
+    settings: Settings,
+    *,
+    client: "QdrantClient",
+    embedder: DenseEmbedder,
+) -> Index:
+    """Return the index of `KbChunks` in the Qdrant collection, embedding with `embedder`.
 
-    An existing collection is checked against the schema: its vectors, payload indexes
-    and the fields its points were written with.
+    The embedder is probed first, once as a query and once as a passage, so one whose
+    rows don't fit `KbChunks.dense` stops startup before Qdrant is touched. Then the
+    collection is created on first use, or an existing one is checked against the
+    schema: its vectors, payload indexes and the fields its points were written with.
 
     Raises:
-        ToolSetupError: Qdrant can't be reached or refuses the request, or the
-            collection doesn't fit the schema (e.g. written by the old index code).
+        ToolSetupError: The embedder's rows don't fit `KbChunks.dense`; or Qdrant
+            can't be reached or refuses the request, or the collection doesn't fit
+            the schema (e.g. written by the old index code).
     """
     from qdrant_client.http.exceptions import (
         ResponseHandlingException,
@@ -432,6 +440,7 @@ def _open_index(settings: Settings, *, client: "QdrantClient") -> Index:
             schema=KbChunks,
             client=client,
             collection=settings.qdrant_collection,
+            embedders={KbChunks.dense: embedder},
         )
     # a connection failure: the URL is the only input to connecting
     except ResponseHandlingException as error:
@@ -442,24 +451,14 @@ def _open_index(settings: Settings, *, client: "QdrantClient") -> Index:
         raise ToolSetupError(
             f"Qdrant at {settings.qdrant_url} refused the request: {error}"
         ) from error
+    # Also catches a code bug as configuration: the `embedders` mapping above not
+    # matching KbChunks, or a vector kind Qdrant can't store. Accepted: the types
+    # can't tell them apart, today's KbChunks can't cause either, and test_wiring
+    # fails the day a vector is added without its embedder
     except SchemaMismatchError as error:
         raise ToolSetupError(
             f"can't open the Qdrant collection {settings.qdrant_collection}: {error}"
         ) from error
-
-
-def _build_chunk_index(
-    index: Index, *, embedder: DenseEmbedder, settings: Settings
-) -> EmbeddingIndex:
-    """Return `index` paired with `embedder` for `KbChunks.dense`, probed once.
-
-    Raises:
-        ToolSetupError: The embedder's rows don't fit `KbChunks.dense`.
-    """
-    # SchemaMismatchError isn't caught: the mapping is written here, so a vector
-    # missing from it is a bug, shown with its traceback
-    try:
-        return EmbeddingIndex(index=index, embedders={KbChunks.dense: embedder})
     except (ValueError, TypeError) as error:
         raise ToolSetupError(
             f"the embedder {settings.embedder_spec} doesn't fit KbChunks.dense: {error}"

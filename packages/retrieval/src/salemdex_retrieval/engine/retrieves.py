@@ -7,12 +7,11 @@ filter, and the chunks found pass one gate together.
 
 from __future__ import annotations
 
-from collections.abc import Sequence, Sized
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import assert_never
 
 from salemdex_retrieval.chunks import Hit
-from salemdex_retrieval.embedders import DenseBinding, SparseBinding, VectorBinding
 from salemdex_retrieval.engine.gates import valid_ids
 from salemdex_retrieval.engine.results import Candidate, Found, QueryLabel
 from salemdex_retrieval.engine.sources import (
@@ -26,7 +25,6 @@ from salemdex_retrieval.engine.validity import Validity
 from salemdex_retrieval.filters import Filter, and_, check_is_filter
 from salemdex_retrieval.index import Index
 from salemdex_retrieval.index.protocol import check_filter_matches_schema
-from salemdex_retrieval.vectors import Vector, VectorQuery
 
 # Every lookup hit's score: a chunk matches the parsed filter or it doesn't
 _LOOKUP_SCORE = 1.0
@@ -139,8 +137,9 @@ def _search(
     """
     match registered:
         case VectorScan(binding=binding):
-            vector_query = _embed_query(query, binding=binding)
-            return index.search(vector_query, where=where, limit=scan.depth)
+            return index.search(
+                query, vector=binding.vector, where=where, limit=scan.depth
+            )
         case LookupScan(parse_filter=parse_filter):
             lookup_filter = parse_filter(query)
             if lookup_filter is None:
@@ -156,40 +155,3 @@ def _search(
             return [Hit(chunk=chunk, score=_LOOKUP_SCORE) for chunk in kept]
         case _:
             assert_never(registered)
-
-
-def _embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
-    """Return the vector query searching `binding`'s vector for `query`.
-
-    Raises:
-        ValueError: The embedder returned other than one row, or the row doesn't fit
-            the vector.
-        TypeError: A number or weight isn't a real number, or a sparse id isn't an
-            integer.
-    """
-    match binding:
-        # One name per kind: mypy gives a variable one type in the whole function
-        case DenseBinding(vector=vector, embedder=embedder):
-            numbers = embedder.embed_queries([query])
-            _check_one_row(numbers, vector=vector)
-            return vector.query(numbers[0])
-        case SparseBinding(vector=vector, embedder=embedder):
-            weights = embedder.embed_queries([query])
-            _check_one_row(weights, vector=vector)
-            return vector.query(weights[0])
-        case _:
-            assert_never(binding)
-
-
-def _check_one_row(rows: Sized, *, vector: Vector) -> None:
-    """Check the embedder for `vector` returned exactly one row for the query.
-
-    Raises:
-        ValueError: It returned none or several; the message names the vector, to find
-            the embedder among several.
-    """
-    if len(rows) != 1:
-        raise ValueError(
-            f"the embedder for vector {vector.name!r} "
-            f"returned {len(rows)} rows for one query"
-        )

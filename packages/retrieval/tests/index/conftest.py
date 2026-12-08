@@ -7,17 +7,35 @@ KB_TEST_QDRANT_URL is set (e.g. http://localhost:6333 after
 
 import os
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from types import MappingProxyType
+from typing import Protocol
 
 import pytest
 from qdrant_client import QdrantClient
 
+from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
+from salemdex_retrieval.filters import FilterParser
 from salemdex_retrieval.index import Index, InMemoryIndex
 from salemdex_retrieval.index.qdrant import QdrantIndex
 from salemdex_retrieval.schema import Schema
+from salemdex_retrieval.vectors import Vector
 
-type OpenIndex = Callable[[type[Schema]], Index]
+type Embedders = Mapping[Vector, DenseEmbedder | SparseEmbedder]
+
+
+class OpenIndex(Protocol):
+    """Opens an empty index of `schema` on one backend, as each backend's builder does."""
+
+    def __call__(
+        self,
+        schema: type[Schema],
+        *,
+        embedders: Embedders,
+        lookups: Mapping[str, FilterParser] = MappingProxyType({}),
+    ) -> Index: ...
+
 
 QDRANT_URL = os.environ.get("KB_TEST_QDRANT_URL")
 
@@ -56,7 +74,7 @@ def new_index(request: pytest.FixtureRequest) -> Iterator[OpenIndex]:
     """Return a function opening an empty index of a schema, once per backend."""
     match request.param:
         case "in-memory":
-            yield lambda schema: InMemoryIndex(schema=schema)
+            yield _open_in_memory
         case "qdrant-local":
             with _opening_qdrant_indexes(QdrantClient(":memory:")) as open_index:
                 yield open_index
@@ -68,6 +86,16 @@ def new_index(request: pytest.FixtureRequest) -> Iterator[OpenIndex]:
             raise ValueError(f"unknown backend {other!r}")
 
 
+def _open_in_memory(
+    schema: type[Schema],
+    *,
+    embedders: Embedders,
+    lookups: Mapping[str, FilterParser] = MappingProxyType({}),
+) -> Index:
+    """Return an empty in-memory index of `schema`."""
+    return InMemoryIndex(schema=schema, embedders=embedders, lookups=lookups)
+
+
 @contextmanager
 def _opening_qdrant_indexes(client: QdrantClient) -> Iterator[OpenIndex]:
     """Yield a function opening Qdrant indexes, each in a new collection.
@@ -77,10 +105,21 @@ def _opening_qdrant_indexes(client: QdrantClient) -> Iterator[OpenIndex]:
     """
     collections: list[str] = []
 
-    def open_index(schema: type[Schema]) -> Index:
+    def open_index(
+        schema: type[Schema],
+        *,
+        embedders: Embedders,
+        lookups: Mapping[str, FilterParser] = MappingProxyType({}),
+    ) -> Index:
         collection = f"test_{uuid.uuid4().hex}"
         collections.append(collection)
-        return QdrantIndex.open(schema=schema, client=client, collection=collection)
+        return QdrantIndex.open(
+            schema=schema,
+            client=client,
+            collection=collection,
+            embedders=embedders,
+            lookups=lookups,
+        )
 
     try:
         yield open_index

@@ -6,17 +6,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from qdrant_client import QdrantClient
 
 from kb_server.domain.chunks import KbChunks
 from kb_server.settings import Settings
 from kb_server.wiring import (
     ToolSetupError,
-    _build_chunk_index,
     _build_embedder,
     _build_reranker,
+    _open_index,
 )
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.index import InMemoryIndex
 
 
 def test_the_fields_every_search_and_delete_filter_by_are_indexed() -> None:
@@ -109,33 +109,35 @@ def test_a_model_missing_from_the_models_folder_is_refused_naming_its_folder(
     assert str(tmp_path) in message
 
 
-def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_the_worker_at_startup(
+def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_startup_creating_nothing(
     tmp_path: Path,
 ) -> None:
     settings = model_settings(models_folder=tmp_path)
     too_small = FakeDenseEmbedder(size=KbChunks.dense.size - 1)
+    client = QdrantClient(":memory:")
 
     with pytest.raises(ToolSetupError) as refused:
-        _build_chunk_index(
-            InMemoryIndex(schema=KbChunks), embedder=too_small, settings=settings
-        )
+        _open_index(settings, client=client, embedder=too_small)
 
     message = str(refused.value)
     assert (
         f"the embedder {settings.embedder_spec} doesn't fit KbChunks.dense" in message
     )
     assert f"vector size {KbChunks.dense.size}" in message
+    assert not client.collection_exists(settings.qdrant_collection)
 
 
-def test_an_embedder_that_fits_the_dense_vector_gives_the_index_to_write_with(
+def test_an_embedder_that_fits_the_dense_vector_opens_the_index_of_kb_chunks(
     tmp_path: Path,
 ) -> None:
-    index = InMemoryIndex(schema=KbChunks)
+    settings = model_settings(models_folder=tmp_path)
+    client = QdrantClient(":memory:")
 
-    chunk_index = _build_chunk_index(
-        index,
+    index = _open_index(
+        settings,
+        client=client,
         embedder=FakeDenseEmbedder(size=KbChunks.dense.size),
-        settings=model_settings(models_folder=tmp_path),
     )
 
-    assert chunk_index.index is index
+    assert index.schema is KbChunks
+    assert client.collection_exists(settings.qdrant_collection)

@@ -13,7 +13,6 @@ import pytest
 from salemdex_retrieval import (
     Chunk,
     Dense,
-    EmbeddedChunk,
     Engine,
     Everything,
     LookupScan,
@@ -61,11 +60,9 @@ def parse_article(query: str) -> Filter | None:
     return and_(Rules.book.eq(named[2]), Rules.article.eq(int(named[1])))
 
 
-def build_chunk(
-    text: str, *, book: str, article: int, group: str = "public"
-) -> EmbeddedChunk:
-    """Return a chunk of `book`'s `article`, embedded by the fake embedder."""
-    chunk = Chunk(
+def build_chunk(text: str, *, book: str, article: int, group: str = "public") -> Chunk:
+    """Return a chunk of `book`'s `article`."""
+    return Chunk(
         id=uuid.uuid4(),
         text=text,
         field_values=[
@@ -74,8 +71,6 @@ def build_chunk(
             Rules.group.value(group),
         ],
     )
-    [row] = EMBEDDER.embed_passages([text])
-    return EmbeddedChunk(chunk=chunk, vector_values=[Rules.dense.value(row)])
 
 
 LEAVE = build_chunk("annual leave is twelve days", book="staff", article=12)
@@ -89,7 +84,7 @@ class CountingIndex(InMemoryIndex):
     """An in-memory index counting its `find` calls."""
 
     def __init__(self) -> None:
-        super().__init__(schema=Rules)
+        super().__init__(schema=Rules, embedders={Rules.dense: EMBEDDER})
         self.find_calls = 0
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -100,17 +95,17 @@ class CountingIndex(InMemoryIndex):
 class DroppingValidity:
     """A validity check dropping the chunks given."""
 
-    def __init__(self, *dropped: EmbeddedChunk) -> None:
-        self.dropped = {embedded.chunk.id for embedded in dropped}
+    def __init__(self, *dropped: Chunk) -> None:
+        self.dropped = {chunk.id for chunk in dropped}
 
     def valid_ids(self, chunks: Sequence[Chunk]) -> set[uuid.UUID]:
         return {chunk.id for chunk in chunks} - self.dropped
 
 
-def stored_index(embedded: Sequence[EmbeddedChunk] = STORED) -> CountingIndex:
-    """Return an index holding `embedded`."""
+def stored_index(chunks: Sequence[Chunk] = STORED) -> CountingIndex:
+    """Return an index holding `chunks`."""
     index = CountingIndex()
-    index.put(embedded)
+    index.put(chunks)
     return index
 
 
@@ -170,7 +165,7 @@ def ids(items: Sequence[Passage]) -> set[uuid.UUID]:
 def test_a_lookup_finds_exactly_the_chunks_its_filter_matches() -> None:
     passages = look_up("what does article 12 of book staff say?", index=stored_index())
 
-    assert ids(passages) == {LEAVE.chunk.id, LEAVE_MORE.chunk.id}
+    assert ids(passages) == {LEAVE.id, LEAVE_MORE.id}
 
 
 def test_every_lookup_hit_scores_one_as_an_exact_match() -> None:
@@ -182,20 +177,18 @@ def test_every_lookup_hit_scores_one_as_an_exact_match() -> None:
 def test_a_lookup_hit_is_found_by_the_lookup_in_the_order_of_chunk_ids() -> None:
     passages = look_up("article 12 of book staff", index=stored_index())
 
-    by_id = sorted([LEAVE, LEAVE_MORE], key=lambda embedded: embedded.chunk.id)
+    by_id = sorted([LEAVE, LEAVE_MORE], key=lambda chunk: chunk.id)
     assert [passage.trail for passage in passages] == [
         (Found(scan="lookup", query=AsAsked(), rank=rank, score=1.0),)
         for rank, _ in enumerate(by_id, start=1)
     ]
-    assert [passage.chunk.id for passage in passages] == [
-        embedded.chunk.id for embedded in by_id
-    ]
+    assert [passage.chunk.id for passage in passages] == [chunk.id for chunk in by_id]
 
 
 def test_more_matches_than_the_depth_keep_the_first_by_chunk_id_every_run() -> None:
     articles = [build_chunk(f"rule {n}", book="staff", article=1) for n in range(5)]
     index = stored_index(articles)
-    first_two = sorted(embedded.chunk.id for embedded in articles)[:2]
+    first_two = sorted(chunk.id for chunk in articles)[:2]
 
     runs = [
         [p.chunk.id for p in look_up("article 1 of book staff", index=index, depth=2)]
@@ -229,8 +222,8 @@ def test_a_lookup_never_finds_a_chunk_the_askers_filter_hides() -> None:
         "article 12 of book staff", index=index, where=Rules.group.eq("public")
     )
 
-    assert hidden.chunk.id not in ids(passages)
-    assert ids(passages) == {LEAVE.chunk.id, LEAVE_MORE.chunk.id}
+    assert hidden.id not in ids(passages)
+    assert ids(passages) == {LEAVE.id, LEAVE_MORE.id}
 
 
 def test_a_lookup_hit_validity_drops_is_never_shown() -> None:
@@ -240,7 +233,7 @@ def test_a_lookup_hit_validity_drops_is_never_shown() -> None:
         validity=DroppingValidity(LEAVE),
     )
 
-    assert ids(passages) == {LEAVE_MORE.chunk.id}
+    assert ids(passages) == {LEAVE_MORE.id}
 
 
 def test_a_filter_the_lookups_index_cannot_read_is_refused_before_parsing() -> None:
@@ -278,12 +271,12 @@ def test_an_exact_match_joins_the_fusion_with_the_vector_scans_hits() -> None:
         where=Everything(),
     ).passages
 
-    [exact] = [p for p in passages if p.chunk.id == OTHER_BOOK.chunk.id]
+    [exact] = [p for p in passages if p.chunk.id == OTHER_BOOK.id]
     assert [entry.scan for entry in exact.trail if isinstance(entry, Found)] == [
         "dense",
         "lookup",
     ]
-    assert passages[0].chunk.id == OTHER_BOOK.chunk.id
+    assert passages[0].chunk.id == OTHER_BOOK.id
 
 
 def test_a_query_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
@@ -336,7 +329,7 @@ def test_a_lookup_registered_on_another_index_is_refused() -> None:
         validity=AlwaysValid(),
         indexes={
             "chunks": SearchableIndex(
-                index=InMemoryIndex(schema=Rules),
+                index=InMemoryIndex(schema=Rules, embedders={Rules.dense: EMBEDDER}),
                 scans={
                     "dense": VectorScan(
                         binding=DenseBinding(vector=Rules.dense, embedder=EMBEDDER)
@@ -437,7 +430,7 @@ def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None
     result = engine.prepare(statement).execute("leave", limit=10, where=Everything())
 
     assert index.find_calls == 2
-    assert ids(result.passages) == {LEAVE.chunk.id, LEAVE_MORE.chunk.id}
+    assert ids(result.passages) == {LEAVE.id, LEAVE_MORE.id}
     for passage in result.passages:
         assert [entry.query for entry in passage.trail if isinstance(entry, Found)] == [
             Rewritten(rewriter="rewordings", position=0),

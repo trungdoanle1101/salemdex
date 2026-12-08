@@ -12,12 +12,13 @@ from typing import Any
 import pytest
 from qdrant_client import QdrantClient, models
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.errors import SchemaMismatchError
 from salemdex_retrieval.index.qdrant import QdrantIndex
 from salemdex_retrieval.index.qdrant.payload import encode_payload
 from salemdex_retrieval.schema import Many, One, Schema
 from salemdex_retrieval.vectors import Dense, Sparse
+from tests.support import DenseRowsByText, SparseWeightsByText
 
 from .conftest import QDRANT_TIMEOUT_SECONDS, QDRANT_URL
 
@@ -40,8 +41,22 @@ class Hybrid(Schema):
     learned = Sparse(modifier="none")
 
 
+# Every chunk of these tests is embedded from this text; any other text gets the
+# default row, or no weights.
+TEXT = "Article 1. Scope"
+
+
 def open_hybrid(client: QdrantClient, collection: str) -> QdrantIndex:
-    return QdrantIndex.open(schema=Hybrid, client=client, collection=collection)
+    return QdrantIndex.open(
+        schema=Hybrid,
+        client=client,
+        collection=collection,
+        embedders={
+            Hybrid.dense: DenseRowsByText(default=(1.0, 0.0)),
+            Hybrid.counted: SparseWeightsByText({TEXT: {3: 1.0}}),
+            Hybrid.learned: SparseWeightsByText({TEXT: {7: 0.5}}),
+        },
+    )
 
 
 DOCUMENT = uuid.UUID("00000000-0000-0000-0000-000000000001")
@@ -98,24 +113,24 @@ def _dropped_afterwards(client: QdrantClient) -> Iterator[str]:
 
 
 def open_docs(client: QdrantClient, collection: str) -> QdrantIndex:
-    return QdrantIndex.open(schema=Docs, client=client, collection=collection)
+    return QdrantIndex.open(
+        schema=Docs,
+        client=client,
+        collection=collection,
+        embedders={Docs.dense: DenseRowsByText(default=(1.0, 0.0))},
+    )
 
 
 def chunk(*, groups: list[uuid.UUID]) -> Chunk:
     return Chunk(
         id=uuid.uuid4(),
-        text="Article 1. Scope",
+        text=TEXT,
         field_values=[
             Docs.document_id.value(DOCUMENT),
             Docs.version.value(2),
             Docs.groups.value(groups),
         ],
     )
-
-
-def embedded(chunk: Chunk) -> EmbeddedChunk:
-    """Return `chunk` of Docs with a value for its vector."""
-    return EmbeddedChunk(chunk=chunk, vector_values=[Docs.dense.value([1.0, 0.0])])
 
 
 def dense_params(
@@ -157,9 +172,7 @@ def test_opening_a_missing_collection_creates_it(
 def test_points_written_by_the_index_open_again(
     client: QdrantClient, collection: str
 ) -> None:
-    open_docs(client, collection).put(
-        [embedded(chunk(groups=[HR])), embedded(chunk(groups=[]))]
-    )
+    open_docs(client, collection).put([chunk(groups=[HR]), chunk(groups=[])])
 
     open_docs(client, collection)
 
@@ -168,7 +181,7 @@ def test_a_many_with_no_values_does_not_count_as_missing(
     client: QdrantClient, collection: str
 ) -> None:
     # Qdrant can't tell [] from a missing list; written_fields can.
-    open_docs(client, collection).put([embedded(chunk(groups=[]))])
+    open_docs(client, collection).put([chunk(groups=[])])
 
     open_docs(client, collection)
 
@@ -202,23 +215,26 @@ def test_sparse_values_written_by_the_index_open_again(
 ) -> None:
     index = open_hybrid(client, collection)
     index.put(
-        [
-            EmbeddedChunk(
-                chunk=Chunk(
-                    id=uuid.uuid4(),
-                    text="Article 1. Scope",
-                    field_values=[Hybrid.position.value(0)],
-                ),
-                vector_values=[
-                    Hybrid.dense.value([1.0, 0.0]),
-                    Hybrid.counted.value({3: 1.0}),
-                    Hybrid.learned.value({7: 0.5}),
-                ],
-            )
-        ]
+        [Chunk(id=uuid.uuid4(), text=TEXT, field_values=[Hybrid.position.value(0)])]
     )
 
     open_hybrid(client, collection)
+
+
+def test_an_embedder_that_does_not_fit_creates_no_collection(
+    client: QdrantClient, collection: str
+) -> None:
+    # The embedders are checked first: a wrong one in the settings must not leave an
+    # empty collection behind
+    with pytest.raises(ValueError, match="size"):
+        QdrantIndex.open(
+            schema=Docs,
+            client=client,
+            collection=collection,
+            embedders={Docs.dense: DenseRowsByText(default=(1.0, 0.0, 0.0))},
+        )
+
+    assert not client.collection_exists(collection)
 
 
 def test_a_sparse_vector_made_without_a_modifier_opens_as_none(

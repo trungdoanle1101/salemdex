@@ -9,17 +9,19 @@ No test reads IDF after a delete or an overwrite: the server goes on counting th
 points until it cleans its segments up, which no other backend can mirror.
 """
 
+import ast
 import math
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
 import pytest
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.filters import Everything
 from salemdex_retrieval.index import Index
 from salemdex_retrieval.schema import One, Schema
 from salemdex_retrieval.vectors import Sparse
+from tests.index.conftest import OpenIndex
 
 # Invented weights only
 
@@ -33,8 +35,35 @@ class Terms(Schema):
 type Rows = Sequence[Mapping[int, float]]
 
 
+class WeightsWrittenOut:
+    """A sparse embedder reading each text as the weights written in it: "{1: 2.0}".
+
+    Any other text, the probe's included, gets no weights. So a test writes the weights
+    of each chunk and each query where it uses them.
+    """
+
+    def embed_queries(self, texts: Sequence[str]) -> list[dict[int, float]]:
+        return [_read_weights(text) for text in texts]
+
+    def embed_passages(self, texts: Sequence[str]) -> list[dict[int, float]]:
+        return [_read_weights(text) for text in texts]
+
+
+def _read_weights(text: str) -> dict[int, float]:
+    try:
+        written = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return {}
+    return dict(written) if isinstance(written, dict) else {}
+
+
+def written_out(weights: Mapping[int, float]) -> str:
+    """Return the text `WeightsWrittenOut` reads as `weights`."""
+    return repr(dict(weights))
+
+
 @pytest.fixture
-def index_of(new_index: Callable[[type[Schema]], Index]) -> Callable[[Rows], Index]:
+def index_of(new_index: OpenIndex) -> Callable[[Rows], Index]:
     """Return a function opening an index of Terms, one chunk per row, at its position.
 
     Each chunk has the row as its value for both vectors, so a test picks the modifier
@@ -42,15 +71,16 @@ def index_of(new_index: Callable[[type[Schema]], Index]) -> Callable[[Rows], Ind
     """
 
     def open_with(rows: Rows) -> Index:
-        index = new_index(Terms)
+        weights = WeightsWrittenOut()
+        index = new_index(
+            Terms, embedders={Terms.learned: weights, Terms.counted: weights}
+        )
         index.put(
-            EmbeddedChunk(
-                chunk=Chunk(
-                    id=uuid.UUID(int=position + 1),
-                    text="Invented text",
-                    field_values=[Terms.position.value(position)],
-                ),
-                vector_values=[Terms.learned.value(row), Terms.counted.value(row)],
+            Chunk(
+                id=uuid.UUID(int=position + 1),
+                text="Invented text",
+                embedded_text=written_out(row),
+                field_values=[Terms.position.value(position)],
             )
             for position, row in enumerate(rows)
         )
@@ -63,7 +93,7 @@ def scores(
     index: Index, query: Mapping[int, float], *, vector: Sparse
 ) -> dict[int, float]:
     """Return each hit's score by its chunk's position, best first, from every chunk."""
-    hits = index.search(vector.query(query), where=Everything(), limit=10)
+    hits = index.search(written_out(query), vector=vector, where=Everything(), limit=10)
     return {hit.chunk[Terms.position]: hit.score for hit in hits}
 
 
@@ -139,10 +169,12 @@ def test_idf_counts_every_stored_chunk_not_only_those_where_matches(
     index_of: Callable[[Rows], Index],
 ) -> None:
     index = index_of([{1: 1.0}, {1: 1.0}, {2: 1.0}])
-    query = Terms.counted.query({1: 1.0})
+    query = written_out({1: 1.0})
 
-    everywhere = index.search(query, where=Everything(), limit=10)
-    only_first = index.search(query, where=Terms.position.in_([0]), limit=10)
+    everywhere = index.search(query, vector=Terms.counted, where=Everything(), limit=10)
+    only_first = index.search(
+        query, vector=Terms.counted, where=Terms.position.in_([0]), limit=10
+    )
 
     assert [hit.chunk[Terms.position] for hit in only_first] == [0]
     assert only_first[0].score == pytest.approx(idf(2, chunk_count=3))

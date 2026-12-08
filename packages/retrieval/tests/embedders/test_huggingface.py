@@ -16,9 +16,7 @@ import pytest
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.huggingface import HuggingFaceDenseEmbedder
 from salemdex_retrieval.embedders.protocol import (
-    DenseBinding,
     DenseEmbedder,
-    embed_chunks,
 )
 from salemdex_retrieval.filters import Everything
 from salemdex_retrieval.index import InMemoryIndex
@@ -102,12 +100,15 @@ def test_a_search_finds_the_passage_that_matches_the_query(
         )
         for i, text in enumerate(PASSAGES)
     ]
-    index = InMemoryIndex(schema=Chunks)
-    binding = DenseBinding(vector=Chunks.dense, embedder=embedder)
-    index.put(embed_chunks(chunks, bindings=[binding]))
+    index = InMemoryIndex(schema=Chunks, embedders={Chunks.dense: embedder})
+    index.put(chunks)
 
-    [query] = embedder.embed_queries(["How many days of annual leave do I get?"])
-    [best] = index.search(Chunks.dense.query(query), where=Everything(), limit=1)
+    [best] = index.search(
+        "How many days of annual leave do I get?",
+        vector=Chunks.dense,
+        where=Everything(),
+        limit=1,
+    )
 
     assert best.chunk.text == PASSAGES[2]
 

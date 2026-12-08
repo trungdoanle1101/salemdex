@@ -79,13 +79,16 @@ def make_worker(
         *, embedder: RecordingEmbedder | None = None, max_attempts: int = 3
     ) -> Worker:
         index = QdrantIndex.open(
-            schema=KbChunks, client=qdrant, collection=QDRANT_COLLECTION
+            schema=KbChunks,
+            client=qdrant,
+            collection=QDRANT_COLLECTION,
+            embedders={KbChunks.dense: embedder or RecordingEmbedder()},
         )
         return Worker(
             session_factory=services.session_factory,
             tools=JobTools(
                 profile_chooser=make_chooser(),
-                index_tools=make_index_tools(embedder or RecordingEmbedder(), index),
+                index_tools=make_index_tools(index),
                 file_store=file_store,
             ),
             max_attempts=max_attempts,
@@ -131,7 +134,10 @@ def run_smoke_test(
             http=http,
             probes=smoke.Probes(
                 index=QdrantIndex.open(
-                    schema=KbChunks, client=qdrant, collection=QDRANT_COLLECTION
+                    schema=KbChunks,
+                    client=qdrant,
+                    collection=QDRANT_COLLECTION,
+                    embedders={KbChunks.dense: RecordingEmbedder()},
                 ),
                 store_root=file_store_root,
             ),

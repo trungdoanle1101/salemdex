@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders import (
     BM25Embedder,
     SparseEmbedder,
@@ -308,24 +308,18 @@ def textbook_bm25(texts: list[str], query: str) -> dict[int, float]:
 
 def test_with_an_idf_vector_the_index_scores_passages_by_bm25() -> None:
     embedder = BM25Embedder(average_length=measure_average_length(TEXTS))
-    index = InMemoryIndex(schema=Docs)
+    index = InMemoryIndex(schema=Docs, embedders={Docs.terms: embedder})
     index.put(
-        EmbeddedChunk(
-            chunk=Chunk(
-                id=uuid.UUID(int=position + 1),
-                text=text,
-                field_values=[Docs.position.value(position)],
-            ),
-            vector_values=[Docs.terms.value(weights)],
+        Chunk(
+            id=uuid.UUID(int=position + 1),
+            text=text,
+            field_values=[Docs.position.value(position)],
         )
-        for position, (text, weights) in enumerate(
-            zip(TEXTS, embedder.embed_passages(TEXTS), strict=True)
-        )
+        for position, text in enumerate(TEXTS)
     )
     query = "how many leave days per year"
-    [asked] = embedder.embed_queries([query])
 
-    hits = index.search(Docs.terms.query(asked), where=Everything(), limit=10)
+    hits = index.search(query, vector=Docs.terms, where=Everything(), limit=10)
 
     expected = textbook_bm25(TEXTS, query)
     assert {hit.chunk[Docs.position] for hit in hits} == set(expected)

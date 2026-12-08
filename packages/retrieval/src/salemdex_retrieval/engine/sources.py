@@ -10,19 +10,15 @@ candidates. Keeping these objects here, out of statements, is what lets a statem
 stay plain data.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import assert_never
 
 from salemdex_retrieval.checks import to_stripped_str
 from salemdex_retrieval.embedders import VectorBinding
-from salemdex_retrieval.filters import Filter
+from salemdex_retrieval.filters import FilterParser
 from salemdex_retrieval.index import Index
-
-# The app's function reading a query into a filter on the schema's fields, or None
-# when the query names nothing to look up
-type FilterParser = Callable[[str], Filter | None]
 
 # Every kind of scan. A closed union: each `match` over it ends in `assert_never`,
 # so mypy points at every place that hasn't learned a new kind.

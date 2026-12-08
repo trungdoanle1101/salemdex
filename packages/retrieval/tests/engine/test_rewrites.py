@@ -103,11 +103,8 @@ def rewriting_engine(
         validity=validity if validity is not None else AlwaysValid(),
         indexes={
             "chunks": SearchableIndex(
-                index=scripted(dense=[A, B], title=[B]),
-                scans={
-                    "dense": vector_scan(embedder=embedder),
-                    "title": vector_scan(Chunks.title, embedder=embedder),
-                },
+                index=scripted(dense=[A, B], title=[B], embedder=embedder),
+                scans={"dense": vector_scan(), "title": vector_scan(Chunks.title)},
             )
         },
         rerankers={"spy": reranker} if reranker is not None else {},
@@ -424,16 +421,13 @@ def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
     embedder = SpyEmbedder()
     reranker = QuerySpyReranker()
     validity = SpyValidity()
-    index = scripted(dense=[A, B], title=[B])
+    index = scripted(dense=[A, B], title=[B], embedder=embedder)
     engine = Engine(
         validity=validity,
         indexes={
             "chunks": SearchableIndex(
                 index=index,
-                scans={
-                    "dense": vector_scan(embedder=embedder),
-                    "title": vector_scan(Chunks.title, embedder=embedder),
-                },
+                scans={"dense": vector_scan(), "title": vector_scan(Chunks.title)},
             )
         },
         rerankers={"spy": reranker},

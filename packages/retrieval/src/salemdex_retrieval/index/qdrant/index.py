@@ -14,6 +14,7 @@ points.
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final, Self, assert_never
 
 from qdrant_client import QdrantClient, models
@@ -21,12 +22,13 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 
 from salemdex_retrieval.checks import check_positive_int
 from salemdex_retrieval.chunks import Chunk, EmbeddedChunk, Hit
+from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
 from salemdex_retrieval.errors import SchemaMismatchError
-from salemdex_retrieval.filters import Filter
+from salemdex_retrieval.filters import Filter, FilterParser
+from salemdex_retrieval.index._embedders import Embedders
 from salemdex_retrieval.index.protocol import (
-    check_batch_matches_schema,
     check_filter_matches_schema,
-    check_query_matches_schema,
+    checked_lookups,
 )
 from salemdex_retrieval.index.qdrant.filters import build_qdrant_filter
 from salemdex_retrieval.index.qdrant.payload import (
@@ -47,6 +49,7 @@ from salemdex_retrieval.vectors import (
     SparseModifier,
     SparseQuery,
     SparseValue,
+    Vector,
     VectorQuery,
     VectorValue,
 )
@@ -83,64 +86,98 @@ class QdrantIndex:
     """
 
     def __init__(
-        self, *, schema: type[Schema], client: QdrantClient, collection: str
+        self,
+        *,
+        schema: type[Schema],
+        client: QdrantClient,
+        collection: str,
+        embedders: Mapping[Vector, DenseEmbedder | SparseEmbedder],
+        lookups: Mapping[str, FilterParser] = MappingProxyType({}),
     ) -> None:
-        """Wrap `collection` as an index, without checking it.
+        """Open the index stored in `collection`, after checking it and the embedders.
 
-        Use `open`, which checks the collection first; this skips those checks.
-
-        Args:
-            schema: The schema every chunk and every filter field must belong to.
-            client: An open client. The index doesn't close it; its owner does.
-            collection: The collection's name, already checked by `open`.
-        """
-        self.schema: Final = schema
-        self._client = client
-        self._collection = collection
-
-    @classmethod
-    def open(
-        cls, *, schema: type[Schema], client: QdrantClient, collection: str
-    ) -> Self:
-        """Open the index stored in `collection`, after checking it against `schema`.
-
-        Creates the collection if it's missing, with a named vector for each of the
-        schema's vectors, then checks the collection has exactly those: no vector
-        missing or extra, and each with the schema's settings. Then creates a payload
-        index for each `indexed=True` field and for `written_fields` that has none; an
-        index the schema doesn't ask for is left alone. Last, checks every stored point
-        was written with exactly the schema's fields, by counting `written_fields`
-        entries in Qdrant rather than reading the points. Safe to call again: a
-        collection that's already right is unchanged.
+        The embedders are checked and probed first, so a wrong one creates nothing in
+        Qdrant. Then creates the collection if it's missing, with a named vector for
+        each of the schema's vectors, and checks the collection has exactly those: no
+        vector missing or extra, and each with the schema's settings. Then creates a
+        payload index for each `indexed=True` field and for `written_fields` that has
+        none; an index the schema doesn't ask for is left alone. Last, checks every
+        stored point was written with exactly the schema's fields, by counting
+        `written_fields` entries in Qdrant rather than reading the points. Safe to
+        call again: a collection that's already right is unchanged.
 
         Args:
             schema: The schema every chunk and every filter field must belong to.
             client: An open client. The index doesn't close it; its owner does.
             collection: The collection's name.
-
-        Returns:
-            The index, ready for `put`, `find`, `delete`, `replace` and `search`.
+            embedders: The embedder filling each of the schema's vectors, keyed by the
+                vector itself (`KbChunks.dense`), never by its name. Each is probed
+                once as a query and once as a passage, so a wrong one fails here.
+            lookups: The parser behind each lookup scan a statement may name on this
+                index (`Index.lookups`).
 
         Raises:
-            SchemaMismatchError: The collection's vectors differ from the schema's:
-                one is missing, extra or set differently, or the collection holds one
-                unnamed vector. Qdrant can't change them in place, so re-index into a
-                new collection; nothing is created. Or a field's payload index has
-                another type than the schema needs; nothing is created, so drop that
-                index and open again. Or some stored points lack a field of the
-                schema, or hold one it doesn't define; the message counts them per
-                field. Re-index into a new collection.
-            TypeError: The schema declares a kind of vector this backend can't store.
+            SchemaMismatchError: `embedders` lacks a vector of the schema, or holds
+                one it doesn't declare; one error names every such vector. Or the
+                collection's vectors differ from the schema's: one is missing,
+                extra or set differently, or the collection holds one unnamed
+                vector. Qdrant can't change them in place, so re-index into a new
+                collection; nothing is created. Or a field's payload index has
+                another type than the schema needs; nothing is created, so drop
+                that index and open again. Or some stored points lack a field of
+                the schema, or hold one it doesn't define; the message counts them
+                per field. Re-index into a new collection.
+            TypeError: A vector is neither dense nor sparse, or is a kind this
+                backend can't store.
+            Exception: Probing an embedder failed: whatever it or its vector's check
+                raised (most often a `ValueError` for the wrong size), with a note
+                naming the vector.
         """
+        self._embedders = Embedders(embedders, schema=schema)
+        self._lookups: Final = checked_lookups(lookups, schema=schema)
         _ensure_collection(client=client, collection=collection, schema=schema)
         _check_vectors_fit_schema(client=client, collection=collection, schema=schema)
         _ensure_payload_indexes(client=client, collection=collection, schema=schema)
         _check_points_fit_schema(client=client, collection=collection, schema=schema)
-        return cls(schema=schema, client=client, collection=collection)
+        self.schema: Final = schema
+        self._client: Final = client
+        self._collection: Final = collection
 
-    def put(self, embedded_chunks: Iterable[EmbeddedChunk]) -> None:
-        """Store `embedded_chunks`, overwriting any stored chunk with the same id (`Index.put`)."""
-        self._store(check_batch_matches_schema(embedded_chunks, schema=self.schema))
+    @classmethod
+    def open(
+        cls,
+        *,
+        schema: type[Schema],
+        client: QdrantClient,
+        collection: str,
+        embedders: Mapping[Vector, DenseEmbedder | SparseEmbedder],
+        lookups: Mapping[str, FilterParser] = MappingProxyType({}),
+    ) -> Self:
+        """Open the index stored in `collection`, as the constructor does.
+
+        Reads as what it does at the call site: `QdrantIndex.open(…)` opens, creating
+        the collection when it's missing. Arguments, checks and errors are the
+        constructor's.
+
+        Returns:
+            The index, ready for `put`, `find`, `delete`, `replace` and `search`.
+        """
+        return cls(
+            schema=schema,
+            client=client,
+            collection=collection,
+            embedders=embedders,
+            lookups=lookups,
+        )
+
+    @property
+    def lookups(self) -> Mapping[str, FilterParser]:
+        """The parser behind each lookup scan (`Index.lookups`)."""
+        return self._lookups
+
+    def put(self, chunks: Iterable[Chunk]) -> None:
+        """Store `chunks`, overwriting any stored chunk with the same id (`Index.put`)."""
+        self._store(self._embedders.embed_chunks(chunks))
 
     def find(self, *, where: Filter) -> list[Chunk]:
         """Return the stored chunks that `where` matches (`Index.find`).
@@ -158,7 +195,7 @@ class QdrantIndex:
         check_filter_matches_schema(where, schema=self.schema)
         self._delete(build_qdrant_filter(where))
 
-    def replace(self, *, where: Filter, with_: Iterable[EmbeddedChunk]) -> None:
+    def replace(self, *, where: Filter, with_: Iterable[Chunk]) -> None:
         """Swap the chunks `where` matches for `with_` (`Index.replace`).
 
         Qdrant can't make the two steps atomic, so the new chunks are written first and
@@ -167,11 +204,13 @@ class QdrantIndex:
         fails, both stay stored; repeating the call finishes it.
         """
         check_filter_matches_schema(where, schema=self.schema)
-        batch = check_batch_matches_schema(with_, schema=self.schema)
+        batch = self._embedders.embed_chunks(with_)
         self._store(batch)
         self._delete(_left_over(where, kept=[embedded.chunk.id for embedded in batch]))
 
-    def search(self, query: VectorQuery, *, where: Filter, limit: int) -> list[Hit]:
+    def search(
+        self, query: str, *, vector: Vector, where: Filter, limit: int
+    ) -> list[Hit]:
         """Return the chunks `where` matches nearest to `query` (`Index.search`).
 
         One request: Qdrant applies `where` while it searches, never after. Scores are
@@ -187,20 +226,22 @@ class QdrantIndex:
         field the engine filters every search by with `indexed=True`.
 
         Raises:
-            SchemaMismatchError: `query` searches a vector that isn't in the schema, or
-                `where` uses a field that isn't; nothing is read. Or a matched point
-                doesn't hold a chunk of the schema; the message names it.
-            ValueError: `limit` isn't a positive `int`; nothing is read.
+            SchemaMismatchError: `vector` isn't in the schema, or `where` uses a
+                field that isn't; nothing is read. Or a matched point doesn't hold a
+                chunk of the schema; the message names it.
+            ValueError: `limit` isn't a positive `int`, or the embedder's row
+                doesn't fit `vector`; nothing is read.
+            TypeError: The embedder returned something that isn't a number or a
+                weight; nothing is read.
         """
         check_positive_int(limit, name="limit")
-        check_query_matches_schema(query, schema=self.schema)
         check_filter_matches_schema(where, schema=self.schema)
         response = self._client.query_points(
             collection_name=self._collection,
-            query=_to_qdrant_query(query),
+            query=_to_qdrant_query(self._embedders.embed_query(query, vector=vector)),
             query_filter=build_qdrant_filter(where),
             limit=limit,
-            using=query.vector.name,
+            using=vector.name,
             with_payload=True,
             with_vectors=False,
         )

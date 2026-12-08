@@ -11,7 +11,7 @@ import io
 import logging
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -38,18 +38,19 @@ from kb_server.storage.repositories.files import StoredFileRepository
 from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.storage.repositories.jobs import JobRepository
 from salemdex_retrieval import Chunk as IndexChunk
-from salemdex_retrieval import EmbeddedChunk, Everything
+from salemdex_retrieval import Everything
 from salemdex_retrieval.chunks import Hit
-from salemdex_retrieval.filters import Filter
+from salemdex_retrieval.filters import Filter, FilterParser
 from salemdex_retrieval.index import Index, InMemoryIndex
 from salemdex_retrieval.schema import Schema
-from salemdex_retrieval.vectors import VectorQuery
+from salemdex_retrieval.vectors import Vector
 from tests.indexing.test_handlers import (
     EMBEDDER,
     INDEX_LABEL,
     REGULATION,
     VN_REGULATION,
     RecordingEmbedder,
+    embedding_index,
     make_chooser,
     make_index_tools,
 )
@@ -116,8 +117,8 @@ def embedder() -> RecordingEmbedder:
 
 
 @pytest.fixture
-def index() -> InMemoryIndex:
-    return InMemoryIndex(schema=KbChunks)
+def index(embedder: RecordingEmbedder) -> InMemoryIndex:
+    return embedding_index(embedder)
 
 
 @pytest.fixture
@@ -128,7 +129,10 @@ def make_worker(
     embedder: RecordingEmbedder,
     clock: FakeClock,
 ) -> MakeWorker:
-    """make_worker(embedder=…, max_attempts=…, store=…, index=…): a worker over the test's rows and index."""
+    """make_worker(embedder=…, max_attempts=…, store=…, index=…): a worker over the test's rows and index.
+
+    An embedder given gets its own empty index, since an index holds its embedder.
+    """
 
     def make(
         *,
@@ -139,7 +143,10 @@ def make_worker(
     ) -> Worker:
         tools = JobTools(
             profile_chooser=make_chooser(),
-            index_tools=make_index_tools(embedder_ or embedder, index_ or index),
+            index_tools=make_index_tools(
+                index_
+                or (embedding_index(embedder_) if embedder_ is not None else index)
+            ),
             file_store=store or file_store,
         )
         return Worker(
@@ -193,8 +200,12 @@ class WatchedIndex:
     def schema(self) -> type[Schema]:
         return self._inner.schema
 
-    def put(self, embedded_chunks: Iterable[EmbeddedChunk]) -> None:
-        self._inner.put(embedded_chunks)
+    @property
+    def lookups(self) -> Mapping[str, FilterParser]:
+        return self._inner.lookups
+
+    def put(self, chunks: Iterable[IndexChunk]) -> None:
+        self._inner.put(chunks)
 
     def find(self, *, where: Filter) -> list[IndexChunk]:
         return self._inner.find(where=where)
@@ -205,15 +216,17 @@ class WatchedIndex:
             raise ConnectionError("Điều 1 couldn't be deleted")
         self._inner.delete(where=where)
 
-    def replace(self, *, where: Filter, with_: Iterable[EmbeddedChunk]) -> None:
+    def replace(self, *, where: Filter, with_: Iterable[IndexChunk]) -> None:
         self._inner.replace(where=where, with_=with_)
         held = self._inner.find(where=Everything())
         self.versions_after_replace.append(
             {chunk[KbChunks.document_version] for chunk in held}
         )
 
-    def search(self, query: VectorQuery, *, where: Filter, limit: int) -> list[Hit]:
-        return self._inner.search(query, where=where, limit=limit)
+    def search(
+        self, query: str, *, vector: Vector, where: Filter, limit: int
+    ) -> list[Hit]:
+        return self._inner.search(query, vector=vector, where=where, limit=limit)
 
 
 class StopOnFirstWait(threading.Event):

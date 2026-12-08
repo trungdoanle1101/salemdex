@@ -14,14 +14,16 @@ from typing import Final, assert_never
 
 from salemdex_retrieval.checks import check_positive_int
 from salemdex_retrieval.chunks import Chunk, EmbeddedChunk, Hit
+from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
 from salemdex_retrieval.filters import (
     Filter,
+    FilterParser,
     build_chunk_matcher,
 )
+from salemdex_retrieval.index._embedders import Embedders
 from salemdex_retrieval.index.protocol import (
-    check_batch_matches_schema,
     check_filter_matches_schema,
-    check_query_matches_schema,
+    checked_lookups,
 )
 from salemdex_retrieval.schema import Schema
 from salemdex_retrieval.vectors import (
@@ -30,6 +32,7 @@ from salemdex_retrieval.vectors import (
     DenseValue,
     SparseQuery,
     SparseValue,
+    Vector,
     VectorQuery,
 )
 
@@ -47,13 +50,45 @@ class InMemoryIndex:
         schema: The schema every chunk and every filter field must belong to.
     """
 
-    def __init__(self, *, schema: type[Schema]) -> None:
+    def __init__(
+        self,
+        *,
+        schema: type[Schema],
+        embedders: Mapping[Vector, DenseEmbedder | SparseEmbedder],
+        lookups: Mapping[str, FilterParser] = MappingProxyType({}),
+    ) -> None:
+        """Build an empty index of `schema`, embedding with `embedders`.
+
+        Args:
+            schema: The schema every chunk and every filter field must belong to.
+            embedders: The embedder filling each of the schema's vectors, keyed by the
+                vector itself (`KbChunks.dense`), never by its name. Each is probed
+                once as a query and once as a passage, so a wrong one fails here.
+            lookups: The parser behind each lookup scan a statement may name on this
+                index (`Index.lookups`).
+
+        Raises:
+            SchemaMismatchError: `embedders` lacks a vector of the schema, or holds
+                one it doesn't declare; one error names every such vector.
+            TypeError: A vector is neither dense nor sparse.
+            Exception: Probing an embedder failed: whatever it or its vector's check
+                raised (most often a `ValueError` for the wrong size), with a note
+                naming the vector.
+        """
         self.schema: Final = schema
+        self._embedders = Embedders(embedders, schema=schema)
+        self._lookups: Final = checked_lookups(lookups, schema=schema)
         self._embedded_chunks: dict[uuid.UUID, EmbeddedChunk] = {}
 
-    def put(self, embedded_chunks: Iterable[EmbeddedChunk]) -> None:
-        """Store `embedded_chunks`, overwriting any stored chunk with the same id (`Index.put`)."""
-        for embedded in check_batch_matches_schema(embedded_chunks, schema=self.schema):
+    @property
+    def lookups(self) -> Mapping[str, FilterParser]:
+        """The parser behind each lookup scan (`Index.lookups`)."""
+        return self._lookups
+
+    def put(self, chunks: Iterable[Chunk]) -> None:
+        """Embed `chunks` and store them, overwriting any with the same id (`Index.put`)."""
+        embedded_chunks = self._embedders.embed_chunks(chunks)
+        for embedded in embedded_chunks:
             self._embedded_chunks[embedded.chunk.id] = embedded
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -72,16 +107,18 @@ class InMemoryIndex:
         matches = build_chunk_matcher(where)
         self._remove(matches)
 
-    def replace(self, *, where: Filter, with_: Iterable[EmbeddedChunk]) -> None:
+    def replace(self, *, where: Filter, with_: Iterable[Chunk]) -> None:
         """Swap the chunks `where` matches for `with_` (`Index.replace`)."""
         check_filter_matches_schema(where, schema=self.schema)
         matches = build_chunk_matcher(where)
-        batch = check_batch_matches_schema(with_, schema=self.schema)
+        batch = self._embedders.embed_chunks(with_)
         self._remove(matches)
         for embedded in batch:
             self._embedded_chunks[embedded.chunk.id] = embedded
 
-    def search(self, query: VectorQuery, *, where: Filter, limit: int) -> list[Hit]:
+    def search(
+        self, query: str, *, vector: Vector, where: Filter, limit: int
+    ) -> list[Hit]:
         """Return the chunks `where` matches nearest to `query` (`Index.search`).
 
         Scores every matching chunk, then keeps the best `limit`. Equal scores keep the
@@ -93,16 +130,21 @@ class InMemoryIndex:
         matches: what a Qdrant server counts by default.
         """
         check_positive_int(limit, name="limit")
-        check_query_matches_schema(query, schema=self.schema)
         check_filter_matches_schema(where, schema=self.schema)
         matches = build_chunk_matcher(where)
+        embedded_query = self._embedders.embed_query(query, vector=vector)
 
-        if isinstance(query, SparseQuery) and query.vector.modifier == "idf":
-            query = _weighted_by_idf(query, stored=self._embedded_chunks.values())
+        if (
+            isinstance(embedded_query, SparseQuery)
+            and embedded_query.vector.modifier == "idf"
+        ):
+            embedded_query = _weighted_by_idf(
+                embedded_query, stored=self._embedded_chunks.values()
+            )
         hits = [
-            Hit(chunk=embedded.chunk, score=_score(embedded, query=query))
+            Hit(chunk=embedded.chunk, score=_score(embedded, query=embedded_query))
             for embedded in self._embedded_chunks.values()
-            if matches(embedded.chunk) and _shares_an_id(embedded, query=query)
+            if matches(embedded.chunk) and _shares_an_id(embedded, query=embedded_query)
         ]
         return heapq.nlargest(limit, hits, key=lambda hit: hit.score)
 

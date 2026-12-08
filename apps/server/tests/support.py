@@ -24,7 +24,7 @@ from salemdex_retrieval import Chunk, Engine, SearchableIndex, VectorScan
 from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import PreparedStatement, Validity
-from salemdex_retrieval.index import Index
+from salemdex_retrieval.index import Index, InMemoryIndex
 from salemdex_retrieval.rerankers.fake import FakeReranker
 
 PASSWORD = "correct horse battery"
@@ -35,6 +35,13 @@ QUESTION = "nghỉ phép năm"
 SEARCH_BINDING = DenseBinding(
     vector=KbChunks.dense, embedder=FakeDenseEmbedder(size=KbChunks.dense.size)
 )
+
+
+def search_index() -> InMemoryIndex:
+    """Return an empty in-memory index of `KbChunks`, embedding with the fake model."""
+    return InMemoryIndex(
+        schema=KbChunks, embedders={KbChunks.dense: SEARCH_BINDING.embedder}
+    )
 
 
 def prepare_search(index: Index, *, validity: Validity) -> PreparedStatement:

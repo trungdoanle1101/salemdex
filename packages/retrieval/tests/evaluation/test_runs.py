@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
@@ -49,31 +49,45 @@ NOTES = [
 ]
 
 
+class TitleOfEachBody:
+    """The title vector's embedder: embeds a note's title where it's given its body.
+
+    A chunk has one embedded text, its body, which every vector's embedder reads. This
+    looks each body's title up, so the two vectors still hold different words. Any
+    other text, a query or the probe, is embedded as it is.
+    """
+
+    def __init__(self) -> None:
+        self._titles = {body: title for _, body, title in NOTES}
+
+    def embed_queries(self, texts: Sequence[str]) -> list[list[float]]:
+        return EMBEDDER.embed_queries(texts)
+
+    def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
+        return EMBEDDER.embed_passages([self._titles.get(t, t) for t in texts])
+
+
 def build_index() -> InMemoryIndex:
-    index = InMemoryIndex(schema=Notes)
+    index = InMemoryIndex(
+        schema=Notes,
+        embedders={Notes.body: EMBEDDER, Notes.title: TitleOfEachBody()},
+    )
     # Each note's position counts from 0 within its document
     index.put(
-        embed_note(document, body, title, position=i % 3)
-        for i, (document, body, title) in enumerate(NOTES)
+        note(document, body, position=i % 3)
+        for i, (document, body, _) in enumerate(NOTES)
     )
     return index
 
 
-def embed_note(document: str, body: str, title: str, *, position: int) -> EmbeddedChunk:
-    """Return a note whose body vector embeds `body` and title vector `title`."""
-    [body_numbers, title_numbers] = EMBEDDER.embed_passages([body, title])
-    return EmbeddedChunk(
-        chunk=Chunk(
-            id=uuid.uuid4(),
-            text=body,
-            field_values=[
-                Notes.document.value(document),
-                Notes.position.value(position),
-            ],
-        ),
-        vector_values=[
-            Notes.body.value(body_numbers),
-            Notes.title.value(title_numbers),
+def note(document: str, body: str, *, position: int) -> Chunk:
+    """Return a note of `document` holding `body`."""
+    return Chunk(
+        id=uuid.uuid4(),
+        text=body,
+        field_values=[
+            Notes.document.value(document),
+            Notes.position.value(position),
         ],
     )
 

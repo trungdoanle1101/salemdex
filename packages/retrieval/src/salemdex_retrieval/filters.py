@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 # Any filter, whatever its field's type: what searches, writes and backends accept.
 type Filter = Equals[Any] | In[Any] | AnyOf[Any] | And | Or | Not | Everything
 
+# The app's function reading a query into a filter on the schema's fields, or None
+# when the query names nothing to look up
+type FilterParser = Callable[[str], Filter | None]
+
 
 @dataclass(frozen=True, kw_only=True)
 class Equals[T]:

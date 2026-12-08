@@ -208,12 +208,15 @@ def test_a_search_finds_the_passage_that_matches_the_query(
         Chunk(id=uuid.uuid4(), text=text, field_values=[Docs.position.value(position)])
         for position, text in enumerate(passages)
     ]
-    binding = SparseBinding(vector=Docs.lexical, embedder=embedder)
-    index = InMemoryIndex(schema=Docs)
-    index.put(embed_chunks(chunks, bindings=[binding]))
-    [asked] = embedder.embed_queries(["How many days off do I get each year?"])
+    index = InMemoryIndex(schema=Docs, embedders={Docs.lexical: embedder})
+    index.put(chunks)
 
-    [best] = index.search(Docs.lexical.query(asked), where=Everything(), limit=1)
+    [best] = index.search(
+        "How many days off do I get each year?",
+        vector=Docs.lexical,
+        where=Everything(),
+        limit=1,
+    )
 
     assert best.chunk[Docs.position] == 2
 

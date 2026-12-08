@@ -19,7 +19,6 @@ from sqlalchemy import Connection, Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from kb_server.app import create_app
-from kb_server.domain.chunks import KbChunks
 from kb_server.domain.collections import Collection
 from kb_server.domain.documents import Document
 from kb_server.domain.users import User, UserRole
@@ -41,16 +40,17 @@ from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.storage.repositories.jobs import JobRepository
 from kb_server.storage.repositories.users import UserRepository
 from kb_server.wiring import Services, build_search_service
-from salemdex_retrieval.embedders import embed_chunks
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from tests.support import (
     MAX_UPLOAD_MB,
     PASSWORD,
-    SEARCH_BINDING,
     FakeClock,
     add_stored_file,
     answering_chunk,
     prepare_search,
+)
+from tests.support import (
+    search_index as empty_search_index,
 )
 
 SERVER_DIR = Path(__file__).parents[1]
@@ -273,7 +273,7 @@ def client(services: Services) -> Iterator[TestClient]:
 
 @pytest.fixture
 def search_index() -> InMemoryIndex:
-    return InMemoryIndex(schema=KbChunks)
+    return empty_search_index()
 
 
 @pytest.fixture
@@ -323,7 +323,7 @@ def publish(
             )
             for version in versions
         ]
-        search_index.put(embed_chunks(chunks, bindings=[SEARCH_BINDING]))
+        search_index.put(chunks)
         documents.set_indexed_version(document.id, 1)
         session.flush()
         return document

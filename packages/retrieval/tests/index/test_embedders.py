@@ -1,21 +1,19 @@
-"""An index paired with its embedders: checked when built, embedding what goes in.
+"""The pairing every backend holds: checked when built, embedding chunks and queries.
 
-How the plain index stores and selects chunks is in `test_contract.py`; how chunks are
-embedded, batch by batch, is in `tests/embedders/test_embed_chunks.py`.
+How a backend writes what it embeds is in `test_contract.py`; how chunks are embedded,
+batch by batch, is in `tests/embedders/test_embed_chunks.py`.
 """
 
 import re
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 
 import pytest
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
 from salemdex_retrieval.errors import SchemaMismatchError
-from salemdex_retrieval.filters import Everything, Filter
-from salemdex_retrieval.index import InMemoryIndex
-from salemdex_retrieval.index.embedding import EmbeddingIndex
+from salemdex_retrieval.index._embedders import Embedders
 from salemdex_retrieval.schema import One, Schema
 from salemdex_retrieval.vectors import Dense, Sparse, Vector
 
@@ -31,6 +29,10 @@ class Lookalike(Schema):
 
     position = One(int)
     body = Dense(size=2, distance="cosine")
+
+
+class Other(Schema):
+    position = One(int)
 
 
 class DenseFake:
@@ -76,24 +78,6 @@ class SparseFake:
         return [{len(text): self.marker} for text in texts]
 
 
-class RecordingIndex(InMemoryIndex):
-    """An in-memory index that also keeps every embedded chunk it was given."""
-
-    def __init__(self, *, schema: type[Schema]) -> None:
-        super().__init__(schema=schema)
-        self.written: list[EmbeddedChunk] = []
-
-    def put(self, embedded_chunks: Iterable[EmbeddedChunk]) -> None:
-        batch = list(embedded_chunks)
-        self.written.extend(batch)
-        super().put(batch)
-
-    def replace(self, *, where: Filter, with_: Iterable[EmbeddedChunk]) -> None:
-        batch = list(with_)
-        self.written.extend(batch)
-        super().replace(where=where, with_=batch)
-
-
 def chunk(position: int, *, embedded_text: str = "text") -> Chunk:
     return Chunk(
         id=uuid.uuid4(),
@@ -104,18 +88,14 @@ def chunk(position: int, *, embedded_text: str = "text") -> Chunk:
 
 
 def build(
-    index: InMemoryIndex | None = None,
     *,
     body: DenseEmbedder | SparseEmbedder | None = None,
     terms: DenseEmbedder | SparseEmbedder | None = None,
-) -> EmbeddingIndex:
-    """Return an embedding index of `Hybrid`, with fakes for any embedder not given."""
-    return EmbeddingIndex(
-        index=index or RecordingIndex(schema=Hybrid),
-        embedders={
-            Hybrid.body: body or DenseFake(),
-            Hybrid.terms: terms or SparseFake(),
-        },
+) -> Embedders:
+    """Return the embedders of `Hybrid`, with fakes for any embedder not given."""
+    return Embedders(
+        {Hybrid.body: body or DenseFake(), Hybrid.terms: terms or SparseFake()},
+        schema=Hybrid,
     )
 
 
@@ -128,9 +108,7 @@ def probe_note(vector: Vector) -> str:
 
 def test_a_vector_without_an_embedder_is_refused_naming_it() -> None:
     with pytest.raises(SchemaMismatchError, match="vectors missing: terms"):
-        EmbeddingIndex(
-            index=InMemoryIndex(schema=Hybrid), embedders={Hybrid.body: DenseFake()}
-        )
+        Embedders({Hybrid.body: DenseFake()}, schema=Hybrid)
 
 
 def test_an_embedder_for_a_same_named_vector_of_another_schema_is_refused() -> None:
@@ -138,20 +116,26 @@ def test_an_embedder_for_a_same_named_vector_of_another_schema_is_refused() -> N
         SchemaMismatchError,
         match=re.escape("vectors not in Hybrid: body (another schema's vector)"),
     ):
-        EmbeddingIndex(
-            index=InMemoryIndex(schema=Hybrid),
-            embedders={Lookalike.body: DenseFake(), Hybrid.terms: SparseFake()},
+        Embedders(
+            {Lookalike.body: DenseFake(), Hybrid.terms: SparseFake()}, schema=Hybrid
         )
 
 
 def test_every_mismatched_vector_is_named_in_one_error() -> None:
     with pytest.raises(SchemaMismatchError) as caught:
-        EmbeddingIndex(
-            index=InMemoryIndex(schema=Hybrid), embedders={Lookalike.body: DenseFake()}
-        )
+        Embedders({Lookalike.body: DenseFake()}, schema=Hybrid)
 
     assert "body (another schema's vector)" in str(caught.value)
     assert "vectors missing: body, terms" in str(caught.value)
+
+
+def test_a_schema_without_vectors_takes_no_embedders() -> None:
+    embedders = Embedders({}, schema=Other)
+
+    written = Chunk(id=uuid.uuid4(), text="t", field_values=[Other.position.value(0)])
+    [embedded] = embedders.embed_chunks([written])
+    assert embedded.chunk == written
+    assert embedded.vector_values == {}
 
 
 # Checked when built: the probe
@@ -193,18 +177,47 @@ def test_an_embedder_failing_on_one_side_alone_is_refused_with_its_own_error(
     assert probe_note(Hybrid.body) in caught.value.__notes__
 
 
-# Writing
+@pytest.mark.parametrize("rows", [0, 2])
+@pytest.mark.parametrize("vector", [Hybrid.body, Hybrid.terms], ids=["dense", "sparse"])
+def test_an_embedder_giving_other_than_one_row_for_a_query_is_refused(
+    rows: int, vector: Vector
+) -> None:
+    class Miscounting:
+        def __init__(self, inner: DenseEmbedder | SparseEmbedder) -> None:
+            self.inner = inner
+
+        def embed_queries(self, texts: Sequence[str]) -> Sequence[object]:
+            [row] = self.inner.embed_queries(texts)
+            return [row] * rows
+
+        def embed_passages(self, texts: Sequence[str]) -> Sequence[object]:
+            return self.inner.embed_passages(texts)
+
+    fakes: dict[Vector, DenseEmbedder | SparseEmbedder] = {
+        Hybrid.body: DenseFake(),
+        Hybrid.terms: SparseFake(),
+    }
+    fakes[vector] = Miscounting(fakes[vector])  # type: ignore[assignment]
+
+    with pytest.raises(
+        ValueError, match=f"vector {vector.name!r} returned {rows} rows for one query"
+    ) as caught:
+        Embedders(fakes, schema=Hybrid)
+
+    assert probe_note(vector) in caught.value.__notes__
 
 
-def test_put_stores_each_chunk_with_its_vectors_from_their_own_embedders() -> None:
-    index = RecordingIndex(schema=Hybrid)
-    chunk_index = build(index, body=DenseFake(marker=7.0), terms=SparseFake(marker=3.0))
+# Embedding chunks
+
+
+def test_each_chunk_gets_its_vectors_from_their_own_embedders() -> None:
+    embedders = build(body=DenseFake(marker=7.0), terms=SparseFake(marker=3.0))
     first, second = chunk(0, embedded_text="ab"), chunk(1, embedded_text="abcd")
 
-    chunk_index.put([first, second])
+    embedded = embedders.embed_chunks([first, second])
 
-    assert [embedded.chunk for embedded in index.written] == [first, second]
-    assert [embedded.vector_values for embedded in index.written] == [
+    assert [e.chunk for e in embedded] == [first, second]
+    assert [e.vector_values for e in embedded] == [
         {
             Hybrid.body: Hybrid.body.value([2, 7]),
             Hybrid.terms: Hybrid.terms.value({2: 3}),
@@ -214,51 +227,22 @@ def test_put_stores_each_chunk_with_its_vectors_from_their_own_embedders() -> No
             Hybrid.terms: Hybrid.terms.value({4: 3}),
         },
     ]
-    assert sorted(found.id for found in index.find(where=Everything())) == sorted(
-        [first.id, second.id]
-    )
 
 
-def test_put_takes_any_iterable_of_chunks_such_as_a_generator() -> None:
-    index = RecordingIndex(schema=Hybrid)
+def test_chunks_may_come_from_any_iterable_such_as_a_generator() -> None:
+    embedded = build().embed_chunks(chunk(position) for position in range(3))
 
-    build(index).put(chunk(position) for position in range(3))
-
-    assert len(index.find(where=Everything())) == 3
+    assert len(embedded) == 3
 
 
-def test_replace_swaps_the_matched_chunks_for_the_new_ones_embedded() -> None:
-    index = RecordingIndex(schema=Hybrid)
-    chunk_index = build(index)
-    kept, replaced = chunk(0), chunk(1)
-    chunk_index.put([kept, replaced])
-    new = chunk(1, embedded_text="new")
-
-    chunk_index.replace(where=Hybrid.position.eq(1), with_=[new])
-
-    assert index.written[-1].chunk == new
-    assert index.written[-1].vector_values[Hybrid.body] == Hybrid.body.value([3, 1])
-    assert {found.id for found in chunk_index.find(where=Everything())} == {
-        kept.id,
-        new.id,
-    }
-
-
-def test_replace_leaves_the_stored_chunks_alone_when_embedding_fails() -> None:
+def test_each_vectors_texts_are_embedded_in_one_batch() -> None:
     body = DenseFake()
-    chunk_index = build(body=body)
-    stored = chunk(0)
-    chunk_index.put([stored])
-    body.failing = "passages"
+    embedders = build(body=body)
+    batches_after_the_probe = len(body.passage_batches)
 
-    with pytest.raises(RuntimeError):
-        chunk_index.replace(where=Everything(), with_=[chunk(1)])
+    embedders.embed_chunks([chunk(0, embedded_text="a"), chunk(1, embedded_text="b")])
 
-    assert chunk_index.find(where=Everything()) == [stored]
-
-
-class Other(Schema):
-    position = One(int)
+    assert body.passage_batches[batches_after_the_probe:] == [["a", "b"]]
 
 
 @pytest.mark.parametrize(
@@ -279,57 +263,58 @@ class Other(Schema):
         ),
     ],
 )
-@pytest.mark.parametrize("write", ["put", "replace"])
 def test_a_chunk_that_doesnt_fit_is_refused_before_any_embedder_runs(
-    wrong: Chunk, write: str
+    wrong: Chunk,
 ) -> None:
     body = DenseFake()
-    chunk_index = build(body=body)
+    embedders = build(body=body)
     batches_after_the_probe = list(body.passage_batches)
 
     with pytest.raises(SchemaMismatchError, match=str(wrong.id)):
-        if write == "put":
-            chunk_index.put([chunk(0), wrong])
-        else:
-            chunk_index.replace(where=Everything(), with_=[chunk(0), wrong])
+        embedders.embed_chunks([chunk(0), wrong])
 
     assert body.passage_batches == batches_after_the_probe
-    assert chunk_index.find(where=Everything()) == []
 
 
-def test_delete_removes_the_matched_chunks() -> None:
-    chunk_index = build()
-    kept = chunk(0)
-    chunk_index.put([kept, chunk(1)])
+def test_two_chunks_sharing_an_id_are_refused_before_any_embedder_runs() -> None:
+    body = DenseFake()
+    embedders = build(body=body)
+    batches_after_the_probe = list(body.passage_batches)
+    repeated = chunk(0)
 
-    chunk_index.delete(where=Hybrid.position.eq(1))
+    with pytest.raises(ValueError, match=f"duplicate chunk {repeated.id}"):
+        embedders.embed_chunks([repeated, chunk(1), repeated])
 
-    assert chunk_index.find(where=Everything()) == [kept]
+    assert body.passage_batches == batches_after_the_probe
 
 
-# Searching
+# Embedding queries
 
 
 def test_a_query_is_embedded_by_its_vectors_embedder() -> None:
-    chunk_index = build(body=DenseFake(marker=7.0), terms=SparseFake(marker=3.0))
+    embedders = build(body=DenseFake(marker=7.0), terms=SparseFake(marker=3.0))
 
-    assert chunk_index.embed_query("abc", vector=Hybrid.body) == Hybrid.body.query(
-        [3, 7]
-    )
-    assert chunk_index.embed_query("abc", vector=Hybrid.terms) == Hybrid.terms.query(
+    assert embedders.embed_query("abc", vector=Hybrid.body) == Hybrid.body.query([3, 7])
+    assert embedders.embed_query("abc", vector=Hybrid.terms) == Hybrid.terms.query(
         {3: 3}
     )
 
 
+def test_a_query_is_embedded_as_a_query_not_as_a_passage() -> None:
+    body = DenseFake()
+    embedders = build(body=body)
+    body.failing = "passages"
+
+    assert embedders.embed_query("abc", vector=Hybrid.body) == Hybrid.body.query([3, 1])
+
+
 def test_a_query_for_a_vector_of_another_schema_is_refused_naming_it() -> None:
-    with pytest.raises(ValueError, match=re.escape("vector 'body' isn't in Hybrid")):
+    with pytest.raises(
+        SchemaMismatchError,
+        match=re.escape("vector 'body' (another schema's vector) not in schema Hybrid"),
+    ):
         build().embed_query("abc", vector=Lookalike.body)
 
 
-def test_the_schema_and_the_plain_index_are_those_it_was_built_with() -> None:
-    index = RecordingIndex(schema=Hybrid)
-
-    chunk_index = build(index)
-
-    assert chunk_index.schema is Hybrid
-    assert chunk_index.index is index
+def test_the_schema_is_the_one_it_was_built_with() -> None:
+    assert build().schema is Hybrid

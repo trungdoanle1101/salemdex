@@ -5,12 +5,10 @@ from contextlib import contextmanager
 import pytest
 
 from kb_server import app as app_module
-from kb_server.domain.chunks import KbChunks
 from kb_server.search.validity import ServedVersionsOnly
 from kb_server.wiring import Services
 from salemdex_retrieval.engine import PreparedStatement
-from salemdex_retrieval.index.in_memory import InMemoryIndex
-from tests.support import prepare_search
+from tests.support import prepare_search, search_index
 
 
 def test_starting_the_api_logs_the_statement_search_runs(
@@ -19,7 +17,7 @@ def test_starting_the_api_logs_the_statement_search_runs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     prepared = prepare_search(
-        InMemoryIndex(schema=KbChunks),
+        search_index(),
         validity=ServedVersionsOnly(services.session_factory),
     )
 

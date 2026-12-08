@@ -25,9 +25,7 @@ from salemdex_retrieval import (
     scan,
     search,
 )
-from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import embed_chunks
 from salemdex_retrieval.engine import (
     AlwaysValid,
     Found,
@@ -68,7 +66,7 @@ class CountingIndex(InMemoryIndex):
     """An in-memory index recording how many chunks each `find` returned."""
 
     def __init__(self) -> None:
-        super().__init__(schema=Docs)
+        super().__init__(schema=Docs, embedders={Docs.dense: EMBEDDER})
         self.finds: list[int] = []
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -123,11 +121,7 @@ def stored_index(chunks: Sequence[Chunk] | None = None) -> CountingIndex:
             for position in range(10)
         ]
     index = CountingIndex()
-    index.put(
-        embed_chunks(
-            chunks, bindings=[DenseBinding(vector=Docs.dense, embedder=EMBEDDER)]
-        )
-    )
+    index.put(chunks)
     return index
 
 

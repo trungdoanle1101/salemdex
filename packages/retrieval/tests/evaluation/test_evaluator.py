@@ -4,7 +4,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 
 import pytest
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
+from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
@@ -53,7 +53,7 @@ class CountingIndex(InMemoryIndex):
     """An in-memory index counting how often its chunks are read."""
 
     def __init__(self) -> None:
-        super().__init__(schema=Notes)
+        super().__init__(schema=Notes, embedders={Notes.body: EMBEDDER})
         self.finds = 0
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -63,17 +63,13 @@ class CountingIndex(InMemoryIndex):
 
 def build_index() -> CountingIndex:
     index = CountingIndex()
-    index.put(embed_note(document, text) for document, text in NOTES)
+    index.put(note(document, text) for document, text in NOTES)
     return index
 
 
-def embed_note(document: str, text: str) -> EmbeddedChunk:
-    [numbers] = EMBEDDER.embed_passages([text])
-    return EmbeddedChunk(
-        chunk=Chunk(
-            id=uuid.uuid4(), text=text, field_values=[Notes.document.value(document)]
-        ),
-        vector_values=[Notes.body.value(numbers)],
+def note(document: str, text: str) -> Chunk:
+    return Chunk(
+        id=uuid.uuid4(), text=text, field_values=[Notes.document.value(document)]
     )
 
 
@@ -137,7 +133,7 @@ def test_the_corpus_is_a_snapshot_chunks_indexed_later_arent_in_it() -> None:
     index = build_index()
     evaluator = Evaluator.from_index([question("q-01")], index=index)
 
-    index.put([embed_note("handbook", "a note written later")])
+    index.put([note("handbook", "a note written later")])
 
     assert len(evaluator.corpus) == len(NOTES)
 
