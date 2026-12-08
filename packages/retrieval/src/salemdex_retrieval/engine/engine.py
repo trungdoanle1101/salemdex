@@ -488,7 +488,13 @@ class PreparedStatement:
         if limit is not None:
             check_positive_int(limit, name="limit")
         self._check_filter(where)
-        return self._execute(query, limit=limit, where=where, query_label=AS_ASKED)
+        return self._execute(
+            query,
+            limit=limit,
+            where=where,
+            rewritten=self._engine._rewrite(query, rewriters_used=self._rewriters_used),
+            query_label=AS_ASKED,
+        )
 
     def _execute(
         self,
@@ -496,25 +502,25 @@ class PreparedStatement:
         *,
         limit: int | None,
         where: Filter,
+        rewritten: Rewrites,
         query_label: OriginalQuery,
     ) -> SearchResult:
-        """Run the statement for `query`, already checked, labelled `query_label`.
+        """Run the statement for `query`, already checked, its rewrites `rewritten`.
 
-        `execute` runs it on the query as asked; a fan-out runs it once per
-        decomposed query, labelled `Decomposed`.
+        The callers run the rewrites, so a fan-out can wait for every decomposed
+        query's at once. `query_label` names the query in the trail: `AS_ASKED` for
+        the query as asked, `Decomposed` for a decomposed query.
 
         Raises:
-            TypeError: A score, a vector number, a lookup's parse or a rewriter's
-                reply has the wrong type (see `execute`).
+            TypeError: A score, a vector number or a lookup's parse has the wrong
+                type (see `execute`).
             ValueError: An embedder or a reranker returned the wrong number of rows
                 or scores, or a number that doesn't fit (see `execute`).
             SchemaMismatchError: A lookup's parsed filter uses a field outside the
                 schema of the statement's index.
-            RuntimeError: The statement names a rewriter and the engine is closed.
         """
         searchable_index = self._engine._indexes[self._statement.index]
         *stages, last = self.statement.stages
-        rewritten = self._engine._rewrite(query, rewriters_used=self._rewriters_used)
         [candidates] = self._execute_stages(
             stages,
             query=query,
@@ -769,8 +775,12 @@ class PreparedDecomposedStatement:
         prepared._check_filter(where)
         engine = prepared._engine
         decomposer = self._statement.query_decomposed_by
-        rewrite_result = engine._rewrite(query, rewriters_used={decomposer})
-        if (texts := rewrite_result.rewrites.get(decomposer)) is not None:
+        decomposition = engine._rewrite(query, rewriters_used={decomposer})
+        if (texts := decomposition.rewrites.get(decomposer)) is not None:
+            rewrites_each = [
+                engine._rewrite(text, rewriters_used=prepared._rewriters_used)
+                for text in texts
+            ]
             decomposed_queries = tuple(
                 DecomposedQuery(
                     query=text,
@@ -778,24 +788,32 @@ class PreparedDecomposedStatement:
                         text,
                         limit=limit,
                         where=where,
+                        rewritten=rewritten,
                         query_label=Decomposed(rewriter=decomposer, position=position),
                     ),
                 )
-                for position, text in enumerate(texts)
+                for position, (text, rewritten) in enumerate(
+                    zip(texts, rewrites_each, strict=True)
+                )
             )
         else:
+            rewritten = engine._rewrite(query, rewriters_used=prepared._rewriters_used)
             decomposed_queries = (
                 DecomposedQuery(
                     query=query,
                     result=prepared._execute(
-                        query, limit=limit, where=where, query_label=AS_ASKED
+                        query,
+                        limit=limit,
+                        where=where,
+                        rewritten=rewritten,
+                        query_label=AS_ASKED,
                     ),
                 ),
             )
 
         return DecomposedSearchResult(
             decomposed_queries=decomposed_queries,
-            decomposition_failure=rewrite_result.failed_rewrites.get(decomposer),
+            decomposition_failure=decomposition.failed_rewrites.get(decomposer),
         )
 
     @classmethod
