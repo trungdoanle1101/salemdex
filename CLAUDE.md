@@ -88,6 +88,14 @@ the Qdrant client; the other commands never do.
 - Functions are verbs, values are nouns, booleans read as questions, units go in names.
 - Give a one-line reason whenever a proposed name isn't self-explanatory.
 
+## API design
+
+- Fewest names for a user to learn: derive what can be derived (vector scans from an
+  index's embedders) instead of asking the caller to register it twice.
+- Check early instead of adding a type: a check at construction or startup beats a
+  public class or function that exists only so mypy can catch a mistake.
+- When proposing an API, show the caller's code and count what they must remember.
+
 ## Reviews
 
 - Order: **must fix**, **should fix**, **nits**.

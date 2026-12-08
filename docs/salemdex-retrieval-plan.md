@@ -1649,7 +1649,9 @@ index.put(embedded)
   types are covariant. `Sequence`, not `Iterable`, for the input: the row check needs
   `len(texts)`, and an adapter splitting a batch may go over it twice. A numpy array isn't a
   `Sequence` for mypy, so a local adapter returns `.tolist()`.
-- **The framework pairs each embedder with its vector through a binding:**
+- **The framework pairs each embedder with its vector through a binding** (to be replaced:
+  the index will hold its embedders as a mapping, with a startup probe instead of the type
+  check; "One set of embedders for writing and searching", below):
   `bind(KbChunks.dense, embedder=…)` returns a `DenseBinding` (a `SparseBinding` for a
   `Sparse` vector), its overloads letting mypy refuse a vector paired with the wrong
   kind of embedder. `embed_chunks(chunks, *, bindings)` fills one vector
@@ -1749,6 +1751,124 @@ index.put(embedded)
   taking a large share of a search. Then add async protocols (`AsyncDenseEmbedder`,
   `AsyncIndex`) and an async `execute` beside the synchronous one. Statements and stages are
   data, so they stay unchanged.
+
+### One set of embedders for writing and searching (designed 2026-12-08)
+
+**The problem.** Indexing asks the app to keep track of five steps and the links between
+them: declare the schema; build `Chunk`s; open the index, and `bind` each vector to its
+embedder; `embed_chunks` with those bindings; `put` or `replace` the `EmbeddedChunk`s.
+Then the search process binds the embedders again for its `VectorScan`s. What goes wrong:
+
+- **The two sides are configured apart.** The worker's bindings and the API's scans are
+  built separately, in separate processes, and nothing compares them: another model, or
+  another revision, on one side silently ruins ranking (section 11, gap 4).
+- **Mistakes surface late.** A chunk missing a field, or a vector without a binding, is
+  found by `check_fits` inside `put`, after the model has embedded the whole batch, and
+  the error points at the write, not at what was wrong. A model of the wrong size is found
+  at the first write or the first search.
+- **Too much to remember.** `bind`, `embed_chunks`, `EmbeddedChunk`, `VectorScan` and
+  `LookupScan` are each one more name for the app to know, and `VectorScan` restates a
+  pairing the binding already made.
+
+**The caller.**
+
+```python
+# once per process, in the one function the worker and the API both import
+chunk_index = EmbeddingIndex(
+    index=QdrantIndex.open(schema=KbChunks, client=client, collection="kb_chunks"),
+    embedders={KbChunks.dense: bge, KbChunks.sparse: bm25},
+)
+
+# worker, for each document: plain chunks in, checked, embedded, written
+chunk_index.replace(where=..., with_=chunks)
+
+# API: each vector with an embedder is a scan already, named after the vector
+engine = Engine(
+    validity=validity,
+    indexes={
+        "chunks": SearchableIndex(
+            index=chunk_index, lookups={"reference": parse_reference}
+        ),
+    },
+)
+search("chunks").retrieve(
+    scan("dense", depth=50), scan("sparse", depth=50), scan("reference", depth=5)
+)
+```
+
+What the app builds: the schema, an `EmbeddingIndex`, a `SearchableIndex`, the engine.
+A vector is named in three places only: the schema, the `embedders` mapping (for writing
+and searching alike) and the statement.
+
+**The parts.**
+
+- **`EmbeddingIndex(index=…, embedders={vector: embedder})`:** an index with the embedder
+  filling each of its vectors. Checked when built:
+  - the mapping's keys are exactly the schema's vectors, compared as objects: a vector
+    missing or extra raises `SchemaMismatchError`, so a forgotten embedder stops startup;
+  - each embedder embeds one fixed probe text, once as a query and once as a passage, and
+    each row must fit its vector (`Dense.value`, `Sparse.value`). That catches a sparse
+    embedder on a dense vector, a model of the wrong size, and an embedder that's down or
+    misconfigured, all at startup. The probe is a constant, never a document's text.
+- **Its writes take plain `Chunk`s:** `put(chunks)` and `replace(*, where, with_=chunks)`
+  check every chunk against the schema (`Chunk.check_fits`) before anything is embedded,
+  then embed each vector's texts in one batch, then write. `find`, `delete`, `search` and
+  `schema` pass through to the wrapped index, which is all the engine reads. It isn't an
+  `Index` itself: its writes take chunks, not embedded chunks. `chunk_index.index` is the
+  plain index, for an app that brings vectors computed elsewhere (`EmbeddedChunk`,
+  `Dense.value`).
+- **`SearchableIndex(index: EmbeddingIndex, lookups: Mapping[str, FilterParser] = {})`:**
+  the engine requires an `EmbeddingIndex`, so a vector scan always embeds the question with
+  the embedder that filled its vector. Its scans are derived: one vector scan per vector,
+  named after it, and one lookup scan per entry of `lookups`. A lookup named like a vector
+  is refused. An unknown scan at `prepare` lists both kinds ("'dense', 'sparse' (vectors),
+  'reference' (lookup)"). `RegisteredScan` stays, inside the engine, built from these.
+- **Leaving the public API:** `bind`, `VectorScan`, `LookupScan` and `embed_chunks` (which
+  `EmbeddingIndex` runs). `DenseBinding` and `SparseBinding` stay as internal types, built by
+  `EmbeddingIndex` after the probe, so `_embed_query` still matches on them with
+  `assert_never`. The lookup rules (`None` reads nothing, the filter ANDed with `where`,
+  every hit 1.0, ordered by id) move to the `lookups` docstring.
+
+**Why each choice.**
+
+- **The embedders belong to the index:** they say how its vectors are filled, which both
+  writing and searching need. Held there, there's one pairing per vector, and the search
+  process can't make another.
+- **Vector scans derived, not registered:** with one embedder per vector, there's exactly
+  one way to search each vector, and a `VectorScan` would only restate it. A vector's name
+  is already a role (`dense`), as registered names should be (backend design, "registered by
+  role"). Nothing widens: every read is still filtered, and statements are still checked at
+  `prepare`. Settings for one search (a depth, later others) stay on `scan(…)` in the
+  statement.
+- **A mapping, not `bind`, reversing "a binding ties the kinds together" (section 6,
+  "Embedders"):** a mapping can't tie each key's type to its value's, so mypy no longer
+  refuses a sparse embedder on a dense vector. The probe gives the check back at startup,
+  and adds the size check, which `bind` never had. One function fewer to learn.
+- **Checks before the model:** a chunk that doesn't fit is refused before any embedding is
+  paid for, with the chunk's id, as `check_fits` already words it.
+
+**The cost.** Building an `EmbeddingIndex` calls each model twice: milliseconds locally, a
+round trip for a remote embedder, so startup needs the embedders up, which is what both
+processes already need. `SearchableIndex` and the engine change together, with their tests.
+
+**Not in this step:** recording each embedder's identity on the collection and refusing a
+mismatch when it's opened (section 11, gap 4), which `EmbeddingIndex` gives a home: an
+`identity` on the embedder protocols, BM25's settings, `average_length` included, among it;
+and embedding and writing a large `put` a batch at a time.
+
+**Build order:**
+
+1. `EmbeddingIndex`: the checks, the probe, `put` and `replace` on plain chunks, the reads
+   passed through; tested on the in-memory index with the fake embedders. The server's
+   worker moves to it (`IndexTools` holds one `EmbeddingIndex`; `run_index_job` calls
+   `replace`).
+2. `SearchableIndex(index: EmbeddingIndex, lookups=…)`, the derived scans, and the removal
+   of `VectorScan`, `LookupScan`, `bind` and the public `embed_chunks`, in one change, since
+   the engine needs them together; the server's wiring builds the `EmbeddingIndex` in one
+   function both processes call.
+3. The docs: the package docstring (its example also reads `execute`'s result as
+   passages, which it isn't), the examples in `engine.py` and `sources.py`, this plan's
+   "Embedders" and "Lookup sources", and the backend design's wiring.
 
 ### Sparse embedders (built)
 
@@ -1899,6 +2019,10 @@ several, and the reranker reads every chunk too.
 - Not yet: filtering by chunk ids (first caller: re-checking earlier candidates).
 
 ### Lookup sources (built)
+
+Registration changes with "One set of embedders for writing and searching" (above):
+`SearchableIndex(index=chunk_index, lookups={"lookup": parse_reference})`, the vector
+scans derived from the index's embedders. The rules below stay.
 
 ```python
 engine = Engine(
@@ -2904,6 +3028,8 @@ in its trace (planned, section 5).
      backend design's known gap). A model of the same size, or a new revision, silently
      ruins ranking until a re-index. Record the embedder's identity on the index when
      it's created and refuse a mismatched binding when it's opened. Small; any time.
+     Its home: `EmbeddingIndex` (section 6, "One set of embedders for writing and
+     searching"), which holds each vector's embedder.
   5. **The engine is synchronous.** With rewriters and union branches a search takes the
      sum of its slow calls, not the slowest, and LLM calls over HTTP are I/O-bound.
      Running branches in parallel is invisible in the API, but a sync or `async`
