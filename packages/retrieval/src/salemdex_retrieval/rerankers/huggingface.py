@@ -47,6 +47,7 @@ class HuggingFaceReranker:
         self,
         model: str | os.PathLike[str],
         *,
+        revision: str | None = None,
         device: Device,
         batch_size: int,
         max_length: int | None = None,
@@ -57,6 +58,9 @@ class HuggingFaceReranker:
             model: A local folder or a hub id, as sentence-transformers takes it. A
                 hub model comes from the Hugging Face cache, or is downloaded into it
                 unless `HF_HUB_OFFLINE` is set.
+            revision: The commit, branch or tag of a hub model to load. Left `None`,
+                the hub's default branch loads. Only for a hub id: a local folder has
+                no revisions.
             device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
             batch_size: How many query-text pairs the model scores at once.
             max_length: The most tokens the model reads of each pair, the query and
@@ -69,15 +73,18 @@ class HuggingFaceReranker:
             ValueError: `batch_size`, or `max_length` when given, isn't a positive
                 `int`, or `device` names a GPU PyTorch can't find, all checked before
                 the model loads; or `max_length` is above the model's own limit.
-            ModelLoadError: No local folder or hub model has that name, what is there
-                isn't a model, or the model gives more than one output per pair (a
-                classifier, not a reranker).
+            ModelLoadError: `revision` is given with a local folder; no local folder
+                or hub model has that name, or the hub has no such revision of it; what
+                is there isn't a model; or the model gives more than one output per pair
+                (a classifier, not a reranker).
         """
         if max_length is not None:
             check_positive_int(max_length, name="max_length")
         check_positive_int(batch_size, name="batch_size")
         self.device: Final = resolve_device(device)
-        self._model = load_model(model, model_class=CrossEncoder, device=self.device)
+        self._model = load_model(
+            model, revision=revision, model_class=CrossEncoder, device=self.device
+        )
         # A classifier (an NLI model, say) gives a row per pair; refuse it at startup
         # rather than at the first search.
         num_labels = self._model.num_labels

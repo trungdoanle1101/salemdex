@@ -56,6 +56,7 @@ def resolve_device(device: Device) -> ResolvedDevice:
 def load_model[T](
     model: str | os.PathLike[str],
     *,
+    revision: str | None = None,
     model_class: Callable[..., T],
     device: ResolvedDevice,
 ) -> T:
@@ -63,6 +64,9 @@ def load_model[T](
 
     Args:
         model: A local folder or a hub id, as sentence-transformers takes it.
+        revision: The commit, branch or tag of a hub model to load. Left `None`, the
+            hub's default branch loads. Only for a hub id: a local folder has no
+            revisions.
         model_class: The sentence-transformers class that loads it, such as
             `SentenceTransformer` or `CrossEncoder`.
         device: Where the model runs.
@@ -71,12 +75,24 @@ def load_model[T](
         The loaded model.
 
     Raises:
-        ModelLoadError: No local folder or hub model has that name, or what is there
-            isn't a model. The error from Hugging Face is chained.
+        ModelLoadError: `revision` is given with a local folder, checked before
+            anything loads; no local folder or hub model has that name, or the hub
+            has no such revision of it; or what is there isn't a model. The error
+            from Hugging Face is chained.
     """
+    # Checked here: sentence-transformers ignores the revision of a local folder and
+    # loads whatever the folder holds, so a caller recording the revision would
+    # record the wrong model
+    if os.path.isdir(model) and revision is not None:
+        raise ModelLoadError(
+            f"can't load model from local folder {os.fspath(model)!r} "
+            "while providing revision. Either provide the local model alone "
+            "or provide the model name with the revision"
+        )
     try:
         return model_class(
             os.fspath(model),
+            revision=revision,
             device=device,
             # Full precision on every device: results made on a GPU then match those
             # made on the CPU, so moving the worker doesn't change ranking.

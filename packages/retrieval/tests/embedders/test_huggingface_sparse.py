@@ -1,9 +1,8 @@
-"""`HuggingFaceSparseEmbedder`: tiny models built here, and a real model when one is set.
-Its settings and the loading it shares with the other adapters are tested in
+"""`HuggingFaceSparseEmbedder`: tiny models, and a real model when one is set. Its
+settings and the loading it shares with the other adapters are tested in
 tests/test_huggingface.py.
 
-The tiny models have random weights from a fixed seed, so their weights mean nothing
-but are the same on every run. They show what comes back, and the refusal of models
+The tiny models (tests/tiny_models.py) show what comes back, and the refusal of models
 that aren't sparse encoders, with no download. The search test runs only when
 KB_TEST_SPARSE_EMBEDDER_MODEL names a model, as a hub id or a local folder, e.g.
 `naver/splade-v3`. It uses English text, so any English model can run it.
@@ -17,12 +16,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from sentence_transformers import SentenceTransformer, SparseEncoder
-from sentence_transformers.base.modules import Transformer
-from sentence_transformers.sentence_transformer.modules import Pooling
-from sentence_transformers.sparse_encoder.modules import SpladePooling
-from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import BertConfig, BertForMaskedLM, PreTrainedTokenizerFast
+from sentence_transformers import SparseEncoder
 
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders import SparseEmbedder
@@ -32,15 +26,16 @@ from salemdex_retrieval.filters import Everything
 from salemdex_retrieval.index import InMemoryIndex
 from salemdex_retrieval.schema import One, Schema
 from salemdex_retrieval.vectors import Sparse
+from tests.tiny_models import (
+    WORDS,
+    build_dense,
+    build_masked_language_model,
+    build_splade,
+)
 
 MODEL = os.environ.get("KB_TEST_SPARSE_EMBEDDER_MODEL")
 
-WORDS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "annual", "leave", "days"]
-
 TEXTS = ["annual leave", "days", "leave days annual"]
-
-# Prepended to queries only, so a query's weights differ from a passage's
-QUERY_PROMPT = "days "
 
 
 # A tiny model
@@ -50,7 +45,7 @@ QUERY_PROMPT = "days "
 def splade_folder(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Return the folder of a tiny SPLADE model with a query prompt, built once."""
     folder = tmp_path_factory.mktemp("tiny-splade")
-    _build_splade(folder)
+    build_splade(folder)
     return folder
 
 
@@ -132,7 +127,7 @@ def test_a_text_the_model_weighs_nothing_gets_an_empty_mapping(
     tmp_path: Path,
 ) -> None:
     folder = tmp_path / "silent"
-    _build_splade(folder, silent=True)
+    build_splade(folder, silent=True)
     embedder = HuggingFaceSparseEmbedder(folder, device="cpu", batch_size=2)
 
     assert embedder.embed_passages(TEXTS) == [{}, {}, {}]
@@ -162,7 +157,7 @@ def test_its_mappings_pass_the_checks_where_they_enter(
 
 def test_a_dense_model_is_refused_rather_than_converted(tmp_path: Path) -> None:
     folder = tmp_path / "dense"
-    _build_dense(folder)
+    build_dense(folder)
 
     message = f"{str(folder)!r} is a SentenceTransformer model, not a SparseEncoder"
     with pytest.raises(ModelLoadError, match=re.escape(message)):
@@ -171,7 +166,7 @@ def test_a_dense_model_is_refused_rather_than_converted(tmp_path: Path) -> None:
 
 def test_a_bare_transformers_checkpoint_is_refused_naming_it(tmp_path: Path) -> None:
     folder = tmp_path / "bare"
-    _build_masked_language_model(folder)
+    build_masked_language_model(folder)
 
     # The path as a string, as every load error names it, never PosixPath('...')
     named = rf"(^|\s){re.escape(repr(str(folder)))}"
@@ -222,67 +217,6 @@ def test_a_search_finds_the_passage_that_matches_the_query(
 
 
 # Builders
-
-
-def _build_splade(folder: Path, *, silent: bool = False) -> None:
-    """Save a tiny SPLADE model (masked LM + max pooling) with a query prompt.
-
-    `silent` gives every token a large negative logit, so SPLADE weighs nothing.
-    """
-    checkpoint = folder.parent / f"{folder.name}-checkpoint"
-    _build_masked_language_model(checkpoint, silent=silent)
-    SparseEncoder(
-        modules=[
-            Transformer(str(checkpoint), transformer_task="fill-mask"),
-            SpladePooling(pooling_strategy="max"),
-        ],
-        device="cpu",
-        prompts={"query": QUERY_PROMPT},
-    ).save(str(folder))
-
-
-def _build_dense(folder: Path) -> None:
-    """Save a tiny dense sentence-transformers model (BERT + mean pooling)."""
-    checkpoint = folder.parent / f"{folder.name}-checkpoint"
-    _build_masked_language_model(checkpoint)
-    SentenceTransformer(
-        modules=[Transformer(str(checkpoint)), Pooling(8)], device="cpu"
-    ).save(str(folder))
-
-
-def _build_masked_language_model(folder: Path, *, silent: bool = False) -> None:
-    """Save a tiny BERT masked language model and its tokenizer, as transformers does."""
-    tokenizer = Tokenizer(
-        models.WordLevel({w: i for i, w in enumerate(WORDS)}, unk_token="[UNK]")
-    )
-    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
-    # transformers leaves these constructors untyped.
-    PreTrainedTokenizerFast(  # type: ignore[no-untyped-call]
-        tokenizer_object=tokenizer,
-        unk_token="[UNK]",
-        pad_token="[PAD]",
-        cls_token="[CLS]",
-        sep_token="[SEP]",
-        mask_token="[MASK]",
-        model_max_length=32,
-    ).save_pretrained(folder)
-    config = BertConfig(
-        vocab_size=len(WORDS),
-        hidden_size=8,
-        num_hidden_layers=1,
-        num_attention_heads=1,
-        intermediate_size=16,
-        max_position_embeddings=32,
-    )
-    # A fixed seed, so every run builds the same model; forked, so the seed doesn't
-    # leak into other tests
-    with torch.random.fork_rng():
-        torch.manual_seed(0)
-        model = BertForMaskedLM(config)  # type: ignore[no-untyped-call]
-    if silent:
-        with torch.no_grad():
-            model.cls.predictions.bias.fill_(-100.0)
-    model.save_pretrained(folder)
 
 
 def _assert_close(

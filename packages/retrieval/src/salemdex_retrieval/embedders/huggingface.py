@@ -37,7 +37,12 @@ class HuggingFaceDenseEmbedder:
     """
 
     def __init__(
-        self, model: str | os.PathLike[str], *, device: Device, batch_size: int
+        self,
+        model: str | os.PathLike[str],
+        *,
+        revision: str | None = None,
+        device: Device,
+        batch_size: int,
     ) -> None:
         """Load the model, from a local folder or from the hub.
 
@@ -45,19 +50,26 @@ class HuggingFaceDenseEmbedder:
             model: A local folder or a hub id, as sentence-transformers takes it. A
                 hub model comes from the Hugging Face cache, or is downloaded into it
                 unless `HF_HUB_OFFLINE` is set.
+            revision: The commit, branch or tag of a hub model to load. Left `None`,
+                the hub's default branch loads. Only for a hub id: a local folder has
+                no revisions.
             device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
             batch_size: How many texts the model encodes at once.
 
         Raises:
             ValueError: `batch_size` isn't a positive `int`, or `device` names a GPU
                 PyTorch can't find. Both are checked before the model loads.
-            ModelLoadError: No local folder or hub model has that name, or what is
-                there isn't a model. The error from Hugging Face is chained.
+            ModelLoadError: `revision` is given with a local folder; no local folder
+                or hub model has that name, or the hub has no such revision of it; or
+                what is there isn't a model. The error from Hugging Face is chained.
         """
         check_positive_int(batch_size, name="batch_size")
         self.device: Final = resolve_device(device)
         self._model = load_model(
-            model, model_class=SentenceTransformer, device=self.device
+            model,
+            revision=revision,
+            model_class=SentenceTransformer,
+            device=self.device,
         )
         self._batch_size = batch_size
 
@@ -121,7 +133,12 @@ class HuggingFaceSparseEmbedder:
     """
 
     def __init__(
-        self, model: str | os.PathLike[str], *, device: Device, batch_size: int
+        self,
+        model: str | os.PathLike[str],
+        *,
+        revision: str | None = None,
+        device: Device,
+        batch_size: int,
     ) -> None:
         """Load the model, from a local folder or from the hub.
 
@@ -129,23 +146,29 @@ class HuggingFaceSparseEmbedder:
             model: A local folder or a hub id, as sentence-transformers takes it. A
                 hub model comes from the Hugging Face cache, or is downloaded into it
                 unless `HF_HUB_OFFLINE` is set.
+            revision: The commit, branch or tag of a hub model to load. Left `None`,
+                the hub's default branch loads. Only for a hub id: a local folder has
+                no revisions.
             device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
             batch_size: How many texts the model encodes at once.
 
         Raises:
             ValueError: `batch_size` isn't a positive `int`, or `device` names a GPU
                 PyTorch can't find. Both are checked before the model loads.
-            ModelLoadError: No local folder or hub model has that name, or what is
-                there isn't a model (the error from Hugging Face is chained), or it
+            ModelLoadError: `revision` is given with a local folder; no local folder
+                or hub model has that name, or the hub has no such revision of it; what
+                is there isn't a model (the error from Hugging Face is chained); or it
                 isn't a `SparseEncoder`: a dense model or a bare transformers
                 checkpoint, which sentence-transformers would turn into a sparse
                 encoder with weights never trained for it.
         """
         check_positive_int(batch_size, name="batch_size")
         self.device: Final = resolve_device(device)
-        self._model = load_model(model, model_class=SparseEncoder, device=self.device)
+        self._model = load_model(
+            model, revision=revision, model_class=SparseEncoder, device=self.device
+        )
         # After loading, so a name that isn't a model gets load_model's error
-        _check_is_sparse_encoder(model)
+        _check_is_sparse_encoder(model, revision=revision)
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]:
@@ -189,7 +212,9 @@ class HuggingFaceSparseEmbedder:
         return _weights_by_row(embeddings, row_count=len(texts))
 
 
-def _check_is_sparse_encoder(model: str | os.PathLike[str]) -> None:
+def _check_is_sparse_encoder(
+    model: str | os.PathLike[str], *, revision: str | None
+) -> None:
     """Check `model` was saved as a `SparseEncoder`, as sentence-transformers reads it.
 
     Raises:
@@ -198,17 +223,20 @@ def _check_is_sparse_encoder(model: str | os.PathLike[str]) -> None:
             when it names none, as sentence-transformers reads it.
     """
     # The lookup sentence-transformers' own loading uses: a folder, the cache or the hub
-    path = load_file_path(os.fspath(model), _CONFIG_SENTENCE_TRANSFORMERS_JSON)
+    path = load_file_path(
+        os.fspath(model), _CONFIG_SENTENCE_TRANSFORMERS_JSON, revision=revision
+    )
+    with_revision = f"@{revision}" if revision is not None else ""
     if path is None:
         raise ModelLoadError(
-            f"{os.fspath(model)!r} has no {_CONFIG_SENTENCE_TRANSFORMERS_JSON}: "
+            f"{os.fspath(model)!r}{with_revision} has no {_CONFIG_SENTENCE_TRANSFORMERS_JSON}: "
             "not a SparseEncoder"
         )
     with open(path, encoding="utf-8") as file:
         model_type = json.load(file).get("model_type", "SentenceTransformer")
     if model_type != "SparseEncoder":
         raise ModelLoadError(
-            f"{os.fspath(model)!r} is a {model_type} model, not a SparseEncoder"
+            f"{os.fspath(model)!r}{with_revision} is a {model_type} model, not a SparseEncoder"
         )
 
 
