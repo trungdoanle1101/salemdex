@@ -4,23 +4,19 @@ Every backend holds one, so the checks, the probe and the embedding are written 
 and a backend's own code is only storage.
 """
 
-import uuid
-from collections.abc import Iterable, Mapping
-from typing import Final, cast
+from __future__ import annotations
 
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk
-from salemdex_retrieval.embedders import (
-    DenseBinding,
-    DenseEmbedder,
-    SparseBinding,
-    SparseEmbedder,
-    VectorBinding,
-    embed_chunks,
-)
-from salemdex_retrieval.embedders.protocol import embed_passages, embed_query
+import uuid
+from collections.abc import Iterable, Mapping, Sequence, Sized
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Final, assert_never, cast
+
+from salemdex_retrieval.chunks import Chunk
+from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
 from salemdex_retrieval.errors import SchemaMismatchError
 from salemdex_retrieval.schema import Schema, describe_mismatch
-from salemdex_retrieval.vectors import Dense, Sparse, Vector, VectorQuery
+from salemdex_retrieval.vectors import Dense, Sparse, Vector, VectorQuery, VectorValue
 
 # Any text does: the probe checks the shape of what comes back, not its meaning
 _PROBE = "probing message"
@@ -86,7 +82,28 @@ class Embedders:
                 raise ValueError(f"duplicate chunk {chunk.id} in batch")
             chunk.check_fits(self.schema)
             seen.add(chunk.id)
-        return embed_chunks(chunk_list, bindings=list(self._bindings.values()))
+
+        # Some services refuse an empty batch
+        if not chunk_list:
+            return []
+
+        texts = [chunk.embedded_text for chunk in chunk_list]
+        values_by_vector = {
+            vector: _embed_passages(texts, binding=binding)
+            for vector, binding in self._bindings.items()
+        }
+        return [
+            EmbeddedChunk(
+                chunk=chunk,
+                vector_values=MappingProxyType(
+                    {
+                        vector: values[position]
+                        for vector, values in values_by_vector.items()
+                    }
+                ),
+            )
+            for position, chunk in enumerate(chunk_list)
+        ]
 
     def embed_query(self, query: str, *, vector: Vector) -> VectorQuery:
         """Return the query searching `vector` for `query`, embedded by its embedder.
@@ -99,7 +116,60 @@ class Embedders:
                 weight.
         """
         self.schema.check_declares(vector)
-        return embed_query(query, binding=self._bindings[vector])
+        return _embed_query(query, binding=self._bindings[vector])
+
+
+@dataclass(frozen=True, kw_only=True)
+class EmbeddedChunk:
+    """A chunk with its value for each vector, as a backend writes it.
+
+    Only writes take it: reads return the `Chunk` alone, since nothing that reads a
+    chunk needs its vectors back.
+
+    Attributes:
+        chunk: The chunk itself.
+        vector_values: The chunk's value for each of the schema's vectors, keyed by
+            the vector. Read-only.
+    """
+
+    chunk: Chunk
+    vector_values: Mapping[Vector, VectorValue]
+
+
+@dataclass(frozen=True, kw_only=True)
+class DenseBinding:
+    """A dense vector of a schema, paired with the embedder that fills it.
+
+    Built once the vector's kind is known, so from then on the embedder's kind is
+    too: matching on the binding gives mypy both. The probe checks the pairing.
+
+    Attributes:
+        vector: The schema vector the rows are for.
+        embedder: The model producing them, for passages and queries alike.
+    """
+
+    vector: Dense
+    embedder: DenseEmbedder
+
+
+@dataclass(frozen=True, kw_only=True)
+class SparseBinding:
+    """A sparse vector of a schema, paired with the embedder that fills it.
+
+    As `DenseBinding` does for dense vectors.
+
+    Attributes:
+        vector: The schema vector the mappings are for.
+        embedder: The model producing them, for passages and queries alike.
+    """
+
+    vector: Sparse
+    embedder: SparseEmbedder
+
+
+# Every kind of binding. A closed union: each `match` over it ends in `assert_never`,
+# so mypy points at every place that hasn't learned a new kind.
+type VectorBinding = DenseBinding | SparseBinding
 
 
 def _create_binding(
@@ -130,9 +200,85 @@ def _probe(binding: VectorBinding) -> None:
     # Both sides: the worker only embeds passages and the API only queries, and an
     # embedder may fail on one side alone
     try:
-        embed_query(_PROBE, binding=binding)
-        embed_passages([_PROBE], binding)
+        _embed_query(_PROBE, binding=binding)
+        _embed_passages([_PROBE], binding=binding)
     except Exception as error:
         # A note, not a new error: the type stays what the embedder raised
         error.add_note(f"while probing the embedder for vector {binding.vector.name!r}")
         raise
+
+
+def _embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
+    """Return the query searching `binding`'s vector for `query`.
+
+    Raises:
+        ValueError: The embedder returned other than one row, or the row doesn't fit
+            the vector.
+        TypeError: A number or weight isn't a real number, or a sparse id isn't an
+            integer.
+    """
+    match binding:
+        # One name per kind: mypy gives a variable one type in the whole function
+        case DenseBinding(vector=vector, embedder=embedder):
+            numbers = embedder.embed_queries([query])
+            _check_one_row(numbers, vector=vector)
+            return vector.query(numbers[0])
+        case SparseBinding(vector=vector, embedder=embedder):
+            weights = embedder.embed_queries([query])
+            _check_one_row(weights, vector=vector)
+            return vector.query(weights[0])
+        case _:
+            assert_never(binding)
+
+
+def _embed_passages(
+    texts: Sequence[str], *, binding: VectorBinding
+) -> list[VectorValue]:
+    """Return the values `binding`'s embedder gives `texts`, checked by its vector.
+
+    Raises:
+        ValueError: The embedder returned a different number of rows than texts, or a
+            row doesn't fit the vector.
+        TypeError: A number or weight isn't a real number, or a sparse id isn't an
+            integer.
+    """
+    match binding:
+        # One name per kind: mypy gives a variable one type in the whole function
+        case DenseBinding(vector=vector, embedder=embedder):
+            numbers = embedder.embed_passages(texts)
+            _check_row_count(numbers, texts=texts, vector=vector)
+            return [vector.value(row) for row in numbers]
+        case SparseBinding(vector=vector, embedder=embedder):
+            weights = embedder.embed_passages(texts)
+            _check_row_count(weights, texts=texts, vector=vector)
+            return [vector.value(row) for row in weights]
+        case _:
+            assert_never(binding)
+
+
+def _check_one_row(rows: Sized, *, vector: Vector) -> None:
+    """Check the embedder for `vector` returned exactly one row for the query.
+
+    Raises:
+        ValueError: It returned none or several; the message names the vector, to find
+            the embedder among several.
+    """
+    if len(rows) != 1:
+        raise ValueError(
+            f"the embedder for vector {vector.name!r} "
+            f"returned {len(rows)} rows for one query"
+        )
+
+
+def _check_row_count(rows: Sized, *, texts: Sequence[str], vector: Vector) -> None:
+    """Check the embedder for `vector` returned one row for each of `texts`.
+
+    Raises:
+        ValueError: It returned another number, which would pair rows with the wrong
+            chunks; the message names the vector, to find the embedder among several.
+    """
+    if len(texts) != len(rows):
+        raise ValueError(
+            f"the embedder for vector {vector.name!r} "
+            f"returned {len(rows)} rows for {len(texts)} texts"
+        )

@@ -1,13 +1,15 @@
 """The engine and its prepared statements: the one way to run a search statement.
 
 The app builds one `Engine` for its whole life, registering under a name each index
-a statement may search, with the scans it may run on it, and each reranker, with the
-validity check every run applies. `Engine.prepare` checks a statement against them
-once, and returns a `PreparedStatement`, which runs it for any query:
+a statement may search and each reranker, with the validity check every run applies.
+The scans a statement may run on an index come from the index: one per vector of its
+schema, named after the vector, and one per entry of its `lookups`. `Engine.prepare`
+checks a statement against them once, and returns a `PreparedStatement`, which runs it
+for any query:
 
     engine = Engine(
         validity=validity,
-        indexes={"chunks": SearchableIndex(index=index, scans={"dense": dense})},
+        indexes={"chunks": index},
         rerankers={"bge": bge},
     )
     prepared = engine.prepare(
@@ -66,9 +68,8 @@ from salemdex_retrieval.engine.results import (
 from salemdex_retrieval.engine.retrieves import QueryText, retrieve
 from salemdex_retrieval.engine.rewrites import Rewrites, rewrite_each, rewriters_used
 from salemdex_retrieval.engine.sources import (
-    LookupScan,
-    SearchableIndex,
-    VectorScan,
+    Source,
+    derive_source,
 )
 from salemdex_retrieval.engine.stages import (
     Merge,
@@ -91,12 +92,12 @@ from salemdex_retrieval.engine.takes import take
 from salemdex_retrieval.engine.validity import Validity
 from salemdex_retrieval.errors import StatementError
 from salemdex_retrieval.filters import Filter, check_is_filter
+from salemdex_retrieval.index import Index
 from salemdex_retrieval.index.protocol import check_filter_matches_schema
 from salemdex_retrieval.rerankers import Reranker
 from salemdex_retrieval.rewriters import (
     QueryRewriter,
 )
-from salemdex_retrieval.vectors import Vector
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -111,11 +112,7 @@ class Engine:
     Example:
         with Engine(
             validity=AlwaysValid(),
-            indexes={
-                "chunks": SearchableIndex(
-                    index=index, scans={"dense": VectorScan(binding=binding)}
-                ),
-            },
+            indexes={"chunks": index},
             rerankers={"bge": reranker},
             query_rewriters={"hyde": hyde},
         ) as engine:
@@ -124,8 +121,9 @@ class Engine:
 
     Args:
         validity: Which chunks may be served now, asked at every gate.
-        indexes: What each index name a statement may use stands for: the index,
-            with the scans a statement may run on it.
+        indexes: The index each name a statement may use stands for. Its scans
+            come from it: one per vector of its schema, named after the vector,
+            and one per entry of its `lookups`, under the entry's name.
         rerankers: The reranker each name a statement may use stands for.
         query_rewriters: The rewriter each name a statement may use stands for; none
             by default. Any step reading a rewrite takes any of them:
@@ -152,14 +150,14 @@ class Engine:
     """
 
     validity: InitVar[Validity]
-    indexes: InitVar[Mapping[str, SearchableIndex]]
+    indexes: InitVar[Mapping[str, Index]]
     rerankers: InitVar[Mapping[str, Reranker]] = MappingProxyType({})
     query_rewriters: InitVar[Mapping[str, QueryRewriter]] = MappingProxyType({})
     rewrite_timeout_seconds: InitVar[float] = 120.0
     max_concurrent_rewrites: InitVar[int] = 8
 
     _validity: Validity = field(init=False, repr=False)
-    _indexes: Mapping[str, SearchableIndex] = field(init=False, repr=False)
+    _sources: Mapping[str, Source] = field(init=False, repr=False)
     _rerankers: Mapping[str, Reranker] = field(init=False, repr=False)
     _query_rewriters: Mapping[str, QueryRewriter] = field(init=False, repr=False)
     _rewrite_timeout_seconds: float = field(init=False, repr=False)
@@ -168,7 +166,7 @@ class Engine:
     def __post_init__(
         self,
         validity: Validity,
-        indexes: Mapping[str, SearchableIndex],
+        indexes: Mapping[str, Index],
         rerankers: Mapping[str, Reranker],
         query_rewriters: Mapping[str, QueryRewriter],
         rewrite_timeout_seconds: float,
@@ -181,9 +179,11 @@ class Engine:
         name them. No rewrite thread starts until a search first rewrites.
 
         Raises:
-            TypeError: A name isn't a `str`, or `rewrite_timeout_seconds` isn't a
-                real number.
-            ValueError: A name is empty, or has whitespace at either end; or a
+            TypeError: A name isn't a `str`, an index's lookups' included, or
+                `rewrite_timeout_seconds` isn't a real number.
+            ValueError: A name is empty, or has whitespace at either end, an index's
+                lookups' included; or an index has a lookup with the name of one of
+                its vectors; or a
                 rewriter's `max_queries` or `max_concurrent_rewrites` isn't a
                 positive `int`; or `rewrite_timeout_seconds` is NaN, infinite or not
                 above 0.
@@ -210,8 +210,11 @@ class Engine:
                 rewriter.max_queries, name=f"max_queries of rewriter {name!r}"
             )
 
+        sources: dict[str, Source] = {}
+        for index_name, index in indexes.items():
+            sources[index_name] = derive_source(index, index_name=index_name)
         object.__setattr__(self, "_validity", validity)
-        object.__setattr__(self, "_indexes", MappingProxyType(dict(indexes)))
+        object.__setattr__(self, "_sources", MappingProxyType(sources))
         object.__setattr__(self, "_rerankers", MappingProxyType(dict(rerankers)))
         object.__setattr__(
             self, "_query_rewriters", MappingProxyType(dict(query_rewriters))
@@ -268,9 +271,8 @@ class Engine:
 
         Raises:
             StatementError: The stages come in an order the steps don't allow; the
-                index isn't registered, a scan isn't registered on it, or a reranker
-                or a rewriter, the decomposer included, isn't registered; or two
-                scans of a retrieve search one vector.
+                index isn't registered, a scan isn't one of the index's, or a
+                reranker or a rewriter, the decomposer included, isn't registered.
             SchemaMismatchError: A window's field isn't one of the index's schema.
             ValueError: The index's name is empty, or a stage's settings are wrong
                 (see `replay`).
@@ -285,15 +287,15 @@ class Engine:
                 )
             case Statement():
                 statement = replay(statement)
-                if statement.index not in self._indexes:
+                if statement.index not in self._sources:
                     raise StatementError(
                         f"index {statement.index!r} was not registered in the engine; "
-                        f"registered: {_names(self._indexes)}"
+                        f"registered: {_names(self._sources)}"
                     )
                 for stage in statement.stages:
                     self._check_stage(
                         stage,
-                        searchable_index=self._indexes[statement.index],
+                        source=self._sources[statement.index],
                         index_name=statement.index,
                     )
                 return PreparedStatement._create(
@@ -335,16 +337,16 @@ class Engine:
             deadline=deadline,
         )
 
-    def _check_stage(
-        self, stage: Stage, *, searchable_index: SearchableIndex, index_name: str
-    ) -> None:
-        """Check that `stage` names only what's registered, and fits what it names.
+    def _check_stage(self, stage: Stage, *, source: Source, index_name: str) -> None:
+        """Check that `stage` names only what `source` and the engine hold, and fits it.
 
         Raises:
-            StatementError: A scan, a reranker or a rewriter isn't registered, or a
-                retrieve's scans search one vector twice.
+            StatementError: A scan isn't one of the source's, or a reranker or a
+                rewriter isn't registered.
             SchemaMismatchError: A window's field isn't one of the index's schema.
         """
+        index = source.index
+        derived_scans = source.scans
         match stage:
             case (
                 WithSingleQuery(rewritten_by=rewriter)
@@ -352,30 +354,12 @@ class Engine:
             ):
                 self._check_rewriter(rewriter)
             case Retrieve(scans=scans):
-                seen_vectors: set[Vector] = set()
                 for scan in scans:
-                    if scan.name not in searchable_index.scans:
+                    if scan.name not in derived_scans:
                         raise StatementError(
-                            f"scan {scan.name!r} was not registered on index "
-                            f"{index_name!r}; registered there: "
-                            f"{_names(searchable_index.scans)}"
+                            f"index {index_name!r} has no scan {scan.name!r}; "
+                            f"its scans: {_names(derived_scans)}"
                         )
-                    registered_scan = searchable_index.scans[scan.name]
-
-                    match registered_scan:
-                        case VectorScan(binding=binding):
-                            vector = binding.vector
-                            if vector in seen_vectors:
-                                raise StatementError(
-                                    "two scans in the same Retrieve stage search "
-                                    f"vector {vector.name!r}; give it once, "
-                                    "with the depth you need"
-                                )
-                            seen_vectors.add(vector)
-                        case LookupScan():
-                            pass
-                        case _:
-                            assert_never(registered_scan)
             case Rerank(reranker=reranker, query_rewritten_by=rewriter):
                 if reranker not in self._rerankers:
                     raise StatementError(
@@ -388,15 +372,14 @@ class Engine:
                 pass
             case Take(window=window):
                 if window is not None:
-                    schema = searchable_index.index.schema
                     for declared_field in (window.order_by, *window.partition_by):
-                        schema.check_declares(declared_field)
+                        index.schema.check_declares(declared_field)
             case Union(branches=branches):
                 for branch in branches:
                     for branch_stage in branch:
                         self._check_stage(
                             branch_stage,
-                            searchable_index=searchable_index,
+                            source=source,
                             index_name=index_name,
                         )
 
@@ -533,7 +516,7 @@ class PreparedStatement:
         if limit is not None:
             check_positive_int(limit, name="limit")
         check_is_filter(where, owner="execute")
-        schema = self._engine._indexes[self.statement.index].index.schema
+        schema = self._engine._sources[self.statement.index].index.schema
         check_filter_matches_schema(where, schema=schema)
         return query
 
@@ -560,7 +543,7 @@ class PreparedStatement:
             SchemaMismatchError: A lookup's parsed filter uses a field outside the
                 schema of the statement's index.
         """
-        searchable_index = self._engine._indexes[self._statement.index]
+        index = self._engine._sources[self._statement.index].index
         *stages, last = self.statement.stages
         [candidates] = self._execute_stages(
             stages,
@@ -575,7 +558,7 @@ class PreparedStatement:
                     candidates,
                     where=where,
                     window=window,
-                    index=searchable_index.index,
+                    index=index,
                     validity=self._engine._validity,
                     limit=limit,
                 )
@@ -620,7 +603,8 @@ class PreparedStatement:
         """
         lists: list[list[Candidate]] = []
         # Every branch searches the statement's index: `union()` refuses others
-        searchable_index = self._engine._indexes[self.statement.index]
+        index_name = self.statement.index
+        source = self._engine._sources[index_name]
 
         # the texts this chain's retrieves search with, each with its label for
         # Found; none once its rewrite failed
@@ -668,7 +652,7 @@ class PreparedStatement:
                             searched,
                             scans,
                             where=where,
-                            searchable_index=searchable_index,
+                            source=source,
                             validity=self._engine._validity,
                         )
                 case Union(branches=branches):

@@ -21,7 +21,6 @@ from kb_server.indexing.worker import Worker
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
-    DENSE,
     dense_then_rerank,
 )
 from kb_server.search.validity import ServedVersionsOnly
@@ -42,8 +41,7 @@ from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.storage.repositories.jobs import JobRepository
 from kb_server.storage.repositories.users import UserRepository
 from salemdex_retrieval import Engine as SalemdexEngine
-from salemdex_retrieval import SearchableIndex, VectorScan
-from salemdex_retrieval.embedders import DenseEmbedder, bind
+from salemdex_retrieval.embedders import DenseEmbedder
 from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.errors import ModelLoadError, SchemaMismatchError
 from salemdex_retrieval.index import Index
@@ -255,16 +253,7 @@ def open_search_tools(
         engine = SalemdexEngine(
             validity=ServedVersionsOnly(services.session_factory),
             indexes={
-                CHUNKS: SearchableIndex(
-                    index=_open_index(
-                        settings, client=qdrant_client, embedder=embedder
-                    ),
-                    scans={
-                        DENSE: VectorScan(
-                            binding=bind(KbChunks.dense, embedder=embedder)
-                        )
-                    },
-                )
+                CHUNKS: _open_index(settings, client=qdrant_client, embedder=embedder),
             },
             rerankers={CROSS_ENCODER: _build_reranker(settings)},
         )
@@ -424,9 +413,10 @@ def _open_index(
     schema: its vectors, payload indexes and the fields its points were written with.
 
     Raises:
-        ToolSetupError: The embedder's rows don't fit `KbChunks.dense`; or Qdrant
-            can't be reached or refuses the request, or the collection doesn't fit
-            the schema (e.g. written by the old index code).
+        ToolSetupError: The probe failed (most often the embedder's rows don't fit
+            `KbChunks.dense`; the message keeps the probe's note naming the vector);
+            or Qdrant can't be reached or refuses the request, or the collection
+            doesn't fit the schema (e.g. written by the old index code).
     """
     from qdrant_client.http.exceptions import (
         ResponseHandlingException,
@@ -452,14 +442,22 @@ def _open_index(
             f"Qdrant at {settings.qdrant_url} refused the request: {error}"
         ) from error
     # Also catches a code bug as configuration: the `embedders` mapping above not
-    # matching KbChunks, or a vector kind Qdrant can't store. Accepted: the types
-    # can't tell them apart, today's KbChunks can't cause either, and test_wiring
-    # fails the day a vector is added without its embedder
+    # matching KbChunks. Accepted: the types can't tell them apart, today's KbChunks
+    # can't cause it, and test_wiring fails the day a vector is added without its
+    # embedder
     except SchemaMismatchError as error:
         raise ToolSetupError(
             f"can't open the Qdrant collection {settings.qdrant_collection}: {error}"
         ) from error
+    # The probe's errors keep the embedder's own type, so they can't be told from
+    # another ValueError or TypeError here; its note says when the probe failed
     except (ValueError, TypeError) as error:
         raise ToolSetupError(
-            f"the embedder {settings.embedder_spec} doesn't fit KbChunks.dense: {error}"
+            f"can't open the index of KbChunks with the embedder "
+            f"{settings.embedder_spec}: {_with_notes(error)}"
         ) from error
+
+
+def _with_notes(error: BaseException) -> str:
+    """Return `error`'s message followed by its notes, which `str` leaves out."""
+    return "; ".join([str(error), *getattr(error, "__notes__", ())])

@@ -59,9 +59,9 @@ apps/server/
 
 - `api` → `services` → `domain` and `storage`; `services` → `search` → `storage` and
   salemdex_retrieval; `indexing` → `storage` and the framework. Nothing imports upward. Why: each layer can be tested without the ones above it.
-- Only the wiring builds the retrieval `Engine`: `open_search_tools` registers the index,
-  its dense scan and the reranker under the names in `search/statements.py` and prepares
-  the statement at startup; the API logs it, written as its steps
+- Only the wiring builds the retrieval `Engine`: `open_search_tools` registers the index
+  (whose `dense` scan comes from its vector, `KbChunks.dense`) and the reranker under
+  the names in `search/statements.py`, and prepares the statement at startup; the API logs it, written as its steps
   (`search('chunks').retrieve(scan('dense', depth=…))…`), so the log says how it searches. Services receive the prepared statement, never the engine or an index. Why: a
   service can then run only that checked statement, with the filter it passes (least
   authority), and a wrong statement stops `serve` before it answers anyone. An
@@ -437,8 +437,13 @@ kb-server worker   logging (KB_LOG_LEVEL) → open_job_tools → recover_stuck_j
 - `open_job_tools` builds the worker's tools in a fixed order: the embedder and its identity
   (`huggingface:<hub id>@<commit>`, built from the spec, since the embedder doesn't name
   itself), then the profile chooser (chunks in words), then the
-  index of `KbChunks` (`QdrantIndex.open`). It's a context manager, so
+  index of `KbChunks` (`_open_index`: `QdrantIndex.open` with
+  `embedders={KbChunks.dense: embedder}`). It's a context manager, so
   the Qdrant client is closed however the worker stops, and callers never see Qdrant.
+- Both processes open the index through `_open_index`, so the worker and the API pair
+  `KbChunks.dense` with the same embedder, and each probes it at startup: one whose rows
+  don't fit, or that fails on its side (passages for the worker, questions for the API),
+  stops the process with one line, before Qdrant is touched.
 - `run_forever` runs jobs back to back, waits `KB_WORKER_POLL_SECONDS` only when none is
   waiting, and checks the stop event between jobs; an idle worker stops at once. A signal
   during a job lets it finish. A process killed mid-job (SIGKILL after Docker's grace period)
@@ -479,8 +484,8 @@ handler  1. load_prepared; missing → PermanentJobError ("prepare it again")
          2. to KbChunks chunks: id uuid5(document_id, "<version>:<position>"), the Guarded
             fields (access_group_ids sorted), position, headings; embedded text = headings
             path + text
-         3. embed_chunks, then index.replace(where=document_id AND version N): this version's
-            chunks only; other versions are left for search to keep showing
+         3. index.replace(where=document_id AND version N), which embeds them: this
+            version's chunks only; other versions are left for search to keep showing
          4. log the chunk count; return IndexResult
 worker   5. one transaction: provenance["index"], indexed_version = N, job done   (the flip)
          6. after the commit: index.delete(where=document_id AND version ≠ N)
@@ -690,7 +695,7 @@ Project hygiene alongside: CI (ruff, mypy, pytest with Postgres), a pre-commit g
 | Model dependencies imported inside `open_job_tools` and `open_search_tools` | A top-level import loads torch in every command |
 | `SearchService` lives for the app and reads in short transactions | A request holding a connection through the models can exhaust the pool |
 | The search statement is prepared at startup; `SearchService` holds only the prepared statement | A wrong statement stops `serve` at startup; the service can run that checked statement and nothing else, never an index directly |
-| Indexes, scans and rerankers are registered by role (`chunks`, `dense`, `cross_encoder`), not by model or collection | Changing a model's spec leaves the statement, and every log of it, true |
+| Indexes and rerankers are registered by role (`chunks`, `cross_encoder`), and scans are named after the schema's vectors (`dense`), not by model or collection | Changing a model's spec leaves the statement, and every log of it, true |
 | Models found by reference under one `KB_MODELS_FOLDER` | A folder setting per model drifts from its spec |
 | The claim commits before the handler runs | A rolled-back claim is retried forever and never counts its attempts |
 | A job with no version is never superseded by a new version | It applies to the whole document, not to one version |

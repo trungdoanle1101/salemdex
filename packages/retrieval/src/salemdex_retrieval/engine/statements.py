@@ -3,7 +3,7 @@
 A statement describes how to search, for any query: it holds no query and no
 limit, which are given each time it runs, so one statement serves every search, and
 can be named, logged and compared. It names the one index its candidates come from,
-like SQL's FROM, and every scan it runs is registered on that index. Each step
+like SQL's FROM, and every scan it runs is one of that index's. Each step
 returns a new statement in a new state, and each state offers only the steps allowed
 next, so mypy checks the order:
 
@@ -105,7 +105,7 @@ def search(index: str) -> Query:
     """Start a statement searching the index registered as `index`.
 
     Every candidate the statement finds is a chunk of this index, as SQL's FROM names
-    the table rows come from, and every scan it runs is registered on it.
+    the table rows come from, and every scan it runs is one of its scans.
 
     Args:
         index: The index's name in the engine, e.g. "chunks".
@@ -141,8 +141,8 @@ class Query(_State):
         list each, which must be merged first.
 
         Args:
-            scans: The scans to run, each named as registered on the statement's
-                index; at least one, no two with the same name.
+            scans: The scans to run, each by its name on the statement's index (a
+                vector's or a lookup's); at least one, no two with the same name.
 
         Returns:
             `Candidates` for one scan, `CandidateLists` for several.
@@ -258,7 +258,7 @@ class MultiQuery(_State):
         by text, which a merge must fuse.
 
         Args:
-            first: A scan to run, named as registered on the statement's index.
+            first: A scan to run, by its name on the statement's index.
             more: More scans to run; no two with the same name.
 
         Returns:

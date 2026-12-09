@@ -1,9 +1,9 @@
 """The pairing every backend holds: checked when built, embedding chunks and queries.
 
-How a backend writes what it embeds is in `test_contract.py`; how chunks are embedded,
-batch by batch, is in `tests/embedders/test_embed_chunks.py`.
+How a backend writes what it embeds is in `test_contract.py`.
 """
 
+import dataclasses
 import re
 import uuid
 from collections.abc import Sequence
@@ -46,6 +46,7 @@ class DenseFake:
         self.size = size
         self.marker = marker
         self.failing: str | None = None
+        self.extra_passage_rows = 0
         self.passage_batches: list[list[str]] = []
 
     def embed_queries(self, texts: Sequence[str]) -> list[list[float]]:
@@ -55,7 +56,10 @@ class DenseFake:
     def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
         self._fail_if("passages")
         self.passage_batches.append(list(texts))
-        return [self._row(text) for text in texts]
+        rows = [self._row(text) for text in texts]
+        if self.extra_passage_rows >= 0:
+            return rows + [self._row("")] * self.extra_passage_rows
+        return rows[: self.extra_passage_rows]
 
     def _row(self, text: str) -> list[float]:
         return [float(len(text)), self.marker, *[0.0] * (self.size - 2)]
@@ -66,16 +70,24 @@ class DenseFake:
 
 
 class SparseFake:
-    """A sparse embedder giving a text `{its length: marker}`."""
+    """A sparse embedder giving a text `{its length: marker}`.
+
+    Gives `extra_passage_rows` more passage mappings than texts once it's set (fewer
+    when negative), so a test can break it after the probe.
+    """
 
     def __init__(self, *, marker: float = 1.0) -> None:
         self.marker = marker
+        self.extra_passage_rows = 0
 
     def embed_queries(self, texts: Sequence[str]) -> list[dict[int, float]]:
         return [{len(text): self.marker} for text in texts]
 
     def embed_passages(self, texts: Sequence[str]) -> list[dict[int, float]]:
-        return [{len(text): self.marker} for text in texts]
+        rows = [{len(text): self.marker} for text in texts]
+        if self.extra_passage_rows >= 0:
+            return rows + [{}] * self.extra_passage_rows
+        return rows[: self.extra_passage_rows]
 
 
 def chunk(position: int, *, embedded_text: str = "text") -> Chunk:
@@ -160,6 +172,20 @@ def test_an_embedder_of_the_wrong_size_is_refused_naming_the_vector() -> None:
         build(body=DenseFake(size=3))
 
     assert probe_note(Hybrid.body) in caught.value.__notes__
+
+
+def test_a_sparse_embedder_giving_ids_that_arent_ints_is_refused_naming_the_vector() -> (
+    None
+):
+    class StringIds(SparseFake):
+        def embed_passages(self, texts: Sequence[str]) -> list[dict[int, float]]:
+            # Some libraries give ids as strings; the adapter must convert them
+            return [{"4865": 1.0} for _ in texts]  # type: ignore[dict-item]
+
+    with pytest.raises(TypeError, match="'4865'") as caught:
+        build(terms=StringIds())
+
+    assert probe_note(Hybrid.terms) in caught.value.__notes__
 
 
 @pytest.mark.parametrize("side", ["queries", "passages"])
@@ -276,6 +302,57 @@ def test_a_chunk_that_doesnt_fit_is_refused_before_any_embedder_runs(
     assert body.passage_batches == batches_after_the_probe
 
 
+def test_no_chunks_give_nothing_without_calling_an_embedder() -> None:
+    # Some services refuse an empty batch
+    body = DenseFake()
+    embedders = build(body=body)
+    batches_after_the_probe = list(body.passage_batches)
+
+    assert embedders.embed_chunks([]) == []
+    assert body.passage_batches == batches_after_the_probe
+
+
+@pytest.mark.parametrize("extra_rows", [-1, 1], ids=["too few", "too many"])
+@pytest.mark.parametrize("vector", [Hybrid.body, Hybrid.terms], ids=["dense", "sparse"])
+def test_an_embedder_giving_the_wrong_number_of_passage_rows_is_refused_naming_it(
+    extra_rows: int, vector: Vector
+) -> None:
+    # Rows paired by position with the wrong chunks would be stored without a sign
+    body, terms = DenseFake(), SparseFake()
+    embedders = build(body=body, terms=terms)
+    if vector is Hybrid.body:
+        body.extra_passage_rows = extra_rows
+    else:
+        terms.extra_passage_rows = extra_rows
+
+    with pytest.raises(
+        ValueError, match=f"vector {vector.name!r} returned {3 + extra_rows} rows"
+    ):
+        embedders.embed_chunks([chunk(0), chunk(1), chunk(2)])
+
+
+def test_an_embedded_chunks_vector_values_cannot_be_changed() -> None:
+    [embedded] = build().embed_chunks([chunk(0)])
+
+    with pytest.raises(TypeError):
+        embedded.vector_values[Hybrid.body] = Hybrid.body.value([1, 0])  # type: ignore[index]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        embedded.chunk = chunk(1)  # type: ignore[misc]
+
+
+def test_an_embedded_chunk_doesnt_show_its_text_or_numbers_in_its_repr() -> None:
+    # Its repr can reach a log, and the text is a restricted document's
+    [embedded] = build(body=DenseFake(marker=0.625)).embed_chunks(
+        [chunk(0, embedded_text="secret words")]
+    )
+
+    shown = repr(embedded)
+
+    assert "secret words" not in shown
+    assert "text 0" not in shown
+    assert "0.625" not in shown
+
+
 def test_two_chunks_sharing_an_id_are_refused_before_any_embedder_runs() -> None:
     body = DenseFake()
     embedders = build(body=body)
@@ -318,3 +395,17 @@ def test_a_query_for_a_vector_of_another_schema_is_refused_naming_it() -> None:
 
 def test_the_schema_is_the_one_it_was_built_with() -> None:
     assert build().schema is Hybrid
+
+
+def test_every_kind_of_vector_can_be_paired_with_an_embedder() -> None:
+    # `Vector` isn't a closed union, so mypy won't point at the pairing when a kind is
+    # added: this does. A new kind needs its binding and a case in `_create_binding`
+    kinds = set(_subclasses(Vector))
+
+    assert kinds == {Dense, Sparse}, "teach index/_embedders.py the new kinds of vector"
+
+
+def _subclasses(cls: type) -> list[type]:
+    """Return every subclass of `cls`, however deep."""
+    direct: list[type] = cls.__subclasses__()
+    return [*direct, *(deeper for sub in direct for deeper in _subclasses(sub))]

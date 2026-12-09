@@ -1,8 +1,8 @@
 """Running a retrieve: each text searched by each scan, the hits gated as candidates.
 
-A vector scan embeds the text and searches its vector; a lookup scan parses the text
-into a filter and fetches what it matches. Every read of the index applies the run's
-filter, and the chunks found pass one gate together.
+A vector scan has the index embed the text and search its vector; a lookup scan
+parses the text into a filter and fetches what it matches. Every read of the index
+applies the run's filter, and the chunks found pass one gate together.
 """
 
 from __future__ import annotations
@@ -15,9 +15,9 @@ from salemdex_retrieval.chunks import Hit
 from salemdex_retrieval.engine.gates import valid_ids
 from salemdex_retrieval.engine.results import Candidate, Found, QueryLabel
 from salemdex_retrieval.engine.sources import (
+    DerivedScan,
     LookupScan,
-    RegisteredScan,
-    SearchableIndex,
+    Source,
     VectorScan,
 )
 from salemdex_retrieval.engine.stages import Scan
@@ -51,7 +51,7 @@ def retrieve(
     scans: Sequence[Scan],
     *,
     where: Filter,
-    searchable_index: SearchableIndex,
+    source: Source,
     validity: Validity,
 ) -> list[list[Candidate]]:
     """Return one ranked list of valid candidates per text and scan, text by text.
@@ -66,7 +66,7 @@ def retrieve(
         searched: The texts to search with, in order.
         scans: The retrieve's scans, in order.
         where: The run's filter, applied inside every read of the index.
-        searchable_index: The statement's index, with its registered scans.
+        source: The statement's index, with its scans.
         validity: The app's validity check, for the gate after the searches.
 
     Returns:
@@ -88,8 +88,8 @@ def retrieve(
                 query.text,
                 scan,
                 where=where,
-                index=searchable_index.index,
-                registered=searchable_index.scans[scan.name],
+                index=source.index,
+                derived_scan=source.scans[scan.name],
             ),
         )
         for query in searched
@@ -122,12 +122,13 @@ def _search(
     *,
     where: Filter,
     index: Index,
-    registered: RegisteredScan,
+    derived_scan: DerivedScan,
 ) -> list[Hit]:
     """Return what `scan` reads from `index` for `query`, at most its depth.
 
-    A vector scan embeds the query and searches; a lookup scan parses it into a
-    filter and fetches what that and `where` both match (`LookupScan`).
+    A vector scan has the index embed the query and search its vector; a lookup
+    scan parses it into a filter and fetches what that and `where` both match
+    (`LookupScan`).
 
     Raises:
         ValueError: The embedder returned other than one row for the query.
@@ -135,11 +136,9 @@ def _search(
         SchemaMismatchError: A lookup's parser filtered by a field the index's schema
             doesn't declare.
     """
-    match registered:
-        case VectorScan(binding=binding):
-            return index.search(
-                query, vector=binding.vector, where=where, limit=scan.depth
-            )
+    match derived_scan:
+        case VectorScan(vector=vector):
+            return index.search(query, vector=vector, where=where, limit=scan.depth)
         case LookupScan(parse_filter=parse_filter):
             lookup_filter = parse_filter(query)
             if lookup_filter is None:
@@ -154,4 +153,4 @@ def _search(
             kept = sorted(found, key=lambda chunk: chunk.id)[: scan.depth]
             return [Hit(chunk=chunk, score=_LOOKUP_SCORE) for chunk in kept]
         case _:
-            assert_never(registered)
+            assert_never(derived_scan)

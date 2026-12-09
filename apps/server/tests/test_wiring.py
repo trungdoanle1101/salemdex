@@ -121,9 +121,11 @@ def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_startup_creating
 
     message = str(refused.value)
     assert (
-        f"the embedder {settings.embedder_spec} doesn't fit KbChunks.dense" in message
+        f"can't open the index of KbChunks with the embedder {settings.embedder_spec}"
+        in message
     )
     assert f"vector size {KbChunks.dense.size}" in message
+    assert "while probing the embedder for vector 'dense'" in message
     assert not client.collection_exists(settings.qdrant_collection)
 
 

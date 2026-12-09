@@ -11,17 +11,11 @@ from sqlalchemy.orm import Session
 from kb_server.domain.chunks import KbChunks
 from kb_server.domain.credentials import Principal
 from kb_server.domain.documents import Document
-from kb_server.search.statements import (
-    CHUNKS,
-    CROSS_ENCODER,
-    DENSE,
-    dense_then_rerank,
-)
+from kb_server.search.statements import CHUNKS, CROSS_ENCODER, dense_then_rerank
 from kb_server.services.auth import AuthService
 from kb_server.storage.files import FileStore
 from kb_server.storage.models import StoredFileRow, UserRow
-from salemdex_retrieval import Chunk, Engine, SearchableIndex, VectorScan
-from salemdex_retrieval.embedders import DenseBinding
+from salemdex_retrieval import Chunk, Engine
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import PreparedStatement, Validity
 from salemdex_retrieval.index import Index, InMemoryIndex
@@ -32,27 +26,19 @@ MAX_UPLOAD_MB = 1  # small, so the size limit is cheap to test
 
 # What search tests ask; every chunk `publish` indexes holds its words
 QUESTION = "nghỉ phép năm"
-SEARCH_BINDING = DenseBinding(
-    vector=KbChunks.dense, embedder=FakeDenseEmbedder(size=KbChunks.dense.size)
-)
+SEARCH_EMBEDDER = FakeDenseEmbedder(size=KbChunks.dense.size)
 
 
 def search_index() -> InMemoryIndex:
     """Return an empty in-memory index of `KbChunks`, embedding with the fake model."""
-    return InMemoryIndex(
-        schema=KbChunks, embedders={KbChunks.dense: SEARCH_BINDING.embedder}
-    )
+    return InMemoryIndex(schema=KbChunks, embedders={KbChunks.dense: SEARCH_EMBEDDER})
 
 
 def prepare_search(index: Index, *, validity: Validity) -> PreparedStatement:
     """Return the API's statement prepared on `index`, with the fake models."""
     engine = Engine(
         validity=validity,
-        indexes={
-            CHUNKS: SearchableIndex(
-                index=index, scans={DENSE: VectorScan(binding=SEARCH_BINDING)}
-            )
-        },
+        indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
     return engine.prepare(dense_then_rerank(depth=10))

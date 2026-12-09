@@ -14,7 +14,6 @@ from salemdex_retrieval.engine.results import (
     Rewritten,
     SearchResult,
 )
-from salemdex_retrieval.engine.sources import SearchableIndex
 from salemdex_retrieval.engine.stages import (
     Rerank,
     Retrieve,
@@ -38,11 +37,9 @@ from tests.engine.test_engine import (
     TITLE,
     A,
     B,
-    Chunks,
     SpyEmbedder,
     SpyValidity,
     scripted,
-    vector_scan,
 )
 
 QUERY = "thủ tục cấp lại giấy phép"
@@ -101,12 +98,7 @@ def rewriting_engine(
     """Return an engine with the scans "dense" (finding A, then B) and "title" (B)."""
     return Engine(
         validity=validity if validity is not None else AlwaysValid(),
-        indexes={
-            "chunks": SearchableIndex(
-                index=scripted(dense=[A, B], title=[B], embedder=embedder),
-                scans={"dense": vector_scan(), "title": vector_scan(Chunks.title)},
-            )
-        },
+        indexes={"chunks": scripted(dense=[A, B], title=[B], embedder=embedder)},
         rerankers={"spy": reranker} if reranker is not None else {},
         query_rewriters=query_rewriters,
         rewrite_timeout_seconds=rewrite_timeout_seconds,
@@ -424,12 +416,7 @@ def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
     index = scripted(dense=[A, B], title=[B], embedder=embedder)
     engine = Engine(
         validity=validity,
-        indexes={
-            "chunks": SearchableIndex(
-                index=index,
-                scans={"dense": vector_scan(), "title": vector_scan(Chunks.title)},
-            )
-        },
+        indexes={"chunks": index},
         rerankers={"spy": reranker},
         query_rewriters={"hyde": ScriptedRewriter(error=RewriteError("timed out"))},
     )

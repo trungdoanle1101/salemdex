@@ -13,18 +13,15 @@ from types import MappingProxyType
 from typing import Final, assert_never
 
 from salemdex_retrieval.checks import check_positive_int
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk, Hit
+from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
 from salemdex_retrieval.filters import (
     Filter,
     FilterParser,
     build_chunk_matcher,
 )
-from salemdex_retrieval.index._embedders import Embedders
-from salemdex_retrieval.index.protocol import (
-    check_filter_matches_schema,
-    checked_lookups,
-)
+from salemdex_retrieval.index._embedders import EmbeddedChunk, Embedders
+from salemdex_retrieval.index.protocol import check_filter_matches_schema
 from salemdex_retrieval.schema import Schema
 from salemdex_retrieval.vectors import (
     DenseDistance,
@@ -77,7 +74,8 @@ class InMemoryIndex:
         """
         self.schema: Final = schema
         self._embedders = Embedders(embedders, schema=schema)
-        self._lookups: Final = checked_lookups(lookups, schema=schema)
+        # A copy: a later change to the caller's mapping stays out of the index
+        self._lookups: Final = MappingProxyType(dict(lookups))
         self._embedded_chunks: dict[uuid.UUID, EmbeddedChunk] = {}
 
     @property

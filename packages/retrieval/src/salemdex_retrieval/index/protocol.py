@@ -5,10 +5,8 @@ Each backend (in memory, Qdrant) must behave as `Index` describes; the shared te
 """
 
 from collections.abc import Iterable, Mapping
-from types import MappingProxyType
 from typing import Protocol, assert_never
 
-from salemdex_retrieval.checks import to_stripped_str
 from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.filters import (
     And,
@@ -51,9 +49,10 @@ class Index(Protocol):
         """The parser behind each lookup scan a statement may name on this index.
 
         Each reads a question into a filter on the schema's fields, or `None` when
-        the question names nothing to look up. The index only holds them; the engine
-        runs them, ANDs the filter with the run's `where` and reads the matches with
-        `find`. Read-only, and never changes.
+        the question names nothing to look up. The index only holds them, as a
+        read-only copy of what it was given; the engine checks their names when
+        it's built, runs them, ANDs the filter with the run's `where` and reads the
+        matches with `find`. Never changes.
         """
         ...
 
@@ -207,37 +206,3 @@ def check_filter_matches_schema(where: Filter, *, schema: type[Schema]) -> None:
             pass
         case _:
             assert_never(where)
-
-
-def checked_lookups(
-    lookups: Mapping[str, FilterParser], *, schema: type[Schema]
-) -> Mapping[str, FilterParser]:
-    """Return a read-only copy of `lookups`, after checking each name.
-
-    Every backend calls it when built. A statement names a lookup scan as it names a
-    vector scan, so a lookup's name must be one a statement can hold, and must not be
-    a vector's: the engine derives a scan from each, and `scan("dense")` must mean one
-    of them. The copy keeps a later change to the caller's mapping out of the index.
-
-    Args:
-        lookups: The parser behind each lookup scan, by the scan's name.
-        schema: The schema of the index the lookups read.
-
-    Returns:
-        The same parsers under the same names, read-only.
-
-    Raises:
-        TypeError: A name isn't a `str`.
-        ValueError: A name is empty, has whitespace at either end, or is the name of
-            one of the schema's vectors.
-    """
-    vectors = schema.vectors()
-    for name in lookups:
-        if name != to_stripped_str(name, name="lookup's name"):
-            raise ValueError("lookup's name must be stripped")
-        if name in vectors:
-            raise ValueError(
-                f"lookup's name {name!r} is already a vector name "
-                f"in schema {schema.__name__}"
-            )
-    return MappingProxyType(dict(lookups))

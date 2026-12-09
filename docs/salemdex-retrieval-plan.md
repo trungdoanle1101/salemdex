@@ -17,11 +17,10 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
     `Sparse.query`); the closed unions `VectorValue` and `VectorQuery` (section 6,
     "Sparse vectors");
   - `chunks.py`: `Chunk`, with typed reads (`chunk[field]`), and
-    `Chunk.check_fits(schema)` raising `SchemaMismatchError`;
-    `EmbeddedChunk`, a chunk with its vector values, which every write takes; `Hit`, a chunk
-    with its score, which search returns;
-  - `index/in_memory.py`: `InMemoryIndex` with `put`, `find`, `delete`, `replace` and
-    `search` (exact cosine and dot, in plain Python: the core has no dependencies; sparse
+    `Chunk.check_fits(schema)` raising `SchemaMismatchError`; `Hit`, a chunk with its
+    score, which search returns;
+  - `index/in_memory.py`: `InMemoryIndex(schema=…, embedders=…, lookups=…)` with `put`,
+    `find`, `delete`, `replace` and `search` (exact cosine and dot, in plain Python: the core has no dependencies; sparse
     by the dot product over shared ids, with IDF as a Qdrant server computes it), the
     sparse rules tested on every backend in `tests/index/test_sparse_search.py`;
   - `index/protocol.py`: the `Index` protocol, `check_batch`, `check_filter`, `check_query`
@@ -31,18 +30,23 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   - `index/qdrant/payload.py`: encoding a chunk as a Qdrant payload and decoding it strictly;
   - `index/qdrant/filters.py`: compiling filters to Qdrant's must / should / must_not;
   - `index/qdrant/index.py`: `QdrantIndex` with `put`, `find`, `delete`, `replace` and
-    `search` (`query_points`, filtered inside Qdrant), behind the `qdrant` extra, and `QdrantIndex.open`, the startup check: it creates the collection
+    `search` (`query_points`, filtered inside Qdrant), behind the `qdrant` extra, and
+    `QdrantIndex.open(schema=…, client=…, collection=…, embedders=…, lookups=…)`, the
+    startup check: it creates the collection
     with the schema's named vectors and the payload indexes it lacks (one per `indexed=True`
     field, plus `written_fields`), and refuses to open on vectors that differ from the
     schema's, on an index of the wrong type, or on points that don't fit the schema
     (section 6, "The schema"); `tests/index/test_qdrant_open.py` tests it, the payload
     indexes against a server only;
-  - `embedders/protocol.py`: the `DenseEmbedder` and `SparseEmbedder` protocols,
-    `DenseBinding`, `SparseBinding` and the closed union `VectorBinding`, and
-    `embed_chunks(chunks, *, bindings)` (section 6, "Embedders"), tested in
-    `tests/embedders/test_embed_chunks.py`; the engine embeds questions through either
-    binding, and `tests/engine/test_engine.py` runs a hybrid statement (dense and sparse,
-    fused by RRF) on an in-memory index;
+  - `embedders/protocol.py`: the `DenseEmbedder` and `SparseEmbedder` protocols (section
+    6, "Embedders");
+  - `index/_embedders.py` (private): `Embedders`, the pairing every backend holds (section
+    6, "One set of embedders for writing and searching"): the check that the embedders'
+    keys are the schema's vectors, the probe, and embedding chunks and questions, with
+    the bindings (`DenseBinding`, `SparseBinding`, the closed union `VectorBinding`) and
+    `EmbeddedChunk` it writes. Tested in `tests/index/test_embedders.py`;
+    `tests/engine/test_engine.py` runs a hybrid statement (dense and sparse, fused by
+    RRF) on an in-memory index;
   - `embedders/fake.py`: `FakeDenseEmbedder(size=…)`, a deterministic embedder by feature
     hashing (signed words from `split_words`), so texts sharing words score higher;
     tested in `tests/embedders/test_fake.py`;
@@ -62,24 +66,26 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
     protocol and one adapter since 2026-12-06: section 5, "One rewriter protocol");
   - `engine/stages.py`: `Retrieve` (scans by name, `scan(name, depth=…)`), `Merge`
     with `Rrf`, `Rerank` (a reranker by name), `Take` (no limit, an optional `Window`),
-    as plain data naming what the engine registered;
+    as plain data naming what the engine holds;
   - `engine/statements.py`: `search(index)`, the type-state steps ending in
     `Statement`, and `replay`;
-  - `engine/sources.py`: `SearchableIndex(index=…, scans=…)`, an index with the scans
-    that read it, refusing a vector its schema doesn't declare; `VectorScan(binding=…)`;
-    and `LookupScan(parse_filter=…)`, fetching the chunks a filter read from the
-    question matches (section 6, "Lookup sources"), with the closed union
-    `RegisteredScan`. Tested in `tests/engine/test_sources.py` and, on an in-memory
-    index, `tests/engine/test_lookup.py`;
+  - `engine/sources.py` (internal to the engine): `derive_source(index, *, index_name)`,
+    the index with the scans derived from it (`Source`): a `VectorScan(vector=…)` per
+    vector of its schema, named after it, and a `LookupScan(parse_filter=…)` per entry
+    of its `lookups`, fetching the chunks a filter read from the question matches
+    (section 6, "Lookup sources"); the closed union `DerivedScan`. It checks lookup
+    names: stripped, and none a vector's. Tested in `tests/engine/test_sources.py` and,
+    on an in-memory index, `tests/engine/test_lookup.py`;
   - `engine/results.py`: the trail entries (`Found`, `Fused`, `Reranked`), `Candidate`
     and `Passage`;
   - `engine/validity.py`: the `Validity` port (`valid_ids(chunks) -> ids to keep`) and
     `AlwaysValid`;
   - `engine/engine.py`: `Engine(validity=…, indexes=…, rerankers=…)`, frozen, keeping
-    read-only copies of what it registers, and `Engine.prepare(statement)`. Preparing
-    replays the statement and checks that its index is registered, every scan is
-    registered on it, every reranker is registered, no vector is searched twice, and a
-    window's fields are in the index's schema. It returns a `PreparedStatement`, which
+    read-only copies of what it registers and deriving each index's scans once, and
+    `Engine.prepare(statement)`. Preparing replays the statement and checks that its
+    index is registered, every scan is one of that index's, every reranker is
+    registered, and a window's fields are in the index's schema. No vector can be
+    searched twice in a retrieve: each gives one scan, and scan names are unique. It returns a `PreparedStatement`, which
     only `prepare` builds and which can't be changed. `PreparedStatement.execute(query,
     *, limit, where)` checks its inputs (the filter against the index's schema) before
     any model is called; then it runs every scan with `where`, gates where
@@ -108,7 +114,7 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
     `KB_TEST_LLM_URL` and `KB_TEST_LLM_MODEL` are set.
 - **In progress** (as of 2026-11-26): **hybrid search** (section 6, "Sparse vectors"),
   with evaluation paused at the old/new gate (step 5 below). Built: the `Sparse` vector,
-  both indexes, `SparseEmbedder` and `SparseBinding`, the engine's sparse sources, and two
+  both indexes, `SparseEmbedder` and its binding, the engine's sparse sources, and two
   adapters, `BM25Embedder` (core) and `HuggingFaceSparseEmbedder` (the `huggingface`
   extra), all general, with no model's details. No fake sparse embedder is needed:
   `BM25Embedder` loads no model and gives the same weights in every process, so the
@@ -129,6 +135,16 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   "A statement names its index"): `Engine(indexes={"chunks": SearchableIndex(index=…,
   scans={…})})` and `search("chunks")`, with sources renamed scans (`VectorScan`,
   `LookupScan`, `scan(…)`, `Found.scan`). The server registers its index as `CHUNKS`.
+  Since 2026-12-09 the engine takes the index itself (`indexes={"chunks": index}`) and
+  derives its scans (below).
+- **Built** (2026-12-09): **one set of embedders for writing and searching** (section 6):
+  each backend takes `embedders={vector: embedder}` and `lookups={name: parser}` when
+  built, probes each embedder once, embeds chunks on `put` and `replace` and questions
+  in `search(query, *, vector, where, limit)`; the engine takes `indexes={name: index}`
+  and derives one scan per vector and per lookup. `SearchableIndex`, `bind`,
+  `EmbeddingIndex`, the public `VectorScan`, `LookupScan`, `embed_chunks`,
+  `EmbeddedChunk` and the bindings are gone from the API. The server builds the index
+  in `_open_index` for both processes.
 - **Built** (2026-11-27): **windows**, small-to-big (section 6, "Windows"):
   `.take(window=Window(partition_by=…, order_by=…, chunks_each_side=…))`, each passage
   carrying the chunks around its own chunk as `passage.window_chunks`. **Built** (2026-11-29): `execute` returns a `SearchResult`, holding the passages and
@@ -189,8 +205,8 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
        turning one version's prepared chunks into salemdex `Chunk`s: ids
        `uuid5(document_id, f"{version}:{position}")`, `embedded_text` with the headings
        path. It replaces `to_indexed_chunks` and `index_document`;
-     - `run_index_job` on `embed_chunks` and `index.replace` within its version, with the
-       version switch (built):
+     - `run_index_job` on `index.replace` within its version (plain chunks, embedded by
+       the index since 2026-12-09), with the version switch (built):
        `documents.indexed_version` (one migration), set in the transaction that marks the
        index job done, then `delete` of the document's other versions after the commit
        (section 6, "Currency");
@@ -365,7 +381,7 @@ question, the limit and the filter.
 
 ```text
 engine   = Engine(validity=validity,
-                  indexes={"chunks": SearchableIndex(index=index, scans={"dense": dense, "sparse": sparse})},
+                  indexes={"chunks": index},   # its scans: "dense", "sparse" (its vectors)
                   rerankers={"cross_encoder": cross_encoder})
 stmt     = (search("chunks")
             .retrieve(scan("dense", depth=50), scan("sparse", depth=50))
@@ -378,9 +394,11 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
   to search doesn't. Why: one statement then serves every question, can be named, logged and
   compared, and isn't rebuilt per request. Anything else that must vary per search is
   another statement, not another slot.
-- **A statement names what it uses; the engine holds it.** The app registers its indexes,
-  each with its scans, and its rerankers on the engine under names, and the statement
-  names them: `search("chunks")`, `scan("dense", depth=50)`, `.rerank("cross_encoder")`.
+- **A statement names what it uses; the engine holds it.** The app registers its indexes
+  and its rerankers on the engine under names; each index gives its scans, one per
+  vector and per lookup, named after them (section 6, "One set of embedders for writing
+  and searching"). The statement names them: `search("chunks")`,
+  `scan("dense", depth=50)`, `.rerank("cross_encoder")`.
   Names are stripped, and a scan's name is also what each candidate's trail calls it.
   Why:
   - a statement holds no objects, so it can be logged, compared and replayed;
@@ -391,21 +409,21 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
   - Rejected: a resolved twin of each stage holding the objects. It doubles the stage
     classes only to hide what a frozen, private registry already hides.
 - **A statement names its index, as SQL's `FROM` (SQLAlchemy's `select(table)`)**
-  (built 2026-11-27). Scans are registered under the index whose chunks they return,
-  and hold no index themselves:
+  (built 2026-11-27). Scans belong to the index whose chunks they return, and hold no
+  index themselves. Since 2026-12-09 the index gives them (its vectors and its
+  `lookups`), where at first they were registered with it in a `SearchableIndex`:
 
   ```python
+  index = QdrantIndex.open(
+      schema=KbChunks,
+      client=client,
+      collection="kb_chunks",
+      embedders={KbChunks.dense: bge},
+      lookups={"lookup": parse_reference},
+  )
   engine = Engine(
       validity=validity,
-      indexes={
-          "chunks": SearchableIndex(
-              index=index,
-              scans={
-                  "dense": VectorScan(binding=dense_binding),
-                  "lookup": LookupScan(parse_filter=parse_reference),
-              },
-          ),
-      },
+      indexes={"chunks": index},
       rerankers={"cross_encoder": cross_encoder},
   )
   search("chunks").retrieve(scan("dense", depth=50), scan("lookup", depth=20))
@@ -413,11 +431,11 @@ passages = prepared.execute(q, limit=10, where=access)    # each search
 
   - **The rule "a statement's candidates are chunks of one index" (section 6, "Several
     indexes") is the registry's shape, not a check:** sources on two indexes can't be
-    written in one `Retrieve`. The failure becomes "scan 'dense' was not registered in
-    the engine on index 'chunks'".
+    written in one `Retrieve`. The failure becomes "index 'chunks' has no scan
+    'dense'; its scans: …".
   - **The candidates' index is the statement's `FROM`:** `prepare` reads it, a window's
     fields are checked against its schema, and nothing derives it from the sources.
-  - **Each index is stated once,** where it's registered, not in every source.
+  - **Each index is stated once,** where it's registered, not in every scan.
   - **What's planned has a place:** a resolving source is registered under its target,
     holding the entries index inside it; a scope step names its own index
     (`.scope("summaries", …)`); a union combines statements with their own `FROM`.
@@ -1207,8 +1225,8 @@ Chunk
   never overwrite the old version's while both are in the index (see "Currency" below).
 - **`embedded_text` is where context goes**, e.g. the headings path prefixed to the text. That
   is the reason it can differ from `text`.
-- **Vectors aren't part of the chunk.** The schema declares them, and a write pairs a chunk with
-  its vector values in an `EmbeddedChunk` ("Vectors" below).
+- **Vectors aren't part of the chunk.** The schema declares them, and the index fills them
+  from `embedded_text` when it writes the chunk ("Vectors" below).
 - **Everything else is a field:** document id, version, position, headings, reference keys,
   access groups.
 - **"Faithful" narrows.** The framework guarantees only that `text` comes back exactly as it
@@ -1474,11 +1492,14 @@ class KbChunks(Schema):
     dense = Dense(size=1024, distance="cosine")
 
 
-# writing: the caller embeds, then pairs each chunk with its values
-index.put([EmbeddedChunk(chunk=chunk, vector_values=[KbChunks.dense.value(numbers)])])
+# the index embeds with the embedder the app gave it for each vector
+index = InMemoryIndex(schema=KbChunks, embedders={KbChunks.dense: bge})
 
-# searching
-hits = index.search(KbChunks.dense.query(question_numbers), where=access, limit=20)
+# writing: plain chunks, embedded from their `embedded_text`
+index.put(chunks)
+
+# searching: the question's text, embedded by the same embedder
+hits = index.search(question, vector=KbChunks.dense, where=access, limit=20)
 ```
 
 - **Vectors are declared on the schema, beside its fields.** `Field` and `Vector` share a
@@ -1488,22 +1509,25 @@ hits = index.search(KbChunks.dense.query(question_numbers), where=access, limit=
 - **Vectors are named from the start (`dense`), even while there is only one.** Why: Qdrant
   keeps named and unnamed vectors in different layouts. Adding a second vector to an unnamed
   collection would mean re-indexing.
-- **The caller embeds; the index only stores and compares.** Why:
-  - the embedder serves both writes and searches;
-  - the index stays testable without a model;
+- **The app supplies the embedders; the index holds them, embeds, stores and compares**
+  (since 2026-12-09; at first the caller embedded and the index only stored). Each
+  backend takes one embedder per vector when it's built and embeds through one private
+  helper (`index/_embedders.py`), so its own code is only storage. Why:
+  - the embedder serves both writes and searches, so pairing it with its vector once,
+    on the index, means a passage and a question are never embedded by different models;
+  - the index stays testable without a model: tests give it the fake embedders;
   - a backend never has to choose a model.
-- **Values and queries are checked where they enter:** `Dense.value(numbers)` for writes and
-  `Dense.query(numbers)` for searches. Each checks:
+- **Values and queries are checked where they enter:** the index wraps every row in
+  `Dense.value(numbers)` for writes and `Dense.query(numbers)` for searches. Each checks:
   - exactly `size` numbers;
   - real numbers only, with `bool` refused;
   - every number finite.
 
   For `"cosine"`, the caller needn't normalise: the backend does it.
-- **`EmbeddedChunk(chunk, vector_values)` is what every write takes.**
-  - Two values for vectors with one name are refused when it's built.
-  - `check_fits(schema)` compares fields and vectors as objects, and raises one
-    `SchemaMismatchError` naming the chunk and every extra or missing field and vector.
-  - A value's size isn't checked again there: it was checked against its own vector when built.
+- **A write is checked whole before anything is embedded or stored.** `put` and `replace`
+  take plain `Chunk`s, refuse one that doesn't fit the schema (`check_fits`, naming the
+  chunk) or two sharing an id, then embed each vector's texts in one batch, then store.
+  The chunk paired with its values (`EmbeddedChunk`) is internal to the backends.
 - **Reads return the `Chunk` alone** (`find`, and `Hit` in search). Why:
   - vectors are large;
   - backends don't give them back as written: Qdrant stores float32 and normalises cosine
@@ -1625,14 +1649,11 @@ class TeiDenseEmbedder:
     def embed_passages(self, texts: Sequence[str]) -> list[list[float]]: ...
 
 
-# writing: a binding pairs a schema vector with the embedder that fills it
-embedded = embed_chunks(
-    chunks, bindings=[bind(KbChunks.dense, embedder=TeiDenseEmbedder(…))]
-)
-index.put(embedded)
-
-# searching: the retrieve stage embeds the question through the same binding, with
-# embed_queries and Dense.query
+# the index takes the embedder filling each vector, for writing and searching alike
+index = QdrantIndex.open(…, embedders={KbChunks.dense: TeiDenseEmbedder(…)})
+index.put(chunks)                       # embed_passages, then Dense.value
+index.search(question, vector=KbChunks.dense, where=access, limit=20)
+                                        # embed_queries, then Dense.query
 ```
 
 - **An embedder is a port; the app plugs in an adapter** (ports and adapters). Models are often
@@ -1649,20 +1670,20 @@ index.put(embedded)
   types are covariant. `Sequence`, not `Iterable`, for the input: the row check needs
   `len(texts)`, and an adapter splitting a batch may go over it twice. A numpy array isn't a
   `Sequence` for mypy, so a local adapter returns `.tolist()`.
-- **The framework pairs each embedder with its vector through a binding** (to be replaced:
-  the index will hold its embedders as a mapping, with a startup probe instead of the type
-  check; "One set of embedders for writing and searching", below):
-  `bind(KbChunks.dense, embedder=…)` returns a `DenseBinding` (a `SparseBinding` for a
-  `Sparse` vector), its overloads letting mypy refuse a vector paired with the wrong
-  kind of embedder. `embed_chunks(chunks, *, bindings)` fills one vector
-  per binding, and the retrieve stage uses the same binding for searches. The numbers are
+- **The index pairs each embedder with its vector** (built 2026-12-09; "One set of
+  embedders for writing and searching", below): `embedders={KbChunks.dense: …}` when
+  the backend is built, keyed by the vector itself. The keys must be exactly the
+  schema's vectors, and each embedder is probed once, as a query and as a passage, so
+  an embedder of the wrong kind or size, or one that's down, stops startup. Inside,
+  each pair becomes a binding (`DenseBinding`, `SparseBinding`), and the numbers are
   wrapped with `Dense.value` / `Dense.query`. Why:
   - the checks on the numbers (size, finite) run where they enter, whoever wrote the adapter;
-  - which model fills which vector is stated in one place;
-  - a binding ties the kinds together: a `Dense` vector only takes a `DenseEmbedder`. A
-    `Mapping[Vector, Embedder]` couldn't, since a mapping can't tie each key's type to its
-    value's.
-- **`type VectorBinding = DenseBinding | SparseBinding` is a closed union,** matched
+  - which model fills which vector is stated in one place, for writing and searching;
+  - a mapping can't tie each key's type to its value's, so mypy no longer refuses a
+    sparse embedder on a dense vector, as the earlier `bind` overloads did; the probe
+    refuses it at startup instead, and checks the size too.
+- **`type VectorBinding = DenseBinding | SparseBinding` is a closed union** (private,
+  in `index/_embedders.py`), matched
   with `assert_never` like `VectorValue`. Each kind has its own `case`, never an
   or-pattern: one `case` for both would type `vector` and the rows as unions, losing which
   rows belong to which vector (and a variable assigned in both cases needs a name per
@@ -1671,20 +1692,16 @@ index.put(embedded)
   only. A dense and a sparse embedder share their method names, so a `match` couldn't tell
   them apart, and each branch would need a `cast`. The vector classes are nominal, so the
   binding is where the kinds are told apart.
-- **The embedder sees every chunk of a call in one batch,** once per binding. No chunks call no
+- **The embedder sees every chunk of a call in one batch,** once per vector. No chunks call no
   embedder (some services refuse an empty batch). An embedder returning a different number of
   rows than texts raises a `ValueError` naming the vector: rows would otherwise pair with the
   wrong chunks.
-- **Two bindings for one vector name are refused before anything is embedded.** Why:
-  `EmbeddedChunk` refuses them too, but only after every model call has been paid for.
-- **No bindings are allowed,** giving chunks without vectors. Why: a schema may declare no
-  vectors, and `embed_chunks` doesn't know the schema, so it can't tell "forgot the binding"
-  from "nothing to bind". The check belongs where the schema is known: `put` runs
-  `check_fits`, which refuses a chunk missing a vector before anything is stored. (Unlike an
-  empty `and_()`, nothing dangerous slips through: an empty AND would match everything with no
-  later check.)
-- **`embed_chunks` embeds `embedded_text`, never `text`.** Why: it takes chunks, not strings, so
-  no caller can pick the wrong one, and the headings context lives only in `embedded_text`.
+- **A schema without vectors takes `embedders={}`,** giving chunks without vectors.
+  `embedders` is required, so leaving it out can't look like a forgotten embedder; a
+  vector without one is refused when the index is built, naming it.
+- **The index embeds `embedded_text`, never `text`.** Why: writes take chunks, not
+  strings, so no caller can pick the wrong one, and the headings context lives only in
+  `embedded_text`.
 - **Two operations, by role: queries and passages.** Why: many models encode them differently
   (e5's `query: ` and `passage: ` prefixes), and a question sent through the passage path ranks
   worse without any error.
@@ -1752,7 +1769,7 @@ index.put(embedded)
   `AsyncIndex`) and an async `execute` beside the synchronous one. Statements and stages are
   data, so they stay unchanged.
 
-### One set of embedders for writing and searching (designed 2026-12-08, revised the same day)
+### One set of embedders for writing and searching (designed 2026-12-08, revised the same day; built 2026-12-09)
 
 **The problem.** Indexing asks the app to keep track of five steps and the links between
 them: declare the schema; build `Chunk`s; open the index, and `bind` each vector to its
@@ -1800,16 +1817,17 @@ with the fake embedders.
 **The parts.**
 
 - **A backend takes its embedders and lookups when it's built:** `QdrantIndex.open(…,
-  embedders=…, lookups=…)` and `InMemoryIndex(…, embedders=…, lookups=…)`; both default
-  to empty, for a schema without vectors or an index without lookups. Checked there:
+  embedders=…, lookups=…)` and `InMemoryIndex(…, embedders=…, lookups=…)`. `embedders`
+  is required, `{}` for a schema without vectors, so leaving it out can't look like a
+  forgotten embedder; `lookups` defaults to none. Checked there:
   - the mapping's keys are exactly the schema's vectors, compared as objects: a vector
     missing or extra raises `SchemaMismatchError`, so a forgotten embedder stops startup;
   - each embedder embeds one fixed probe text, once as a query and once as a passage, and
     each row must fit its vector (`Dense.value`, `Sparse.value`). That catches a sparse
     embedder on a dense vector, a model of the wrong size, and an embedder that's down or
     misconfigured, all at startup. The probe is a constant, never a document's text;
-  - a lookup's name is a non-empty `str` without whitespace at either end, and isn't a
-    vector's name (the checks `SearchableIndex` made on its scans).
+  - lookups aren't checked there: the backend keeps a read-only copy, and the engine
+    checks each name when it derives the scans (below).
 - **Writes take plain `Chunk`s:** `put(chunks)` and `replace(*, where, with_=chunks)`
   check every chunk against the schema (`Chunk.check_fits`) before anything is embedded,
   then embed each vector's texts in one batch, then write. `replace` embeds before it
@@ -1839,9 +1857,14 @@ with the fake embedders.
   once; a backend's own code is only storage. It stays private while both backends are
   ours; a third-party backend would make it public.
 - **The engine's scans are derived from the index:** one vector scan per schema vector,
-  named after it, and one lookup scan per entry of `lookups`. An unknown scan at `prepare`
-  lists both kinds ("'dense', 'sparse' (vectors), 'reference' (lookup)").
-  `RegisteredScan` stays, inside the engine, built from these.
+  named after it, and one lookup scan per entry of `lookups` (`derive_source`, once,
+  when the engine is built). A lookup's name must be a non-empty `str` without
+  whitespace at either end, and not a vector's name; else building the engine fails,
+  naming the index. An unknown scan at `prepare` lists the index's scans ("index
+  'chunks' has no scan 'sparse'; its scans: 'dense', 'reference'"). The closed union of the scan kinds,
+  `DerivedScan`, stays inside the engine. A retrieve can no longer search one vector
+  twice (each vector gives one scan, and a retrieve's scan names are unique), so
+  `prepare`'s check for it went.
 - **Leaving the public API:** `EmbeddingIndex` (built first, then folded into the
   backends), `SearchableIndex`, `bind`, `VectorScan`, `LookupScan`, `embed_chunks` and
   `EmbeddedChunk`: the helper builds embedded chunks and the backend writes them, so the
@@ -1874,6 +1897,10 @@ with the fake embedders.
   function build the whole index for both processes. The index holds only the parsers:
   what a lookup does (the filter checked and ANDed with `where`, `find`, every hit 1.0,
   ordered by id) stays the engine's policy.
+- **Lookup names checked by the engine, not by each backend:** the rules are about how a
+  statement names a scan, which is the engine's business, and the engine sees every
+  backend's lookups, ours or another's. The worker accepts a badly named lookup it never
+  runs; the API refuses it when the engine is built, before it answers anyone.
 - **Vector scans derived, not registered:** with one embedder per vector, there's exactly
   one way to search each vector, and a `VectorScan` would only restate it. A vector's name
   is already a role (`dense`), as registered names should be (backend design, "registered by
@@ -1904,6 +1931,8 @@ it; and embedding and writing a large `put` a batch at a time.
 
 **Build order:**
 
+All four steps built 2026-12-09.
+
 1. `EmbeddingIndex` (built 2026-12-08): the checks, the probe, `put` and `replace` on
    plain chunks; the server's worker holds one. Its logic moves to `index/_embedders.py`.
 2. The backends take `embedders` and `lookups`; the `Index` protocol's writes take plain
@@ -1926,10 +1955,14 @@ it; and embedding and writing a large `put` a batch at a time.
 
 ```python
 bm25 = BM25Embedder(average_length=measure_average_length(chunk_texts))
-bind(KbChunks.terms, embedder=bm25)                           # terms = Sparse(modifier="idf")
-
 splade = HuggingFaceSparseEmbedder("naver/splade-v3", device="auto", batch_size=16)
-bind(KbChunks.lexical, embedder=splade)                       # lexical = Sparse(modifier="none")
+QdrantIndex.open(
+    …,
+    embedders={
+        KbChunks.terms: bm25,      # terms = Sparse(modifier="idf")
+        KbChunks.lexical: splade,  # lexical = Sparse(modifier="none")
+    },
+)
 ```
 
 **`BM25Embedder`** (`embedders/bm25.py`, core, no extra):
@@ -2072,24 +2105,18 @@ several, and the reranker reads every chunk too.
 
 ### Lookup sources (built)
 
-Registration changes with "One set of embedders for writing and searching" (above):
-`SearchableIndex(index=chunk_index, lookups={"lookup": parse_reference})`, the vector
-scans derived from the index's embedders. The rules below stay.
+A lookup is one of the index's `lookups`, given when the backend is built, and the
+engine derives a scan from it as it does from each vector ("One set of embedders for
+writing and searching", above; until 2026-12-09 a `LookupScan` was registered with the
+index in a `SearchableIndex`). The rules below are unchanged.
 
 ```python
-engine = Engine(
-    validity=validity,
-    indexes={
-        "chunks": SearchableIndex(
-            index=index,
-            scans={
-                "dense": VectorScan(binding=dense_binding),
-                "lookup": LookupScan(parse_filter=parse_reference),  # the app's
-            },
-        ),
-    },
-    rerankers={"bge": bge},
+index = QdrantIndex.open(
+    …,
+    embedders={KbChunks.dense: bge_m3},
+    lookups={"lookup": parse_reference},  # the app's parser
 )
+engine = Engine(validity=validity, indexes={"chunks": index}, rerankers={"bge": bge})
 statement = (
     search("chunks")
     .retrieve(scan("dense", depth=50), scan("lookup", depth=20))
@@ -2823,11 +2850,13 @@ src/salemdex_retrieval/
   declarations.py  errors.py  schema.py  filters.py                       core
   checks.py                checks on plain values: check_positive_int, to_finite_float
   vectors.py               Dense, Sparse, VectorValue, VectorQuery (closed unions)
-  chunks.py                Chunk, EmbeddedChunk, Hit (chunk, score)
+  chunks.py                Chunk, Hit (chunk, score)
 
   index/                   storing and finding chunks
     __init__.py            Index, InMemoryIndex
     protocol.py            Index, check_batch, check_filter, check_query, check_limit
+    _embedders.py          Embedders: the pairing every backend holds (checks, probe,
+                           embedding chunks and questions); the bindings, EmbeddedChunk
     in_memory.py           search: filter first, then score every stored value; sparse
                            IDF counted over every stored chunk
     qdrant/
@@ -2837,8 +2866,7 @@ src/salemdex_retrieval/
 
   embedders/               used by both writes and searches
     __init__.py
-    protocol.py            DenseEmbedder, SparseEmbedder, DenseBinding, SparseBinding,
-                           VectorBinding, and embed_chunks(chunks, *, bindings)
+    protocol.py            DenseEmbedder, SparseEmbedder
     fake.py                a deterministic embedder for tests, the server's too
     words.py               split_words: the default tokenizer
     bm25.py                BM25Embedder, measure_average_length: no model, no extra
@@ -2851,8 +2879,8 @@ src/salemdex_retrieval/
                            name), take, as plain data
     statements.py          search() and the type-state steps:
                            Question → CandidateLists → Candidates → Statement; replay
-    sources.py             SearchableIndex: an index with the scans that read it;
-                           VectorScan, LookupScan (RegisteredScan, a closed union)
+    sources.py             derive_source: an index with the scans derived from it
+                           (Source); VectorScan, LookupScan (DerivedScan, a closed union)
     results.py             Candidate, the trail entries (Found, Fused, Reranked),
                            Passage
     validity.py            the Validity port, AlwaysValid
@@ -2860,7 +2888,7 @@ src/salemdex_retrieval/
                            PreparedDecomposedStatement (execute): checking a statement,
                            then running its stages; what each stage does lives below
     rewrites.py            running a run's rewriters at once, normalizing their replies
-    retrieves.py           a retrieve: each text by each scan, embedding or lookup, gated
+    retrieves.py           a retrieve: each text by each scan, vector or lookup, gated
     ranking.py             a merge (fuse, RRF) and a rerank
     takes.py               a take: the final gate, the cut, the windows; builds passages
     gates.py               valid_ids: asking the validity port once per gate
@@ -2883,8 +2911,9 @@ src/salemdex_retrieval/
   _huggingface.py          what both adapters share: the device, load_model
 
 tests/                     mirrors the source folders, each with its own __init__.py
-  index/                   test_contract.py holds the search cases too
-  embedders/               test_embed_chunks.py
+  index/                   test_contract.py holds the search cases too;
+                           test_embedders.py the pairing
+  embedders/               one file per adapter
   engine/                  test_stages.py  test_statements.py  test_sources.py
                            test_results.py  test_engine.py  test_rewrites.py
                            test_fan_out.py  …: through Engine and the prepared
@@ -2899,11 +2928,12 @@ tests/                     mirrors the source folders, each with its own __init_
   - The package is named after the `Engine` it exports.
   - `search()` reads as "a search", which is what a statement is: a way of searching, run
     for any question.
-- **`Hit` lives in `chunks.py`, beside `EmbeddedChunk`.** One wraps a chunk on its way into the
-  index, the other on its way out. The engine then imports it from the core, not from
-  `index/`, to start each candidate's trail.
-- **`embed_chunks` sits beside the embedder protocols,** as `check_batch` sits beside `Index`:
-  it's the one helper every caller of the protocol shares.
+- **`Hit` lives in `chunks.py`,** wrapping a chunk on its way out of the index. The
+  engine then imports it from the core, not from `index/`, to start each candidate's
+  trail.
+- **The embedding helper sits with the backends, in `index/_embedders.py`,** not beside
+  the embedder protocols: only backends call it, and it stays private while both
+  backends are ours. A third-party backend would make it public.
 - **The fake embedder lives in `src`,** as `InMemoryIndex` does. Why: the server's tests need
   one without loading torch.
 - **Backends and models sit behind extras** (`qdrant`, `huggingface`). No package
@@ -2922,10 +2952,10 @@ question isn't what's public, but which path is the one to use:
 
 | Tier | Holds | Names |
 |---|---|---|
-| top level | what callers build or call: the vocabulary at many call sites | `Schema`, `One`, `Many`, `Dense`, `Sparse`, `Chunk`, `EmbeddedChunk`, `and_`, `or_`, `not_`, `Everything`, `search`, `scan`, `Window`, `Rrf`, `Engine`, `SearchableIndex`, `VectorScan`, `LookupScan` |
-| a core module, or a subpackage's `__init__` | what callers receive, annotate, catch or implement | `errors.SchemaMismatchError`, `errors.StatementError`, `filters.Filter`, `chunks.Hit`, `index.Index`, `index.InMemoryIndex`, `embedders.DenseEmbedder`, `embedders.SparseEmbedder`, `embedders.DenseBinding`, `embedders.SparseBinding`, `embedders.VectorBinding`, `embedders.BM25Embedder`, `embedders.measure_average_length`, `embedders.split_words`, `rerankers.Reranker`, `engine.Statement`, `engine.PreparedStatement`, `engine.Passage`, `engine.TrailEntry`, `engine.Validity`, `engine.AlwaysValid` |
+| top level | what callers build or call: the vocabulary at many call sites | `Schema`, `One`, `Many`, `Dense`, `Sparse`, `Chunk`, `and_`, `or_`, `not_`, `Everything`, `search`, `scan`, `union`, `fan_out`, `Window`, `Rrf`, `Engine` |
+| a core module, or a subpackage's `__init__` | what callers receive, annotate, catch or implement | `errors.SchemaMismatchError`, `errors.StatementError`, `filters.Filter`, `chunks.Hit`, `index.Index`, `index.InMemoryIndex`, `embedders.DenseEmbedder`, `embedders.SparseEmbedder`, `embedders.BM25Embedder`, `embedders.measure_average_length`, `embedders.split_words`, `rerankers.Reranker`, `engine.Statement`, `engine.PreparedStatement`, `engine.Passage`, `engine.TrailEntry`, `engine.Validity`, `engine.AlwaysValid` |
 | a module of its own | what needs an extra, or is only for tests | `index.qdrant.QdrantIndex`, `embedders.huggingface.HuggingFaceDenseEmbedder`, `embedders.huggingface.HuggingFaceSparseEmbedder`, `embedders.fake.FakeDenseEmbedder`, `rerankers.fake.FakeReranker` |
-| not exported | what only the package uses | `replay`, `Candidate`, the stage classes, the intermediate states, `score_texts`, the `check_*` helpers |
+| not exported | what only the package uses | `replay`, `Candidate`, the stage classes, the intermediate states, `score_texts`, the `check_*` helpers, the derived scans (`VectorScan`, `LookupScan`, `Source`), and the embedding helper's `Embedders`, bindings and `EmbeddedChunk` |
 
 - **Why not everything at the top:** where a name lives tells the reader what it is.
   `errors.SchemaMismatchError` says more than a bare name, and the protocols adapter
@@ -2946,11 +2976,15 @@ question isn't what's public, but which path is the one to use:
   reviewer sees.
 
 **`Index.search` (built):**
-`index.search(query, *, where, limit) -> list[Hit]`.
+`index.search(query, *, vector, where, limit) -> list[Hit]`.
 
-- **`query` is a `VectorQuery`:** `DenseQuery | SparseQuery`, later `| MultiDenseQuery`.
-  - It carries its vector, so the backend knows which named vector to search.
-  - Its numbers were checked where they entered (`Dense.query`, `Sparse.query`).
+- **`query` is the question's text, and `vector` the schema vector to search** (since
+  2026-12-09; before, the caller passed a `VectorQuery` it had embedded). The index
+  embeds the text with the embedder that fills `vector` ("One set of embedders for
+  writing and searching", section 6), into a `VectorQuery`: `DenseQuery | SparseQuery`,
+  later `| MultiDenseQuery`.
+  - The query carries its vector, so the backend knows which named vector to search.
+  - Its numbers are checked where they enter (`Dense.query`, `Sparse.query`).
   - The union is closed, so each backend `match`es on it and ends with `assert_never`. mypy
     then points at every backend that hasn't learned a new kind.
 - **One query per call.** Several sources are the engine's job: it calls `search` once per
@@ -3297,8 +3331,8 @@ manuals instead? If not, it's the app's.
 
 | Technique | Framework piece | The app supplies |
 |---|---|---|
-| Hybrid dense + sparse | a `Sparse` vector on the schema, `SparseEmbedder` and `SparseBinding`, Qdrant sparse vectors, RRF merge, the BM25 and `SparseEncoder` adapters (all built) | the model, e.g. a SPLADE model or bge-m3's lexical weights; BM25's tokenizer |
-| Lookup by field | `LookupScan`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
+| Hybrid dense + sparse | a `Sparse` vector on the schema, a `SparseEmbedder` in the index's `embedders`, Qdrant sparse vectors, RRF merge, the BM25 and `SparseEncoder` adapters (all built) | the model, e.g. a SPLADE model or bge-m3's lexical weights; BM25's tokenizer |
+| Lookup by field | a lookup in the index's `lookups`: a filter read from the question, ANDed with the run's, fetched with `find` (built) | the parser, e.g. "Điều 12 Nghị định 145" → a filter on reference keys; the keys, filled at preparation |
 | Normalizing and expanding the question | a rewriter without an LLM, taking a function or a glossary | abbreviations (NLĐ → người lao động), the domain's terms. Not planned: diacritics restoration, since people rarely type without accents (2026-11-30) |
 | Rewrite, multi-query, HyDE | rewriters registered by role, read by chains (`with_single_query`, `with_multi_query`, joined by `union`) and by the rerank (`query_rewritten_by`), over the LLM protocol (section 5, "Branches and rewrites"; built, with an OpenAI-compatible adapter; evaluation next) | the prompts in the domain's language, the model |
 | Parallel decomposition | a rewriter registered by role, read by `fan_out(statement, query_decomposed_by=…)`: the statement runs once per decomposed query, the result grouped by query (section 5, "Branches and rewrites"; designed 2026-12-04, redesigned as a wrapper 2026-12-07, the rewriters it reads built 2026-12-06, built 2026-12-08) | the prompt, the most decomposed queries worth searching |

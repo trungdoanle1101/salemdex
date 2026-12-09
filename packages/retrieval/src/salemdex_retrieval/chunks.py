@@ -17,7 +17,6 @@ from salemdex_retrieval.schema import (
     Schema,
     describe_mismatch,
 )
-from salemdex_retrieval.vectors import Vector, VectorValue
 
 
 @dataclass(frozen=True, kw_only=True, init=False)
@@ -143,77 +142,6 @@ class Chunk:
         )
         if field_problems:
             raise SchemaMismatchError(f"chunk {self.id}: {'; '.join(field_problems)}")
-
-
-@dataclass(frozen=True, kw_only=True, init=False)
-class EmbeddedChunk:
-    """A chunk with its vector values, as an index writes it.
-
-    Only writes take it: reads return the `Chunk` alone, since nothing that reads a
-    chunk needs its vectors back.
-
-    Attributes:
-        chunk: The chunk itself.
-        vector_values: The chunk's value for each vector, keyed by the vector.
-            Read-only.
-    """
-
-    chunk: Chunk
-    vector_values: Mapping[Vector, VectorValue]
-
-    def __init__(self, *, chunk: Chunk, vector_values: Iterable[VectorValue]) -> None:
-        """Pair `chunk` with its vector values, keeping a read-only copy of them.
-
-        Args:
-            chunk: The chunk to write.
-            vector_values: One value per vector, built by e.g. `Dense.value` from
-                the embedding of `chunk.embedded_text`.
-
-        Raises:
-            ValueError: Two vector values have one name: the same vector twice, or
-                vectors from different schemas.
-        """
-        by_vector: dict[Vector, VectorValue] = {}
-        seen_names: set[str] = set()
-        for vector_value in vector_values:
-            name = vector_value.vector.name
-            if name in seen_names:
-                raise ValueError(f"duplicate vector: {name}")
-            seen_names.add(name)
-
-            by_vector[vector_value.vector] = vector_value
-
-        object.__setattr__(self, "chunk", chunk)
-        object.__setattr__(self, "vector_values", MappingProxyType(by_vector))
-
-    def check_fits(self, schema: type[Schema]) -> None:
-        """Check the chunk has a value for each of `schema`'s fields and vectors only.
-
-        Both are compared as objects, as in `Chunk.check_fits`. A value's size needs
-        no check here: it was checked against its own vector when built.
-
-        Args:
-            schema: The schema of the index the chunk is written to.
-
-        Raises:
-            SchemaMismatchError: The chunk holds fields or vectors `schema` doesn't
-                have, or lacks some it has. One error names the chunk id and every
-                such field and vector.
-        """
-        field_problems = describe_mismatch(
-            list(self.chunk.field_values),
-            schema=schema,
-            kind="field",
-        )
-
-        vector_problems = describe_mismatch(
-            list(self.vector_values), schema=schema, kind="vector"
-        )
-        problems = [*field_problems, *vector_problems]
-        if problems:
-            raise SchemaMismatchError(
-                f"embedded chunk {self.chunk.id}: {'; '.join(problems)}"
-            )
 
 
 @dataclass(frozen=True, kw_only=True)

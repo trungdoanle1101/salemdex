@@ -7,7 +7,7 @@ can be logged, compared and replayed, and one built at run time (from config, by
 agent) can name only what the app registered.
 
 A stage checks its own settings when it's built. Checks that need the engine (a scan
-is registered on the statement's index, a window's fields are in its schema) run when
+is one of the statement's index's, a window's fields are in its schema) run when
 the statement is prepared, so a wrong statement still fails before any model is
 called or any index is read.
 """
@@ -75,12 +75,11 @@ class Retrieve:
     fits every scan.
 
     No two scans may share a name: each candidate's trail names the scans that found
-    it. That is checked here; two rules need the registered scans, so they're checked
-    when the statement is prepared:
-
-    - every scan is registered on the statement's index;
-    - no two scans search the same vector, whatever their depths: the shallower list
-      would be the start of the deeper one, and fusion would count it twice.
+    it. That is checked here. That every scan is one of the statement's index's needs
+    the engine, so it's checked when the statement is prepared. Since an index gives
+    each vector one scan, named after it, no two scans of a retrieve search the same
+    vector either: the shallower list would be the start of the deeper one, and
+    fusion would count it twice.
 
     Attributes:
         scans: What to run, in order; at least one.
@@ -114,11 +113,11 @@ class Retrieve:
 
 @dataclass(frozen=True, kw_only=True)
 class Scan:
-    """A scan a retrieve runs, named as the engine registered it, and how deep.
+    """A scan a retrieve runs, by its name on the statement's index, and how deep.
 
     Build it with `scan`. It holds only data; when the statement is prepared, the
-    engine resolves the name, on the statement's index, to what the scan reads it
-    with (e.g. a `VectorScan`).
+    engine resolves the name to one of the scans it derived from the statement's
+    index: a vector's or a lookup's.
 
     Attributes:
         name: The scan's name on the index, also what each candidate's trail calls
@@ -144,10 +143,11 @@ class Scan:
 
 
 def scan(name: str, *, depth: int) -> Scan:
-    """Return the scan registered as `name`, run for at most `depth` candidates.
+    """Return the scan named `name` on the index, run for at most `depth` candidates.
 
     Args:
-        name: The scan's name on the statement's index, e.g. "dense".
+        name: The scan's name on the statement's index: a vector's name, e.g.
+            "dense", or a lookup's.
         depth: The most candidates it returns.
 
     Returns:

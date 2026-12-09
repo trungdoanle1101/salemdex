@@ -4,8 +4,6 @@ from typing import Any
 import pytest
 
 from salemdex_retrieval.chunks import Chunk
-from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.sources import VectorScan
 from salemdex_retrieval.engine.stages import (
     Merge,
@@ -113,17 +111,15 @@ def test_a_retrieve_refuses_names_that_differ_only_by_surrounding_whitespace() -
         Retrieve(scans=(scan("dense", depth=20), scan("dense ", depth=20)))
 
 
-def test_a_retrieve_refuses_a_registered_scan_in_place_of_a_name() -> None:
+def test_a_retrieve_refuses_a_derived_scan_in_place_of_a_name() -> None:
     # A statement holds names only; the engine holds what they stand for
     class Chunks(Schema):
         dense = Dense(size=8, distance="cosine")
 
-    registered = VectorScan(
-        binding=DenseBinding(vector=Chunks.dense, embedder=FakeDenseEmbedder(size=8)),
-    )
+    derived = VectorScan(vector=Chunks.dense)
 
     with pytest.raises(TypeError, match=r"scans\[1\] is VectorScan"):
-        Retrieve(scans=(scan("dense", depth=20), registered))  # type: ignore[arg-type]
+        Retrieve(scans=(scan("dense", depth=20), derived))  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

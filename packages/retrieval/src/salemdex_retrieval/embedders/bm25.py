@@ -3,10 +3,10 @@
 BM25 scores a passage by the query's terms it holds, each by how often it appears,
 damped by repetition and by the passage's length, and by how rare the term is across
 the index. The embedder gives the first part; the index gives the rarity, as IDF, so
-bind it to a `Sparse(modifier="idf")` vector:
+give it a `Sparse(modifier="idf")` vector:
 
     bm25 = BM25Embedder(average_length=measure_average_length(chunk_texts))
-    bind(KbChunks.sparse, embedder=bm25)
+    QdrantIndex.open(…, embedders={KbChunks.dense: bge, KbChunks.sparse: bm25})
 
 It needs no model, network or extra, and gives the same weights for the same text in
 every process, so tests can use it as it is. Changing its settings or tokenizer changes

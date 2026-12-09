@@ -6,10 +6,8 @@ import pytest
 
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
 from salemdex_retrieval.engine.results import AsAsked, Found
-from salemdex_retrieval.engine.sources import SearchableIndex, VectorScan
 from salemdex_retrieval.engine.stages import scan
 from salemdex_retrieval.engine.statements import search
 from salemdex_retrieval.engine.validity import AlwaysValid
@@ -255,16 +253,7 @@ def test_gradable_questions_keep_the_order_given() -> None:
 def prepare_body_search(index: InMemoryIndex) -> PreparedStatement:
     engine = Engine(
         validity=AlwaysValid(),
-        indexes={
-            "chunks": SearchableIndex(
-                index=index,
-                scans={
-                    "body": VectorScan(
-                        binding=DenseBinding(vector=Notes.body, embedder=EMBEDDER)
-                    )
-                },
-            )
-        },
+        indexes={"chunks": index},
         rerankers={},
     )
     return engine.prepare(search("chunks").retrieve(scan("body", depth=3)).take())

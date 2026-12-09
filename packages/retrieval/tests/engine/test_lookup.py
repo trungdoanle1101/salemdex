@@ -1,4 +1,4 @@
-"""`LookupScan`: fetching the chunks a filter parsed from the query matches.
+"""Lookup scans: fetching the chunks a filter parsed from the query matches.
 
 Runs on an in-memory index with invented text: articles of two invented rule books,
 and a parser of "article N of book X" standing in for an app's own.
@@ -6,7 +6,7 @@ and a parser of "article N of book X" standing in for an app's own.
 
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import pytest
 
@@ -15,21 +15,17 @@ from salemdex_retrieval import (
     Dense,
     Engine,
     Everything,
-    LookupScan,
     One,
     Rrf,
     Schema,
-    SearchableIndex,
-    VectorScan,
     scan,
     search,
 )
-from salemdex_retrieval.embedders import DenseBinding
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import AlwaysValid, Found, Passage, Validity
 from salemdex_retrieval.engine.results import AsAsked, Rewritten
 from salemdex_retrieval.errors import SchemaMismatchError, StatementError
-from salemdex_retrieval.filters import Filter, and_
+from salemdex_retrieval.filters import Filter, FilterParser, and_
 from salemdex_retrieval.index import InMemoryIndex
 
 SIZE = 16
@@ -81,10 +77,12 @@ STORED = [LEAVE, LEAVE_MORE, INTEREST, OTHER_BOOK]
 
 
 class CountingIndex(InMemoryIndex):
-    """An in-memory index counting its `find` calls."""
+    """An in-memory index of `Rules` with `lookups`, counting its `find` calls."""
 
-    def __init__(self) -> None:
-        super().__init__(schema=Rules, embedders={Rules.dense: EMBEDDER})
+    def __init__(self, *, lookups: Mapping[str, FilterParser]) -> None:
+        super().__init__(
+            schema=Rules, embedders={Rules.dense: EMBEDDER}, lookups=lookups
+        )
         self.find_calls = 0
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -102,34 +100,20 @@ class DroppingValidity:
         return {chunk.id for chunk in chunks} - self.dropped
 
 
-def stored_index(chunks: Sequence[Chunk] = STORED) -> CountingIndex:
-    """Return an index holding `chunks`."""
-    index = CountingIndex()
+def stored_index(
+    chunks: Sequence[Chunk] = STORED, *, parse_filter: object = parse_article
+) -> CountingIndex:
+    """Return an index holding `chunks`, with the lookup "lookup" by `parse_filter`."""
+    index = CountingIndex(lookups={"lookup": parse_filter})  # type: ignore[dict-item]
     index.put(chunks)
     return index
 
 
-def lookup_engine(
-    index: InMemoryIndex,
-    *,
-    parse_filter: object = parse_article,
-    validity: Validity | None = None,
-) -> Engine:
-    """Return an engine registering `index` as "chunks", with a lookup and a dense
-    scan on it."""
+def lookup_engine(index: InMemoryIndex, *, validity: Validity | None = None) -> Engine:
+    """Return an engine registering `index` as "chunks": its lookup and dense scans."""
     return Engine(
         validity=validity if validity is not None else AlwaysValid(),
-        indexes={
-            "chunks": SearchableIndex(
-                index=index,
-                scans={
-                    "lookup": LookupScan(parse_filter=parse_filter),  # type: ignore[arg-type]
-                    "dense": VectorScan(
-                        binding=DenseBinding(vector=Rules.dense, embedder=EMBEDDER)
-                    ),
-                },
-            )
-        },
+        indexes={"chunks": index},
         rerankers={},
     )
 
@@ -243,7 +227,7 @@ def test_a_filter_the_lookups_index_cannot_read_is_refused_before_parsing() -> N
         asked.append(query)
         return parse_article(query)
 
-    engine = lookup_engine(stored_index(), parse_filter=recording)
+    engine = lookup_engine(stored_index(parse_filter=recording))
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(SchemaMismatchError):
@@ -299,22 +283,13 @@ def test_a_query_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
 
 
 def test_two_lookups_in_one_retrieve_are_allowed() -> None:
-    index = stored_index()
-    engine = Engine(
-        validity=AlwaysValid(),
-        indexes={
-            "chunks": SearchableIndex(
-                index=index,
-                scans={
-                    "article": LookupScan(parse_filter=parse_article),
-                    "book": LookupScan(
-                        parse_filter=lambda query: Rules.book.eq("finance")
-                    ),
-                },
-            )
-        },
-        rerankers={},
+    index = CountingIndex(
+        lookups={
+            "article": parse_article,
+            "book": lambda query: Rules.book.eq("finance"),
+        }
     )
+    engine = Engine(validity=AlwaysValid(), indexes={"chunks": index}, rerankers={})
 
     engine.prepare(
         search("chunks")
@@ -328,23 +303,13 @@ def test_a_lookup_registered_on_another_index_is_refused() -> None:
     engine = Engine(
         validity=AlwaysValid(),
         indexes={
-            "chunks": SearchableIndex(
-                index=InMemoryIndex(schema=Rules, embedders={Rules.dense: EMBEDDER}),
-                scans={
-                    "dense": VectorScan(
-                        binding=DenseBinding(vector=Rules.dense, embedder=EMBEDDER)
-                    )
-                },
-            ),
-            "rules": SearchableIndex(
-                index=stored_index(),
-                scans={"lookup": LookupScan(parse_filter=parse_article)},
-            ),
+            "chunks": InMemoryIndex(schema=Rules, embedders={Rules.dense: EMBEDDER}),
+            "rules": stored_index(),
         },
         rerankers={},
     )
 
-    with pytest.raises(StatementError, match="'lookup' was not registered"):
+    with pytest.raises(StatementError, match="index 'chunks' has no scan 'lookup'"):
         engine.prepare(
             search("chunks")
             .retrieve(scan("lookup", depth=5), scan("dense", depth=5))
@@ -357,7 +322,7 @@ def test_a_lookup_registered_on_another_index_is_refused() -> None:
 
 
 def test_a_parser_returning_something_other_than_a_filter_is_refused() -> None:
-    engine = lookup_engine(stored_index(), parse_filter=lambda query: "article 12")
+    engine = lookup_engine(stored_index(parse_filter=lambda query: "article 12"))
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(TypeError):
@@ -366,7 +331,7 @@ def test_a_parser_returning_something_other_than_a_filter_is_refused() -> None:
 
 def test_a_parser_filtering_by_another_schemas_field_is_refused() -> None:
     engine = lookup_engine(
-        stored_index(), parse_filter=lambda query: Other.article.eq(12)
+        stored_index(parse_filter=lambda query: Other.article.eq(12))
     )
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
@@ -378,7 +343,7 @@ def test_an_error_in_the_parser_passes_through() -> None:
     def broken(query: str) -> Filter | None:
         raise RuntimeError("parser broke")
 
-    engine = lookup_engine(stored_index(), parse_filter=broken)
+    engine = lookup_engine(stored_index(parse_filter=broken))
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(RuntimeError, match="parser broke"):
@@ -407,11 +372,7 @@ def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None
     index = stored_index()
     engine = Engine(
         validity=AlwaysValid(),
-        indexes={
-            "chunks": SearchableIndex(
-                index=index, scans={"lookup": LookupScan(parse_filter=parse_article)}
-            )
-        },
+        indexes={"chunks": index},
         rerankers={},
         query_rewriters={
             "rewordings": FixedRewordings(

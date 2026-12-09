@@ -33,7 +33,7 @@ class HuggingFaceDenseEmbedder:
 
     Example:
         embedder = HuggingFaceDenseEmbedder("BAAI/bge-m3", device="auto", batch_size=16)
-        binding = bind(KbChunks.dense, embedder=embedder)
+        QdrantIndex.open(…, embedders={KbChunks.dense: embedder})
     """
 
     def __init__(
@@ -104,7 +104,7 @@ class HuggingFaceSparseEmbedder:
     """A `SparseEmbedder` running a sentence-transformers `SparseEncoder` here.
 
     Ids are the model's vocabulary token ids. Its weights are learned, IDF included, so
-    bind it to a `Sparse(modifier="none")` vector: `"idf"` would scale them twice.
+    give it a `Sparse(modifier="none")` vector: `"idf"` would scale them twice.
 
     Queries go through the model's `encode_query` and passages through its
     `encode_document`, so each gets the prompt the model declares for it, and an
@@ -117,7 +117,7 @@ class HuggingFaceSparseEmbedder:
         embedder = HuggingFaceSparseEmbedder(
             "naver/splade-v3", device="auto", batch_size=16
         )
-        binding = bind(KbChunks.lexical, embedder=embedder)
+        QdrantIndex.open(…, embedders={KbChunks.lexical: embedder})
     """
 
     def __init__(

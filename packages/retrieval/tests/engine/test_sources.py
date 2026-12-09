@@ -1,16 +1,14 @@
+"""`derive_source`: the scans the engine derives from an index it's given."""
+
+import re
+from collections.abc import Mapping
 from types import MappingProxyType
 
 import pytest
 
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import DenseBinding
-from salemdex_retrieval.engine.sources import (
-    LookupScan,
-    RegisteredScan,
-    SearchableIndex,
-    VectorScan,
-)
-from salemdex_retrieval.errors import SchemaMismatchError
+from salemdex_retrieval.engine.sources import LookupScan, VectorScan, derive_source
+from salemdex_retrieval.filters import Filter, FilterParser
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from salemdex_retrieval.schema import One, Schema
 from salemdex_retrieval.vectors import Dense
@@ -19,58 +17,90 @@ from salemdex_retrieval.vectors import Dense
 class Chunks(Schema):
     position = One(int)
     dense = Dense(size=8, distance="cosine")
+    title = Dense(size=8, distance="dot")
 
 
-class Entries(Schema):
+class Plain(Schema):
     position = One(int)
-    dense = Dense(size=8, distance="cosine")
 
 
-EMBEDDER = FakeDenseEmbedder(size=8)
-CHUNKS = InMemoryIndex(schema=Chunks, embedders={Chunks.dense: EMBEDDER})
-DENSE = VectorScan(binding=DenseBinding(vector=Chunks.dense, embedder=EMBEDDER))
-LOOKUP = LookupScan(parse_filter=lambda query: None)
+def parse_nothing(query: str) -> Filter | None:
+    return None
 
 
-def test_a_searchable_index_keeps_its_index_and_scans() -> None:
-    searchable = SearchableIndex(index=CHUNKS, scans={"dense": DENSE, "lookup": LOOKUP})
+def chunk_index(lookups: Mapping[str, FilterParser] | None = None) -> InMemoryIndex:
+    embedder = FakeDenseEmbedder(size=8)
+    return InMemoryIndex(
+        schema=Chunks,
+        embedders={Chunks.dense: embedder, Chunks.title: embedder},
+        lookups=lookups or {},
+    )
 
-    assert searchable.index is CHUNKS
-    assert dict(searchable.scans) == {"dense": DENSE, "lookup": LOOKUP}
+
+def test_each_vector_gives_a_vector_scan_named_after_it() -> None:
+    source = derive_source(chunk_index(), index_name="chunks")
+
+    assert dict(source.scans) == {
+        "dense": VectorScan(vector=Chunks.dense),
+        "title": VectorScan(vector=Chunks.title),
+    }
 
 
-def test_a_searchable_index_refuses_a_vector_its_index_doesnt_declare() -> None:
-    # Same name, another schema's vector: refused when the engine is built, so no
-    # query is ever embedded for it
-    other = VectorScan(binding=DenseBinding(vector=Entries.dense, embedder=EMBEDDER))
+def test_each_lookup_gives_a_lookup_scan_under_its_name() -> None:
+    source = derive_source(
+        chunk_index({"reference": parse_nothing}), index_name="chunks"
+    )
+
+    assert source.scans["reference"] == LookupScan(parse_filter=parse_nothing)
+
+
+def test_an_index_without_vectors_or_lookups_gives_no_scans() -> None:
+    index = InMemoryIndex(schema=Plain, embedders={})
+
+    assert dict(derive_source(index, index_name="plain").scans) == {}
+
+
+def test_the_source_keeps_the_index_it_was_derived_from() -> None:
+    index = chunk_index()
+
+    assert derive_source(index, index_name="chunks").index is index
+
+
+def test_a_lookup_named_like_a_vector_is_refused_naming_the_index() -> None:
+    # Else `scan("title")` could mean the vector or the lookup
+    index = chunk_index({"title": parse_nothing})
 
     with pytest.raises(
-        SchemaMismatchError,
-        match=r"vector 'dense' \(another schema's vector\) not in schema Chunks",
+        ValueError,
+        match="^index 'chunks': lookup 'title' has the name of one of its vectors$",
     ):
-        SearchableIndex(index=CHUNKS, scans={"dense": other})
+        derive_source(index, index_name="chunks")
 
 
-@pytest.mark.parametrize("name", ["", "  ", " dense", "dense\n"])
-def test_a_searchable_index_refuses_a_scan_name_no_statement_could_give(
-    name: str,
-) -> None:
-    # Statements strip their names, so an unstripped one could never be matched, and
-    # stripping it here could merge two scans into one
-    with pytest.raises(ValueError, match="scan's name"):
-        SearchableIndex(index=CHUNKS, scans={name: DENSE})
+@pytest.mark.parametrize("name", ["", "   "])
+def test_a_lookup_name_without_text_is_refused(name: str) -> None:
+    with pytest.raises(ValueError, match="lookup's name"):
+        derive_source(chunk_index({name: parse_nothing}), index_name="chunks")
 
 
-def test_a_searchable_index_refuses_a_scan_name_that_isnt_a_str() -> None:
-    with pytest.raises(TypeError, match="scan's name"):
-        SearchableIndex(index=CHUNKS, scans={None: DENSE})  # type: ignore[dict-item]
+@pytest.mark.parametrize("name", [" reference", "reference\n"])
+def test_a_lookup_name_with_whitespace_at_either_end_is_refused(name: str) -> None:
+    # Statements strip their names, so this one could never be matched
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"index 'chunks': lookup's name {name!r} must be stripped"),
+    ):
+        derive_source(chunk_index({name: parse_nothing}), index_name="chunks")
 
 
-def test_changing_the_mapping_given_doesnt_change_the_scans_kept() -> None:
-    scans: dict[str, RegisteredScan] = {"dense": DENSE}
-    searchable = SearchableIndex(index=CHUNKS, scans=scans)
+def test_a_lookup_name_that_isnt_a_str_is_refused() -> None:
+    lookups: Mapping[str, FilterParser] = {1: parse_nothing}  # type: ignore[dict-item]
 
-    scans["lookup"] = LOOKUP
+    with pytest.raises(TypeError, match="lookup's name"):
+        derive_source(chunk_index(lookups), index_name="chunks")
 
-    assert isinstance(searchable.scans, MappingProxyType)
-    assert list(searchable.scans) == ["dense"]
+
+def test_the_scans_are_read_only() -> None:
+    source = derive_source(chunk_index(), index_name="chunks")
+
+    assert isinstance(source.scans, MappingProxyType)

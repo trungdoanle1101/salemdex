@@ -25,7 +25,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import BertConfig, BertForMaskedLM, PreTrainedTokenizerFast
 
 from salemdex_retrieval.chunks import Chunk
-from salemdex_retrieval.embedders import SparseBinding, SparseEmbedder, embed_chunks
+from salemdex_retrieval.embedders import SparseEmbedder
 from salemdex_retrieval.embedders.huggingface import HuggingFaceSparseEmbedder
 from salemdex_retrieval.errors import ModelLoadError
 from salemdex_retrieval.filters import Everything
@@ -150,11 +150,11 @@ def test_its_mappings_pass_the_checks_where_they_enter(
         for position, text in enumerate(TEXTS)
     ]
 
-    embedded = embed_chunks(
-        chunks, bindings=[SparseBinding(vector=Docs.lexical, embedder=tiny_embedder)]
-    )
+    index = InMemoryIndex(schema=Docs, embedders={Docs.lexical: tiny_embedder})
 
-    assert len(embedded) == len(TEXTS)
+    index.put(chunks)
+
+    assert len(index.find(where=Everything())) == len(TEXTS)
 
 
 # Models that aren't sparse encoders, refused when they load

@@ -7,7 +7,6 @@ Backends come from the `new_index` fixture in conftest.py. Each embeds with
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta, timezone
-from types import MappingProxyType
 from typing import Protocol
 
 import pytest
@@ -1016,14 +1015,3 @@ def test_changing_the_given_lookups_afterwards_leaves_the_index_alone(
     lookups["other"] = references
 
     assert set(index.lookups) == {"reference"}
-
-
-def test_an_index_refuses_a_lookup_named_like_one_of_its_vectors(
-    new_index: OpenIndex,
-) -> None:
-    with pytest.raises(ValueError, match="'dense' is already a vector name"):
-        new_index(
-            Chunks,
-            embedders={Chunks.dense: rows_by_text()},
-            lookups=MappingProxyType({"dense": references}),
-        )

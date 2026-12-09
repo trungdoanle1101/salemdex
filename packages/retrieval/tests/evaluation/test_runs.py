@@ -6,10 +6,8 @@ import pytest
 
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import DenseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
 from salemdex_retrieval.engine.results import Found, Fused, Reranked
-from salemdex_retrieval.engine.sources import SearchableIndex, VectorScan
 from salemdex_retrieval.engine.stages import Rrf, Window, scan
 from salemdex_retrieval.engine.statements import Statement, search, union
 from salemdex_retrieval.engine.validity import AlwaysValid
@@ -104,19 +102,7 @@ class FixedRewordings:
 def prepare(statement: Statement, *, index: InMemoryIndex) -> PreparedStatement:
     engine = Engine(
         validity=AlwaysValid(),
-        indexes={
-            "chunks": SearchableIndex(
-                index=index,
-                scans={
-                    "body": VectorScan(
-                        binding=DenseBinding(vector=Notes.body, embedder=EMBEDDER)
-                    ),
-                    "title": VectorScan(
-                        binding=DenseBinding(vector=Notes.title, embedder=EMBEDDER)
-                    ),
-                },
-            )
-        },
+        indexes={"chunks": index},
         rerankers={"cross_encoder": FakeReranker()},
         query_rewriters={"rewordings": FixedRewordings()},
     )

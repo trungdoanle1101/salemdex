@@ -9,14 +9,8 @@ import pytest
 
 from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.embedders.protocol import DenseBinding, SparseBinding
 from salemdex_retrieval.engine.engine import Engine, PreparedStatement
 from salemdex_retrieval.engine.results import AsAsked, Found, Fused, Passage, Reranked
-from salemdex_retrieval.engine.sources import (
-    RegisteredScan,
-    SearchableIndex,
-    VectorScan,
-)
 from salemdex_retrieval.engine.stages import Retrieve, Rrf, Take, scan
 from salemdex_retrieval.engine.statements import Statement, search, union
 from salemdex_retrieval.engine.validity import AlwaysValid, Validity
@@ -40,6 +34,11 @@ class Chunks(Schema):
 class Other(Schema):
     group = One(str, indexed=True)
     dense = Dense(size=SIZE, distance="cosine")
+
+
+class Entries(Schema):
+    group = One(str, indexed=True)
+    elsewhere = Dense(size=SIZE, distance="cosine")
 
 
 PUBLIC = Chunks.group.eq("public")
@@ -176,43 +175,17 @@ def scripted(
     )
 
 
-def vector_scan(vector: Dense = Chunks.dense) -> VectorScan:
-    """Return a registered scan searching `vector`.
-
-    Its embedder is never used: the index embeds the query with its own.
-    """
-    return VectorScan(
-        binding=DenseBinding(vector=vector, embedder=FakeDenseEmbedder(size=SIZE)),
-    )
-
-
-def engine_on(
-    index: Index,
-    scans: Mapping[str, RegisteredScan],
-    *,
-    validity: Validity | None = None,
-    rerankers: Mapping[str, Reranker] | None = None,
-) -> Engine:
-    """Return an engine registering `index` as "chunks", with `scans` on it."""
-    return Engine(
-        validity=validity or AlwaysValid(),
-        indexes={"chunks": SearchableIndex(index=index, scans=scans)},
-        rerankers=rerankers or {},
-    )
-
-
 def build_engine(
     index: Index,
     *,
     validity: Validity | None = None,
     rerankers: Mapping[str, Reranker] | None = None,
 ) -> Engine:
-    """Return an engine registering `index` as "chunks", with "dense" and "title"."""
-    return engine_on(
-        index,
-        {"dense": vector_scan(Chunks.dense), "title": vector_scan(Chunks.title)},
-        validity=validity,
-        rerankers=rerankers,
+    """Return an engine registering `index` as "chunks": a scan per vector of it."""
+    return Engine(
+        validity=validity or AlwaysValid(),
+        indexes={"chunks": index},
+        rerankers=rerankers or {},
     )
 
 
@@ -237,18 +210,13 @@ def ids(passages: Iterable[Passage]) -> list[uuid.UUID]:
 # Building an engine
 
 
-def chunks_index(index: Index) -> SearchableIndex:
-    """Return `index` with the scan "dense" on it."""
-    return SearchableIndex(index=index, scans={"dense": vector_scan()})
-
-
 @pytest.mark.parametrize("name", ["", "  ", " chunks", "chunks\n"])
 def test_an_engine_refuses_an_index_name_no_statement_could_give(name: str) -> None:
     # Statements strip their names, so an unstripped one could never be matched
     with pytest.raises(ValueError, match="index's name"):
         Engine(
             validity=AlwaysValid(),
-            indexes={name: chunks_index(scripted())},
+            indexes={name: scripted()},
             rerankers={},
         )
 
@@ -263,17 +231,17 @@ def test_an_engine_refuses_a_name_that_isnt_a_str() -> None:
     with pytest.raises(TypeError, match="index's name"):
         Engine(
             validity=AlwaysValid(),
-            indexes={None: chunks_index(scripted())},  # type: ignore[dict-item]
+            indexes={None: scripted()},  # type: ignore[dict-item]
             rerankers={},
         )
 
 
 def test_changing_the_mappings_given_doesnt_change_what_the_engine_registered() -> None:
     first, second = scripted(dense=[A]), scripted(dense=[B])
-    indexes = {"chunks": chunks_index(first)}
+    indexes = {"chunks": first}
     engine = Engine(validity=AlwaysValid(), indexes=indexes, rerankers={})
 
-    indexes["chunks"] = chunks_index(second)
+    indexes["chunks"] = second
 
     assert ids(run(search("chunks").retrieve(DENSE).take(), engine=engine)) == [A.id]
     assert second.searches == []
@@ -348,11 +316,10 @@ def test_a_statement_out_of_order_is_refused_when_prepared() -> None:
     ],
 )
 def test_a_scan_the_engine_didnt_register_is_refused(statement: Statement) -> None:
-    # The message lists what is registered there, so a typo is a one-glance fix
+    # The message lists the index's scans, so a typo is a one-glance fix
     with pytest.raises(
         StatementError,
-        match="scan 'sparse' was not registered on index 'chunks'; "
-        "registered there: 'dense', 'title'$",
+        match="index 'chunks' has no scan 'sparse'; its scans: 'dense', 'title'$",
     ):
         build_engine(scripted()).prepare(statement)
 
@@ -391,10 +358,8 @@ def test_a_scan_registered_on_another_index_is_refused() -> None:
     engine = Engine(
         validity=AlwaysValid(),
         indexes={
-            "chunks": chunks_index(scripted()),
-            "entries": SearchableIndex(
-                index=scripted(), scans={"elsewhere": vector_scan(Chunks.title)}
-            ),
+            "chunks": scripted(),
+            "entries": ScriptedIndex({}, schema=Entries),
         },
         rerankers={},
     )
@@ -407,8 +372,7 @@ def test_a_scan_registered_on_another_index_is_refused() -> None:
 
     with pytest.raises(
         StatementError,
-        match="'elsewhere' was not registered on index 'chunks'; "
-        "registered there: 'dense'$",
+        match="index 'chunks' has no scan 'elsewhere'; its scans: 'dense', 'title'$",
     ):
         engine.prepare(statement)
 
@@ -417,7 +381,7 @@ def test_a_statement_reads_only_the_index_it_names() -> None:
     chunks, entries = scripted(dense=[A]), scripted(dense=[B])
     engine = Engine(
         validity=AlwaysValid(),
-        indexes={"chunks": chunks_index(chunks), "entries": chunks_index(entries)},
+        indexes={"chunks": chunks, "entries": entries},
         rerankers={},
     )
 
@@ -432,11 +396,8 @@ def test_a_filter_is_checked_against_the_schema_of_the_index_named() -> None:
     engine = Engine(
         validity=AlwaysValid(),
         indexes={
-            "chunks": chunks_index(scripted(dense=[A])),
-            "other": SearchableIndex(
-                index=ScriptedIndex({}, schema=Other),
-                scans={"dense": vector_scan(Other.dense)},
-            ),
+            "chunks": scripted(dense=[A]),
+            "other": ScriptedIndex({}, schema=Other),
         },
         rerankers={},
     )
@@ -444,21 +405,6 @@ def test_a_filter_is_checked_against_the_schema_of_the_index_named() -> None:
 
     with pytest.raises(SchemaMismatchError, match="not in schema Other"):
         prepared.execute("q", limit=5, where=PUBLIC)
-
-
-def test_a_retrieve_searching_one_vector_under_two_names_is_refused() -> None:
-    # The shallower list would be the start of the deeper one, counted twice by fusion
-    index = scripted()
-    engine = engine_on(index, {"dense": vector_scan(), "dense_again": vector_scan()})
-    statement = (
-        search("chunks")
-        .retrieve(DENSE, scan("dense_again", depth=50))
-        .merge(Rrf())
-        .take()
-    )
-
-    with pytest.raises(StatementError, match="search vector 'dense'"):
-        engine.prepare(statement)
 
 
 def test_a_refused_statement_calls_no_model_and_reads_no_index() -> None:
@@ -654,18 +600,13 @@ def test_one_scan_gives_its_hits_in_order_each_found_by_it() -> None:
     ]
 
 
-def test_the_trail_names_each_scan_as_the_engine_registered_it() -> None:
-    # The name, not the vector: two engines may register one vector differently
-    index = scripted(dense=[A])
-    engine = engine_on(index, {"semantic": vector_scan()})
-
+def test_the_trail_names_each_scan_as_the_statement_does() -> None:
     [passage] = run(
-        search("chunks").retrieve(scan("semantic", depth=10)).take(), engine=engine
+        search("chunks").retrieve(TITLE).take(),
+        engine=build_engine(scripted(title=[A])),
     )
 
-    assert passage.trail == (
-        Found(scan="semantic", query=AsAsked(), rank=1, score=0.9),
-    )
+    assert passage.trail == (Found(scan="title", query=AsAsked(), rank=1, score=0.9),)
 
 
 # Validity: where candidates enter, and again before take
@@ -1007,7 +948,7 @@ def test_each_branchs_retrieve_asks_validity_once_then_take_asks_again() -> None
     [
         pytest.param(
             search("chunks").retrieve(scan("sparse", depth=10)),
-            "scan 'sparse' was not registered on index 'chunks'",
+            "index 'chunks' has no scan 'sparse'",
             id="a scan",
         ),
         pytest.param(
@@ -1026,30 +967,6 @@ def test_a_name_the_engine_didnt_register_is_refused_inside_a_branch(
         build_engine(scripted()).prepare(statement)
 
 
-def test_one_vector_searched_twice_in_a_branchs_retrieve_is_refused() -> None:
-    statement = (
-        union(
-            search("chunks").retrieve(TITLE),
-            search("chunks")
-            .retrieve(DENSE, scan("dense_again", depth=10))
-            .merge(Rrf()),
-        )
-        .merge(Rrf())
-        .take()
-    )
-    engine = engine_on(
-        scripted(),
-        {
-            "dense": vector_scan(Chunks.dense),
-            "dense_again": vector_scan(Chunks.dense),
-            "title": vector_scan(Chunks.title),
-        },
-    )
-
-    with pytest.raises(StatementError, match="search vector 'dense'"):
-        engine.prepare(statement)
-
-
 def test_two_branches_may_each_search_the_same_vector() -> None:
     # Different retrieves; only identical branches are refused
     statement = (
@@ -1064,7 +981,7 @@ def test_two_branches_may_each_search_the_same_vector() -> None:
     assert build_engine(scripted()).prepare(statement).statement == statement
 
 
-# Sparse scans: the same frame, a sparse binding
+# Sparse scans: the same frame, a sparse vector
 
 
 class Hybrid(Schema):
@@ -1117,21 +1034,19 @@ SCOPE = "Scope of application"
 def hybrid_engine(*, counter: WordCounter | None = None) -> tuple[Engine, list[Chunk]]:
     """Return an engine registering "dense" and "terms" over one in-memory index of
     the three texts, and the chunks in it."""
-    dense = DenseBinding(vector=Hybrid.dense, embedder=FakeDenseEmbedder(size=256))
-    terms = SparseBinding(vector=Hybrid.terms, embedder=counter or WordCounter())
     chunks = [
         Chunk(id=uuid.uuid4(), text=text, field_values=[Hybrid.group.value("public")])
         for text in [LEAVE, LATE, SCOPE]
     ]
     index = InMemoryIndex(
         schema=Hybrid,
-        embedders={Hybrid.dense: dense.embedder, Hybrid.terms: terms.embedder},
+        embedders={
+            Hybrid.dense: FakeDenseEmbedder(size=256),
+            Hybrid.terms: counter or WordCounter(),
+        },
     )
     index.put(chunks)
-    engine = engine_on(
-        index, {"dense": VectorScan(binding=dense), "terms": VectorScan(binding=terms)}
-    )
-    return engine, chunks
+    return build_engine(index), chunks
 
 
 TERMS = scan("terms", depth=10)

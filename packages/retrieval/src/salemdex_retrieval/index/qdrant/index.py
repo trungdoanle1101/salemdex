@@ -21,15 +21,12 @@ from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from salemdex_retrieval.checks import check_positive_int
-from salemdex_retrieval.chunks import Chunk, EmbeddedChunk, Hit
+from salemdex_retrieval.chunks import Chunk, Hit
 from salemdex_retrieval.embedders import DenseEmbedder, SparseEmbedder
 from salemdex_retrieval.errors import SchemaMismatchError
 from salemdex_retrieval.filters import Filter, FilterParser
-from salemdex_retrieval.index._embedders import Embedders
-from salemdex_retrieval.index.protocol import (
-    check_filter_matches_schema,
-    checked_lookups,
-)
+from salemdex_retrieval.index._embedders import EmbeddedChunk, Embedders
+from salemdex_retrieval.index.protocol import check_filter_matches_schema
 from salemdex_retrieval.index.qdrant.filters import build_qdrant_filter
 from salemdex_retrieval.index.qdrant.payload import (
     WRITTEN_FIELDS,
@@ -134,7 +131,8 @@ class QdrantIndex:
                 naming the vector.
         """
         self._embedders = Embedders(embedders, schema=schema)
-        self._lookups: Final = checked_lookups(lookups, schema=schema)
+        # A copy: a later change to the caller's mapping stays out of the index
+        self._lookups: Final = MappingProxyType(dict(lookups))
         _ensure_collection(client=client, collection=collection, schema=schema)
         _check_vectors_fit_schema(client=client, collection=collection, schema=schema)
         _ensure_payload_indexes(client=client, collection=collection, schema=schema)

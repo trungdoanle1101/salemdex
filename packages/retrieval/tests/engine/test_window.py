@@ -17,10 +17,8 @@ from salemdex_retrieval import (
     Dense,
     Engine,
     Everything,
-    LookupScan,
     One,
     Schema,
-    SearchableIndex,
     Window,
     scan,
     search,
@@ -63,10 +61,15 @@ WINDOW = Window(
 
 
 class CountingIndex(InMemoryIndex):
-    """An in-memory index recording how many chunks each `find` returned."""
+    """An in-memory index of `Docs`, with the lookup "lookup" (`parse_hits`),
+    recording how many chunks each `find` returned."""
 
     def __init__(self) -> None:
-        super().__init__(schema=Docs, embedders={Docs.dense: EMBEDDER})
+        super().__init__(
+            schema=Docs,
+            embedders={Docs.dense: EMBEDDER},
+            lookups={"lookup": parse_hits},
+        )
         self.finds: list[int] = []
 
     def find(self, *, where: Filter) -> list[Chunk]:
@@ -145,11 +148,7 @@ def parse_hits(query: str) -> Filter | None:
 def build_engine(index: InMemoryIndex, *, validity: Validity | None = None) -> Engine:
     return Engine(
         validity=validity if validity is not None else AlwaysValid(),
-        indexes={
-            "docs": SearchableIndex(
-                index=index, scans={"lookup": LookupScan(parse_filter=parse_hits)}
-            )
-        },
+        indexes={"docs": index},
         rerankers={"query_order": QueryOrder()},
     )
 
