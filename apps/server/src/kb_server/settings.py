@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The same values as the framework's huggingface Device. Defined here because importing
@@ -10,6 +10,10 @@ type Device = Literal["auto", "cuda", "mps", "cpu"]
 type LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 type Positive = Annotated[int, Field(gt=0)]
+
+# A full commit hash: a branch or a tag moves, so a version's provenance would stop
+# naming the model that made its vectors
+type Revision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 
 
 class Settings(BaseSettings):
@@ -46,16 +50,19 @@ class Settings(BaseSettings):
     # bge-m3 tokens for Vietnamese (1.10 tokens per word)
     chunk_words: Positive = 450
 
-    # worker, models
-    models_folder: Path | None = None  # required by the worker
-
-    # worker, embedder: a name from the framework's HUGGINGFACE_MODEL_SPECS
-    embedder_spec: str = "bge-m3"
+    # worker and search, models: each a hub id and the commit it loads, from the
+    # Hugging Face cache (offline only when HF_HUB_OFFLINE=1 is in the environment)
+    embedder_model: str = "BAAI/bge-m3"
+    embedder_revision: Revision = "5617a9f61b028005a4858fdac845db406aefb181"
     embedder_device: Device = "auto"
     # memory and speed only; the vectors don't change
     embedder_batch_size: Positive = 32
 
-    reranker_spec: str = "bge-reranker-v2-m3"
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_revision: Revision = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
+    # the most tokens read of each question-passage pair; the rest is cut. Below
+    # bge-reranker-v2-m3's own 8192: each pair costs time in proportion to its length
+    reranker_max_length: Positive = 1024
     reranker_device: Device = "auto"
     reranker_batch_size: Positive = 32
     rerank_depth: Positive = 10

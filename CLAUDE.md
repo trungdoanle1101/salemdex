@@ -7,13 +7,13 @@ structure (Chương, Điều, khoản…), chunk them, index them in a vector st
 with access control by group.
 
 - `src/document_processor/`: the framework (file adapters, cleaning, profiles, outlines,
-  chunking, review pages, retrieval). Tests in `tests/`.
+  chunking, review pages, preparation). Tests in `tests/`.
 - `apps/server/` (`kb_server`): FastAPI + SQLAlchemy 2.0 + Postgres + Alembic.
   `api → services → domain → storage`, plus `indexing/` for the worker. Services check
   permissions and raise; repositories only report. Job handlers never touch the database.
 - `apps/cli/`: an HTTP-only client, later.
-- `packages/retrieval/` (`salemdex_retrieval`): the new retrieval engine, being built
-  alongside the framework's retrieval (design: `docs/salemdex-retrieval-plan.md`).
+- `packages/retrieval/` (`salemdex_retrieval`): the retrieval engine, which the server's
+  indexing and search run on (design: `docs/salemdex-retrieval-plan.md`).
 
 The design, with the reason for each decision and the build order:
 @docs/backend-design.md
@@ -43,8 +43,8 @@ uv run mypy packages/retrieval/src packages/retrieval/tests   #   packages named
 
 cd apps/server && uv run alembic upgrade head # migrations (settings from apps/server/.env)
 uv run kb-server create-admin --email … --name …
-uv run kb-server serve --reload
-uv run kb-server worker                       # needs KB_MODELS_FOLDER and Qdrant
+HF_HUB_OFFLINE=1 uv run kb-server serve --reload
+HF_HUB_OFFLINE=1 uv run kb-server worker      # needs the models in the HF cache, and Qdrant
 ```
 
 A deployment installs `kb-server[models]` for the API (search embeds questions and reranks)

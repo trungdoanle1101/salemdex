@@ -3,8 +3,9 @@
 Status: build steps 1 to 3 done: the core, both index backends with `Index.search`
 (section 10), embedders and rerankers (section 6, "Embedders") with Hugging Face adapters,
 and the engine with its prepared statements (sections 5 and 6). Build step 4 is under way
-in the server, as part of replacing the old retrieval: its index and search run on the
-engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
+in the server: its index and search run on the engine, and the old retrieval
+(`document_processor.retrieval`) was deleted on 2026-12-09 ("Pick up here" below).
+Branch: `features/retrieval-redesign`.
 
 - Built, in `packages/retrieval` (`salemdex_retrieval`), with tests:
   - `schema.py`: `One` / `Many` fields, `Schema` with presets, `OneValue` / `ManyValues`,
@@ -113,7 +114,7 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
     `tests/llms/test_openai_compatible.py` and, against a real server, when
     `KB_TEST_LLM_URL` and `KB_TEST_LLM_MODEL` are set.
 - **In progress** (as of 2026-11-26): **hybrid search** (section 6, "Sparse vectors"),
-  with evaluation paused at the old/new gate (step 5 below). Built: the `Sparse` vector,
+  with evaluation waiting for the real question set (step 5 below). Built: the `Sparse` vector,
   both indexes, `SparseEmbedder` and its binding, the engine's sparse sources, and two
   adapters, `BM25Embedder` (core) and `HuggingFaceSparseEmbedder` (the `huggingface`
   extra), all general, with no model's details. No fake sparse embedder is needed:
@@ -197,9 +198,8 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
   Vietnamese (the app's; where they live is to decide) and the run on the question
   set.
 - **Pick up here** (as of 2026-11-18): replace the old retrieval in the server, then delete
-  it (expand, migrate, contract; section 10, "Migration"). Nothing else in the framework
-  imports `document_processor.retrieval` or `integrations.{huggingface,qdrant}`: only the
-  server, `scripts/try_search.py`, `scripts/pin_model.py` and their own tests do.
+  it (expand, migrate, contract; section 10, "Migration"). **Done 2026-12-09**, but for the
+  open items in steps 3 to 5; the steps stay as the record.
   1. **Index on salemdex** (build step 4):
      - `Guarded` and `KbChunks` (`backend-design.md` section 5), and a pure function
        turning one version's prepared chunks into salemdex `Chunk`s: ids
@@ -214,7 +214,8 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
      - wiring: `QdrantIndex.open(schema=KbChunks, …)`, whose payload indexes replace
        `QDRANT_INDEXED_ATTRIBUTES` and its test, and `HuggingFaceDenseEmbedder`; settings
        name the model as Hugging Face does, replacing `KB_EMBEDDER_SPEC` and
-       `KB_MODELS_FOLDER`;
+       `KB_MODELS_FOLDER` (built 2026-12-09: `KB_EMBEDDER_MODEL` and
+       `KB_EMBEDDER_REVISION`, the same for the reranker, below);
      - port `test_handlers.py`, `test_worker.py` and the smoke script
        (`scripts/smoke_test.py`, `test_smoke_script.py`) to `InMemoryIndex` and
        `FakeDenseEmbedder`.
@@ -237,27 +238,35 @@ engine ("Pick up here" below). Branch: `features/retrieval-redesign`.
      `POST /search`, and `HuggingFaceReranker` from a reranker setting. Still to do: the
      import-boundary check (only the wiring builds an `Engine`).
   5. **Evaluation** (designed, section 13; next): hit rate and MRR on a labelled question
-     set, which only `document_processor.retrieval.evaluation` does today. It must exist
-     before the old package goes, or the two can't be compared. The question types
+     set. The old/new gate was dropped (2026-12-09): the old pipeline won't be used
+     again, so it was deleted without one, and the numbers start from the new engine.
+     The question types
      (`evaluation/questions.py`), the filter matcher (`filters.build_chunk_matcher`), the
      quote judge (`evaluation/judges/`), the quote occurrences
      (`evaluation/occurrences.py`), the runs (`evaluation/runs.py`), `Assessment` and the
      evaluator's pooling (`judge_top_chunks`), the scorecard (`evaluator.score`, its
      metrics with a cut-off and a graded unit, `for_tag` and `tags`) and the comparison
-     (`evaluator.compare`) are built; next, the old/new gate on the real question set,
+     (`evaluator.compare`) are built; next, the baseline on the real question set,
      abstention, then the stage metrics.
-  6. **Delete** `document_processor.retrieval`, `integrations/huggingface`,
-     `integrations/qdrant`, their tests (`tests/retrieval`,
-     `tests/integrations/{huggingface,qdrant}`) and extras, `scripts/try_search.py` (or
-     rewrite it on the engine) and `scripts/pin_model.py`. The server's `worker` extra
-     becomes `salemdex-retrieval[huggingface,qdrant]`. Update `backend-design.md`
-     sections 3 (settings, the `KB_MODELS_FOLDER` paragraph), 8 (the index job, the
-     Qdrant indexes paragraph) and 15.
+  6. **Delete** (built 2026-12-09): `document_processor.retrieval`, `integrations/`
+     (`huggingface`, `qdrant`), their tests (`tests/retrieval`, `tests/integrations`),
+     the framework's `huggingface`, `embedding` and `qdrant` extras,
+     `scripts/try_search.py`, `scripts/pin_model.py` and
+     `scripts/check_huggingface_tokenizer.py`. The server's `worker` extra is
+     `kb-server[models]`, whose `salemdex-retrieval[huggingface,qdrant]` brings the
+     models and Qdrant; preparation needs no extra. `backend-design.md` sections 1, 3, 8
+     and 15 updated.
 
   Decisions needed on the way:
-  - **What identifies a model in provenance** (blocks step 1's provenance). The old
-    identity held a pinned commit; a hub name alone can't tell an upstream update from the
-    indexed model. Passing Hugging Face's own `revision` through is one answer.
+  - **What identifies a model in provenance. Decided and built (2026-12-09):** the
+    app declares it, as a hub id and a full commit hash, and the loader enforces it. The
+    Hugging Face adapters take `revision` (a commit, branch or tag; `None` for the
+    default branch), pass it to sentence-transformers, and refuse it with a local folder,
+    whose revision sentence-transformers would silently ignore. The server requires a
+    full commit hash (`KB_EMBEDDER_REVISION`, `KB_RERANKER_REVISION`, checked when
+    `Settings` load) and records `huggingface:<hub id>@<commit>`. Why not an identity
+    on the protocol: section 6, "Embedders". Deployments run with `HF_HUB_OFFLINE=1`
+    (backend design, section 3).
   - **How to re-index into the new collection** (step 3): a one-off command now, or
     server build step 8's re-index early.
   - **Reference keys:** the old index stored `reference_keys` (`address_keys` in
@@ -3111,11 +3120,15 @@ in its trace (planned, section 5).
      embedding every text of a multi-query in one call worth doing, since each call
      costs money and a round trip.
   4. **Nothing ties an index to the model that filled it** (section 6, "Embedders"; the
-     backend design's known gap). A model of the same size, or a new revision, silently
-     ruins ranking until a re-index. Record the embedder's identity on the index when
-     it's created and refuse a mismatched binding when it's opened. Small; any time.
-     Its home: `QdrantIndex.open`, which holds each vector's embedder and owns the
-     collection (section 6, "One set of embedders for writing and searching").
+     backend design's known gap). A model of the same size, or another real commit of
+     the same model, silently ruins ranking until a re-index. **Settled (2026-12-09):
+     the app's check, not the framework's,** as section 6 decided: the framework can't
+     verify an identity, only repeat the adapter's word. The server pins each model to
+     a commit, which the loader enforces, and records `huggingface:<hub id>@<commit>`
+     in each version's provenance. Next: at startup, compare the configured identity
+     with the one recorded for the indexed versions; `serve` refuses a mismatch, and
+     what the worker does is to decide (re-embedding goes to a new collection, where
+     nothing is recorded yet). Rejected: recording the identity in `QdrantIndex.open`.
   5. **The engine is synchronous.** With rewriters and union branches a search takes the
      sum of its slow calls, not the slowest, and LLM calls over HTTP are I/O-bound.
      Running branches in parallel is invisible in the API, but a sync or `async`
@@ -3376,17 +3389,17 @@ Being built (build step 5 in "Pick up here"); each part says what's built. Salem
 the evaluation; the app supplies the questions and the corpus (`salemdex-product.md`,
 sections 4 and 5).
 
-**The problem.** The old evaluator (`document_processor.retrieval.evaluation`) grades a hit
-at three levels: by document, by reference key (`"dieu:9"`), by quote. The new index has
-neither of the first two as the old one knew them: `document_id` is a UUID assigned at
+**The problem.** The old evaluator (`document_processor.retrieval.evaluation`, deleted
+2026-12-09) graded a hit at three levels: by document, by reference key (`"dieu:9"`), by
+quote. The new index has neither of the first two as the old one knew them: `document_id` is a UUID assigned at
 upload, and salemdex chunks carry no reference keys. A port would grade nothing. It would
 also measure only the final list, while improving one lever at a time needs to know which
 stage lost the answer. And a grade fused into the run leaves nothing for a judge added
 later (an LLM's) to work on.
 
-What it's for, in order: show that the new engine scores at least as well as the old one,
-on the same documents, model and questions (the gate for deleting the old package); then
-compare statements on the developer's own questions (depths, rerank or not, later hybrid).
+What it's for: compare statements on the developer's own questions (depths, rerank or
+not, later hybrid). It was also to show the new engine scoring at least as well as the old
+one before the old was deleted (the old/new gate); that gate was dropped on 2026-12-09.
 
 ### Kinds of evaluation
 
@@ -3776,8 +3789,6 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   supplying nothing. It checks the whole card, not the top k: naming key points is the
   judge's way, so the rate is readable at every k or at none. Unanswerable questions are
   skipped, since they have no key points to name.
-- **The old/new gate** compares the new numbers with the old evaluator's passage level,
-  which also required the reference key: quote-only grading is slightly more lenient.
 
 ### Layout
 

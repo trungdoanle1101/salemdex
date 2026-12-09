@@ -27,10 +27,9 @@ dependencies = [
 models = [
     "salemdex-retrieval[huggingface,qdrant]",
 ]
-# what the worker adds: preparing documents and pinning models with the framework
+# the worker loads the same models and Qdrant as search
 worker = [
     "kb-server[models]",
-    "document-processor[embedding,huggingface,qdrant]",
 ]
 
 [project.scripts]

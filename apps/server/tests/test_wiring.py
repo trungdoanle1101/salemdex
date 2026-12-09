@@ -1,11 +1,14 @@
 """The wiring: what's built for the worker, and what the other processes don't load."""
 
+import re
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
+import huggingface_hub.constants
 import pytest
+from pydantic import ValidationError
 from qdrant_client import QdrantClient
 
 from kb_server.domain.chunks import KbChunks
@@ -59,60 +62,85 @@ def test_the_api_and_the_commands_load_none_of_the_workers_dependencies(
     assert result.stdout.strip() == ""
 
 
-def model_settings(*, models_folder: Path | None, **values: object) -> Settings:
+def model_settings(**values: object) -> Settings:
     return Settings(
         _env_file=None,  # ignore .env
         database_url="postgresql+psycopg://kb@localhost/kb",
         storage_path=Path("/srv/kb"),
-        models_folder=models_folder,
         **values,  # type: ignore[arg-type]
     )
 
 
+# Each model the wiring loads, named by the start of its settings
+MODELS = pytest.mark.parametrize("model", ["embedder", "reranker"])
+
 BUILDERS = pytest.mark.parametrize(
-    ("build", "spec_setting"),
-    [(_build_embedder, "embedder_spec"), (_build_reranker, "reranker_spec")],
+    ("build", "model"),
+    [(_build_embedder, "embedder"), (_build_reranker, "reranker")],
     ids=["embedder", "reranker"],
 )
 
+COMMIT = "5617a9f61b028005a4858fdac845db406aefb181"
+
+
+@pytest.fixture
+def offline_hub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Make the hub an empty cache with no network, so no test downloads a model."""
+    cache = tmp_path / "hub"
+    cache.mkdir()
+    # Read by huggingface_hub when a model loads, so patching them is enough
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
+
 
 @BUILDERS
-def test_a_model_without_a_models_folder_is_refused(
-    build: Callable[[Settings], object], spec_setting: str
+@pytest.mark.usefixtures("offline_hub")
+def test_a_model_that_cannot_be_loaded_stops_startup_naming_it_and_its_revision(
+    build: Callable[[Settings], object], model: str
 ) -> None:
-    with pytest.raises(ToolSetupError, match="KB_MODELS_FOLDER is not set"):
-        build(model_settings(models_folder=None))
+    settings = model_settings(
+        **{f"{model}_model": "salemdex-test/missing", f"{model}_revision": COMMIT}
+    )
 
-
-@BUILDERS
-def test_an_unknown_model_spec_is_refused_listing_the_known_ones(
-    build: Callable[[Settings], object], spec_setting: str, tmp_path: Path
-) -> None:
-    settings = model_settings(models_folder=tmp_path, **{spec_setting: "no-such-model"})
-
-    with pytest.raises(ToolSetupError, match="'no-such-model'; known: "):
+    message = f"can't load salemdex-test/missing@{COMMIT}"
+    with pytest.raises(ToolSetupError, match=re.escape(message)):
         build(settings)
 
 
-@BUILDERS
-def test_a_model_missing_from_the_models_folder_is_refused_naming_its_folder(
-    build: Callable[[Settings], object], spec_setting: str, tmp_path: Path
+@MODELS
+@pytest.mark.parametrize(
+    "revision",
+    ["main", "v1.0", COMMIT[:7], COMMIT.upper(), f"{COMMIT}0"],
+    ids=["branch", "tag", "short hash", "upper case", "too long"],
+)
+def test_a_revision_that_is_not_a_full_commit_hash_is_refused_naming_its_setting(
+    model: str, revision: str
 ) -> None:
-    settings = model_settings(models_folder=tmp_path)
-    spec_name = getattr(settings, spec_setting)
-
-    with pytest.raises(ToolSetupError) as refused:
-        build(settings)
-
-    message = str(refused.value)
-    assert f"{spec_name!r} isn't in KB_MODELS_FOLDER" in message
-    assert str(tmp_path) in message
+    # A branch or a tag moves, so the identity recorded in provenance would stop
+    # naming the model that made the vectors
+    with pytest.raises(ValidationError, match=f"{model}_revision"):
+        model_settings(**{f"{model}_revision": revision})
 
 
-def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_startup_creating_nothing(
-    tmp_path: Path,
+@pytest.mark.parametrize("max_length", [0, -1])
+def test_a_reranker_max_length_that_is_not_positive_is_refused_naming_its_setting(
+    max_length: int,
 ) -> None:
-    settings = model_settings(models_folder=tmp_path)
+    with pytest.raises(ValidationError, match="reranker_max_length"):
+        model_settings(reranker_max_length=max_length)
+
+
+@MODELS
+def test_the_default_revisions_are_full_commit_hashes(model: str) -> None:
+    revision = getattr(model_settings(), f"{model}_revision")
+
+    assert re.fullmatch(r"[0-9a-f]{40}", revision)
+
+
+def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_startup_creating_nothing() -> (
+    None
+):
+    settings = model_settings()
     too_small = FakeDenseEmbedder(size=KbChunks.dense.size - 1)
     client = QdrantClient(":memory:")
 
@@ -121,7 +149,7 @@ def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_startup_creating
 
     message = str(refused.value)
     assert (
-        f"can't open the index of KbChunks with the embedder {settings.embedder_spec}"
+        f"can't open the index of KbChunks with the embedder {settings.embedder_model}"
         in message
     )
     assert f"vector size {KbChunks.dense.size}" in message
@@ -129,10 +157,8 @@ def test_an_embedder_whose_rows_dont_fit_the_dense_vector_stops_startup_creating
     assert not client.collection_exists(settings.qdrant_collection)
 
 
-def test_an_embedder_that_fits_the_dense_vector_opens_the_index_of_kb_chunks(
-    tmp_path: Path,
-) -> None:
-    settings = model_settings(models_folder=tmp_path)
+def test_an_embedder_that_fits_the_dense_vector_opens_the_index_of_kb_chunks() -> None:
+    settings = model_settings()
     client = QdrantClient(":memory:")
 
     index = _open_index(

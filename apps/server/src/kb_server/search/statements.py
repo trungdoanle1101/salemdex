@@ -10,7 +10,7 @@ from salemdex_retrieval import scan, search
 from salemdex_retrieval.engine import Statement
 
 # Named after what they do, not which model or collection does it, so changing the
-# model (`KB_EMBEDDER_SPEC`, `KB_RERANKER_SPEC`) or the collection
+# model (`KB_EMBEDDER_MODEL`, `KB_RERANKER_MODEL`) or the collection
 # (`KB_QDRANT_COLLECTION`) leaves the statement as it is
 CHUNKS = "chunks"
 DENSE = KbChunks.dense.name

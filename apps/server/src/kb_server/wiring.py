@@ -2,8 +2,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from argon2 import PasswordHasher
 from sqlalchemy import Engine, create_engine
@@ -50,9 +49,6 @@ from salemdex_retrieval.rerankers import Reranker
 if TYPE_CHECKING:
     # for annotations only: importing these for real is left to the worker
     from qdrant_client import QdrantClient
-
-    from document_processor.core.registry import Registry
-    from document_processor.integrations.huggingface.reference import ModelReference
 
 
 def utc_now() -> datetime:
@@ -187,10 +183,9 @@ class ToolSetupError(Exception):
 def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
     """Yield the worker's tools, closing the Qdrant client however the worker stops.
 
-    Built in this order: the embedder and its identity, the profile chooser (chunks
-    sized in words), the index of `KbChunks`, whose payload indexes `QdrantIndex.open`
-    creates from the schema, then the embedding index pairing the two, which probes
-    the embedder once.
+    Built in this order: the profile chooser (chunks sized in words), the embedder and
+    its identity, then the index of `KbChunks` holding the embedder, which probes it
+    once and whose payload indexes `QdrantIndex.open` creates from the schema.
 
     Args:
         services: What every process builds; only its settings and file store are used.
@@ -277,104 +272,53 @@ def _open_qdrant_client(settings: Settings) -> "QdrantClient":
 
 
 def _build_embedder(settings: Settings) -> tuple[DenseEmbedder, str]:
-    """Return the embedder loaded from `KB_MODELS_FOLDER`, and its identity.
+    """Return the embedder the `KB_EMBEDDER_*` settings name, and its identity.
 
     The identity names the model by its hub id and commit, since the embedder doesn't
     name itself; the index job records it in each version's provenance.
 
     Raises:
-        ToolSetupError: The folder isn't set, the spec is unknown, the model isn't
-            in the folder, or it can't be loaded.
+        ToolSetupError: The model can't be loaded at that revision, or a setting the
+            adapter checks is refused.
     """
-    from document_processor.integrations.huggingface.model_specs import (
-        HUGGINGFACE_MODEL_SPECS,
-    )
     from salemdex_retrieval.embedders.huggingface import HuggingFaceDenseEmbedder
 
-    spec, folder = _find_model(
-        settings.embedder_spec,
-        specs=HUGGINGFACE_MODEL_SPECS,
-        models_folder=settings.models_folder,
-    )
-    ref = spec.reference
-    identity = f"huggingface:{ref.hub_model_id}@{ref.commit_hash}"
+    identity = f"huggingface:{settings.embedder_model}@{settings.embedder_revision}"
     try:
         embedder = HuggingFaceDenseEmbedder(
-            model=folder,
+            model=settings.embedder_model,
+            revision=settings.embedder_revision,
             device=settings.embedder_device,
             batch_size=settings.embedder_batch_size,
         )
     except (ModelLoadError, ValueError) as error:
         raise ToolSetupError(
-            f"can't load {settings.embedder_spec} from {folder}: {error}"
+            f"can't load {settings.embedder_model}@{settings.embedder_revision}: {error}"
         ) from error
     return embedder, identity
 
 
 def _build_reranker(settings: Settings) -> Reranker:
-    """Return the reranker loaded from `KB_MODELS_FOLDER`.
+    """Return the reranker the `KB_RERANKER_*` settings name.
 
     Raises:
-        ToolSetupError: The folder isn't set, the spec is unknown, the model isn't
-            in the folder, or it can't be loaded.
+        ToolSetupError: The model can't be loaded at that revision, or a setting the
+            adapter checks is refused, such as a max length above the model's own.
     """
-    from document_processor.integrations.huggingface.model_specs import (
-        HUGGINGFACE_RERANKER_SPECS,
-    )
     from salemdex_retrieval.rerankers.huggingface import HuggingFaceReranker
 
-    spec, folder = _find_model(
-        settings.reranker_spec,
-        specs=HUGGINGFACE_RERANKER_SPECS,
-        models_folder=settings.models_folder,
-    )
     try:
         return HuggingFaceReranker(
-            model=folder,
-            max_length=spec.max_length,
+            model=settings.reranker_model,
+            revision=settings.reranker_revision,
             device=settings.reranker_device,
             batch_size=settings.reranker_batch_size,
+            max_length=settings.reranker_max_length,
         )
     except (ModelLoadError, ValueError) as error:
         raise ToolSetupError(
-            f"can't load {settings.reranker_spec} from {folder}: {error}"
+            f"can't load {settings.reranker_model}@{settings.reranker_revision}: {error}"
         ) from error
-
-
-class _ModelSpec(Protocol):
-    """A spec naming a model by its hub id and commit."""
-
-    @property
-    def reference(self) -> "ModelReference": ...
-
-
-def _find_model[S: _ModelSpec](
-    spec_name: str, *, specs: "Registry[S]", models_folder: Path | None
-) -> tuple[S, Path]:
-    """Return the spec named `spec_name`, and its model's folder in `models_folder`.
-
-    Raises:
-        ToolSetupError: `models_folder` isn't set, the spec is unknown, or the model
-            isn't in the folder.
-    """
-    from document_processor.integrations.huggingface.download import model_folder
-
-    if models_folder is None:
-        raise ToolSetupError(
-            "KB_MODELS_FOLDER is not set: it names the folder holding all models"
-        )
-    try:
-        spec = specs.get(spec_name)
-    except KeyError as error:
-        raise ToolSetupError(f"can't find the model: {error.args[0]}") from error
-    folder = model_folder(spec.reference, models_folder=models_folder)
-    # Checked here: given a path that isn't a folder, sentence-transformers would take
-    # it for a hub id and fail confusingly, or try to download it
-    if not folder.is_dir():
-        raise ToolSetupError(
-            f"{spec_name!r} isn't in KB_MODELS_FOLDER: {folder} is not a folder"
-        )
-    return spec, folder
 
 
 def _build_profile_chooser(settings: Settings) -> ProfileChooser:
@@ -454,7 +398,7 @@ def _open_index(
     except (ValueError, TypeError) as error:
         raise ToolSetupError(
             f"can't open the index of KbChunks with the embedder "
-            f"{settings.embedder_spec}: {_with_notes(error)}"
+            f"{settings.embedder_model}@{settings.embedder_revision}: {_with_notes(error)}"
         ) from error
 
 

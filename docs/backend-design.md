@@ -12,13 +12,18 @@ everything else is planned.
 
 ```text
 pyproject.toml              uv workspace root; document_processor (the framework) stays here
-src/document_processor/     the framework: adapters, cleaning, profiles, chunking, preparation, retrieval
+src/document_processor/     the framework: adapters, cleaning, profiles, chunking, preparation
 tests/                      the framework's tests
+packages/
+  retrieval/                package salemdex-retrieval: the engine indexing and search run on
+                            (its design: docs/salemdex-retrieval-plan.md)
 apps/
-  server/                   package kb-server → document_processor (workspace), FastAPI, SQLAlchemy,
-                            Alembic, psycopg, pydantic-settings, argon2-cffi, boto3;
-                            extra [models] → torch, sentence-transformers, qdrant-client (search);
-                            extra [worker] → [models] + the framework's preparation
+  server/                   package kb-server → document_processor, salemdex-retrieval (workspace),
+                            FastAPI, SQLAlchemy, Alembic, psycopg, pydantic-settings, argon2-cffi,
+                            boto3;
+                            extra [models] → salemdex-retrieval[huggingface,qdrant]: torch,
+                            sentence-transformers, qdrant-client (search);
+                            extra [worker] → [models] (preparation needs no extra)
   cli/                      package kb-cli → httpx, Typer only (no server or framework imports)
 docker/docker-compose.yml   postgres, qdrant (built); minio later
 data/                       git-ignored: restricted documents and question sets, never committed
@@ -105,11 +110,12 @@ store)`: this job, prepared this way, with this store.
 built      KB_DATABASE_URL  KB_LOG_LEVEL  KB_SESSION_TTL_HOURS  KB_ACT_FOR_HEADERS
            KB_MAX_UPLOAD_MB  KB_STORAGE_KIND (local | s3)  KB_STORAGE_PATH
 built,     KB_PROFILES (candidates, most specific first)  KB_FALLBACK_PROFILE (plain)
-worker     KB_CHUNK_WORDS  KB_MODELS_FOLDER  KB_EMBEDDER_SPEC  KB_EMBEDDER_DEVICE
+worker     KB_CHUNK_WORDS  KB_EMBEDDER_MODEL  KB_EMBEDDER_REVISION  KB_EMBEDDER_DEVICE
            KB_EMBEDDER_BATCH_SIZE  KB_QDRANT_URL  KB_QDRANT_COLLECTION  KB_QDRANT_API_KEY
            KB_WORKER_POLL_SECONDS  KB_JOB_MAX_ATTEMPTS  KB_JOB_TIMEOUT_MINUTES
-built,     KB_MODELS_FOLDER  KB_EMBEDDER_*  KB_QDRANT_* (as above)  KB_RERANKER_SPEC
-search     KB_RERANKER_DEVICE  KB_RERANKER_BATCH_SIZE  KB_RERANK_DEPTH  KB_SEARCH_MAX_LIMIT
+built,     KB_EMBEDDER_*  KB_QDRANT_* (as above)  KB_RERANKER_MODEL  KB_RERANKER_REVISION
+search     KB_RERANKER_MAX_LENGTH  KB_RERANKER_DEVICE  KB_RERANKER_BATCH_SIZE  KB_RERANK_DEPTH
+           KB_SEARCH_MAX_LIMIT
            (≤ KB_RERANK_DEPTH, checked when Settings load)
 later      KB_S3_ENDPOINT  KB_S3_BUCKET  KB_S3_ACCESS_KEY  KB_S3_SECRET_KEY
            KB_OLLAMA_URL  KB_CHAT_MODEL  KB_CHAT_CONTEXT_SIZE  KB_CHAT_TIMEOUT
@@ -122,11 +128,21 @@ later      KB_S3_ENDPOINT  KB_S3_BUCKET  KB_S3_ACCESS_KEY  KB_S3_SECRET_KEY
   commands start without them; `serve` and the worker check the ones they need when they
   build their tools.
 - Tuple settings are JSON in the environment: `KB_PROFILES=["vn_regulation"]`.
-- `KB_MODELS_FOLDER` holds every model, each at `<hub id>/<commit hash>` (e.g.
-  `BAAI/bge-m3/5617a9f…`), found from its spec by the framework's `model_folder`. Why: one
-  setting per model would have to be changed with its spec and could point at the wrong
-  commit; a folder named by its reference can't, and two commits sit side by side while
-  re-embedding. Use an absolute path: the server runs from `apps/server`.
+- Each model is named as Hugging Face names it: a hub id (`KB_EMBEDDER_MODEL`) and a
+  commit (`KB_EMBEDDER_REVISION`), loaded from the Hugging Face cache with `revision=`, so
+  that commit loads or startup fails. The identity recorded in provenance,
+  `huggingface:<hub id>@<commit>`, is built from the two. Why: the framework can't find
+  out which model it runs (retrieval design, section 6, "Embedders"), so the identity is
+  declared, and a declaration the loader enforces can't drift from the model. A revision
+  must be a full commit hash, checked when `Settings` load: a branch or a tag moves. No
+  local folders: a folder has no commit to check, and sentence-transformers ignores a
+  revision given with one (the adapters refuse the pair).
+- **Deployments set `HF_HUB_OFFLINE=1` in the process environment** (Compose
+  `environment:`, systemd `Environment=`), after `hf download <hub id> --revision <commit>`.
+  Without it, `serve` and the worker ask huggingface.co about the revision at every start
+  and download a model missing from the cache instead of failing. It isn't a `KB_` setting
+  and isn't read from `.env`: `Settings` reads that file, and huggingface_hub reads only
+  the environment.
 - `Settings` never imports the framework's model code: every process reads it.
 
 ---
@@ -434,10 +450,9 @@ kb-server worker   logging (KB_LOG_LEVEL) → open_job_tools → recover_stuck_j
                    → run_forever until SIGTERM or SIGINT → close the Qdrant client and the engine
 ```
 
-- `open_job_tools` builds the worker's tools in a fixed order: the embedder and its identity
-  (`huggingface:<hub id>@<commit>`, built from the spec, since the embedder doesn't name
-  itself), then the profile chooser (chunks in words), then the
-  index of `KbChunks` (`_open_index`: `QdrantIndex.open` with
+- `open_job_tools` builds the worker's tools in a fixed order: the profile chooser (chunks in
+  words), then the embedder and its identity (`huggingface:<hub id>@<commit>`, built from
+  the settings, since the embedder doesn't name itself), then the index of `KbChunks` (`_open_index`: `QdrantIndex.open` with
   `embedders={KbChunks.dense: embedder}`). It's a context manager, so
   the Qdrant client is closed however the worker stops, and callers never see Qdrant.
 - Both processes open the index through `_open_index`, so the worker and the API pair
@@ -458,9 +473,12 @@ kb-server worker   logging (KB_LOG_LEVEL) → open_job_tools → recover_stuck_j
   checks that variable itself, so it can't go stale when a library fails for another reason.
 - The Qdrant payload indexes come from the schema: `QdrantIndex.open` creates one for each
   `indexed=True` field of `KbChunks`. A test pins which fields those are.
-- Known gap: nothing checks that the collection's vectors came from the configured model.
-  `Dense(size=1024)` catches a model of another size, not another model of the same size or
-  a new revision.
+- Known gap (next): nothing checks that the collection's vectors came from the configured
+  model. `Dense(size=1024)` catches a model of another size, and the pinned revision a
+  commit that doesn't exist, but not another real commit, or another model of the same
+  size: both load, and ranking quietly degrades. The check compares the configured
+  identity with the one recorded for the indexed versions, at startup; `serve` refuses a
+  mismatch, and what the worker does is to decide.
 
 ### Prepare job
 
@@ -696,7 +714,7 @@ Project hygiene alongside: CI (ruff, mypy, pytest with Postgres), a pre-commit g
 | `SearchService` lives for the app and reads in short transactions | A request holding a connection through the models can exhaust the pool |
 | The search statement is prepared at startup; `SearchService` holds only the prepared statement | A wrong statement stops `serve` at startup; the service can run that checked statement and nothing else, never an index directly |
 | Indexes and rerankers are registered by role (`chunks`, `cross_encoder`), and scans are named after the schema's vectors (`dense`), not by model or collection | Changing a model's spec leaves the statement, and every log of it, true |
-| Models found by reference under one `KB_MODELS_FOLDER` | A folder setting per model drifts from its spec |
+| Models named by hub id and full commit hash, loaded with `revision=` | The framework can't identify a model; a commit the loader enforces is an identity that can't drift, where a branch or a folder can |
 | The claim commits before the handler runs | A rolled-back claim is retried forever and never counts its attempts |
 | A job with no version is never superseded by a new version | It applies to the whole document, not to one version |
 | Every job but the delete job of a `deleting` document is skipped | Its work would be removed anyway; an index job would re-embed it |
