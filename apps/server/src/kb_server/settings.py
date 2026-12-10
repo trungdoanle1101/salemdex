@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     # Hugging Face cache (offline only when HF_HUB_OFFLINE=1 is in the environment)
     embedder_model: str = "BAAI/bge-m3"
     embedder_revision: Revision = "5617a9f61b028005a4858fdac845db406aefb181"
-    embedder_device: Device = "auto"
+    embedder_device: Device = "cpu"
     # memory and speed only; the vectors don't change
     embedder_batch_size: Positive = 32
 
@@ -69,9 +69,19 @@ class Settings(BaseSettings):
 
     search_max_limit: Positive = 5
 
+    # answers (POST /answer, /openai/v1): a local model behind an OpenAI-compatible
+    # server, e.g. Ollama at http://localhost:11434/v1. Unset: answering is off
+    chat_url: str | None = None
+    chat_model: str | None = None
+    # the whole generation waits on one read: a local model can take a minute
+    chat_timeout_seconds: Annotated[float, Field(gt=0)] = 120.0
+    chat_max_output_tokens: Positive = 1024
+    # the passages each answer is written from (at most KB_SEARCH_MAX_LIMIT)
+    answer_passages: Positive = 5
+
     # worker, index
     qdrant_url: str = "http://localhost:6333"
-    qdrant_collection: str = "kb_chunks"
+    qdrant_collection: str = "kb_chunks_v2"
     qdrant_api_key: SecretStr | None = None
 
     # worker, the job loop
@@ -93,5 +103,20 @@ class Settings(BaseSettings):
                 f"KB_SEARCH_MAX_LIMIT ({self.search_max_limit}) is above "
                 f"KB_RERANK_DEPTH ({self.rerank_depth}): search can't return more "
                 "passages than it reranks. Lower the limit or raise the depth."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_answer_passages_within_search_max_limit(self) -> Self:
+        """Refuse answers written from more passages than search may return.
+
+        Raises:
+            ValueError: `answer_passages` is above `search_max_limit`.
+        """
+        if self.answer_passages > self.search_max_limit:
+            raise ValueError(
+                f"KB_ANSWER_PASSAGES ({self.answer_passages}) is above "
+                f"KB_SEARCH_MAX_LIMIT ({self.search_max_limit}): an answer can't be "
+                "written from more passages than one search returns."
             )
         return self

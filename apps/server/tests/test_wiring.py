@@ -18,17 +18,23 @@ from kb_server.wiring import (
     _build_embedder,
     _build_reranker,
     _open_index,
+    open_chat_llm,
 )
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 
 
 def test_the_fields_every_search_and_delete_filter_by_are_indexed() -> None:
     # Qdrant builds a payload index only for these. Without one, a reader's narrow access
-    # filter makes a large collection's search approximate, and deleting a document
-    # scans every point.
+    # filter makes a large collection's search approximate, deleting a document
+    # scans every point, and the outline lookup reads every point to find an article.
     indexed = {name for name, field in KbChunks.fields().items() if field.indexed}
 
-    assert indexed == {"access_group_ids", "collection_id", "document_id"}
+    assert indexed == {
+        "access_group_ids",
+        "collection_id",
+        "document_id",
+        "outline_numbers",
+    }
 
 
 WORKER_ONLY_MODULES = (
@@ -169,3 +175,41 @@ def test_an_embedder_that_fits_the_dense_vector_opens_the_index_of_kb_chunks() -
 
     assert index.schema is KbChunks
     assert client.collection_exists(settings.qdrant_collection)
+
+
+def test_answering_is_off_while_neither_chat_setting_is_set() -> None:
+    with open_chat_llm(model_settings()) as llm:
+        assert llm is None
+
+
+@pytest.mark.parametrize(
+    "values",
+    [{"chat_url": "http://localhost:11434/v1"}, {"chat_model": "qwen3:4b-instruct"}],
+    ids=["url only", "model only"],
+)
+def test_one_chat_setting_without_the_other_stops_startup(
+    values: dict[str, str],
+) -> None:
+    with (
+        pytest.raises(ToolSetupError, match="KB_CHAT_URL and KB_CHAT_MODEL"),
+        open_chat_llm(model_settings(**values)),
+    ):
+        pass
+
+
+def test_a_chat_url_the_adapter_refuses_stops_startup_naming_the_step() -> None:
+    settings = model_settings(chat_url="localhost:11434", chat_model="qwen3")
+
+    with (
+        pytest.raises(ToolSetupError, match="can't set up the answering model"),
+        open_chat_llm(settings),
+    ):
+        pass
+
+
+def test_both_chat_settings_give_a_model_without_calling_it() -> None:
+    # Nothing listens on this port: opening the client sends no request
+    settings = model_settings(chat_url="http://127.0.0.1:9/v1", chat_model="qwen3")
+
+    with open_chat_llm(settings) as llm:
+        assert llm is not None

@@ -23,9 +23,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# what serve needs to search: the embedder, the reranker and Qdrant
+# what serve needs to search and answer: the embedder, the reranker, Qdrant, and
+# the client of the answering model
 models = [
-    "salemdex-retrieval[huggingface,qdrant]",
+    "salemdex-retrieval[huggingface,qdrant,openai-compatible]",
 ]
 # the worker loads the same models and Qdrant as search
 worker = [

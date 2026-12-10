@@ -8,6 +8,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from kb_server.domain.errors import (
     AdminExists,
+    AnswerUnavailable,
     CollectionNotFound,
     CollectionSlugTaken,
     CredentialNotFound,
@@ -36,6 +37,7 @@ _CODES = {
 
 def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AdminExists, _admin_exists)
+    app.add_exception_handler(AnswerUnavailable, _answer_unavailable)
     app.add_exception_handler(EmailTaken, _email_taken)
     app.add_exception_handler(GroupNameTaken, _group_name_taken)
     app.add_exception_handler(CollectionSlugTaken, _collection_slug_taken)
@@ -219,6 +221,14 @@ def _duplicate_file(request: Request, error: Exception) -> JSONResponse:
 def _document_not_found(request: Request, error: Exception) -> JSONResponse:
     return _error(
         HTTPStatus.NOT_FOUND, "document_not_found", str(error) or "document not found"
+    )
+
+
+def _answer_unavailable(request: Request, error: Exception) -> JSONResponse:
+    return _error(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "answer_unavailable",
+        str(error) or "no answer can be written now; try again later",
     )
 
 

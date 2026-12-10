@@ -6,8 +6,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from kb_server.domain.credentials import Principal
-from kb_server.domain.errors import NotAllowed, NotAuthenticated
+from kb_server.domain.errors import AnswerUnavailable, NotAllowed, NotAuthenticated
 from kb_server.domain.users import UserRole
+from kb_server.services.answers import AnswerService
 from kb_server.services.auth import AuthService
 from kb_server.services.collections import CollectionService
 from kb_server.services.documents import DocumentService
@@ -36,6 +37,17 @@ def get_search_service(request: Request) -> SearchService:
 
 
 SearchServiceDep = Annotated[SearchService, Depends(get_search_service)]
+
+
+def get_answer_service(request: Request) -> AnswerService:
+    """The answer service, or AnswerUnavailable while answering is off."""
+    answer_service = cast(AnswerService | None, request.app.state.answer_service)
+    if answer_service is None:
+        raise AnswerUnavailable("answering is off on this server")
+    return answer_service
+
+
+AnswerServiceDep = Annotated[AnswerService, Depends(get_answer_service)]
 
 
 def get_session(services: ServicesDep) -> Iterator[Session]:

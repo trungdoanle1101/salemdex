@@ -32,6 +32,19 @@ def test_a_search_limit_above_the_rerank_depth_is_refused() -> None:
         settings(search_max_limit=20, rerank_depth=10)
 
 
+def test_answers_are_off_by_default() -> None:
+    defaults = settings()
+
+    assert (defaults.chat_url, defaults.chat_model) == (None, None)
+
+
+def test_answer_passages_above_the_search_limit_are_refused() -> None:
+    with pytest.raises(
+        ValidationError, match="KB_ANSWER_PASSAGES.*KB_SEARCH_MAX_LIMIT"
+    ):
+        settings(answer_passages=6, search_max_limit=5)
+
+
 def test_a_refused_setting_never_prints_the_inputs_which_hold_the_password() -> None:
     with pytest.raises(ValidationError) as refused:
         settings(search_max_limit=20, rerank_depth=10)

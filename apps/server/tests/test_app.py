@@ -36,7 +36,8 @@ def test_starting_the_api_logs_the_statement_search_runs(
         pass
 
     logged = (
-        "search runs search('chunks').retrieve(scan('dense', depth=10))"
-        ".rerank('cross_encoder').take()"
+        "search runs search('chunks')"
+        ".retrieve(scan('dense', depth=10), scan('outline_reference', depth=10))"
+        ".merge(Rrf(k=60)).rerank('cross_encoder').take()"
     )
     assert [record.getMessage() for record in caplog.records] == [logged]

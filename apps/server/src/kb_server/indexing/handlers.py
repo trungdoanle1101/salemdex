@@ -421,5 +421,10 @@ def _to_index_chunk(chunk: DocChunk, *, position: int, job: ClaimedJob) -> Index
             KbChunks.document_version.value(job.version.version),
             KbChunks.position.value(position),
             KbChunks.headings.value(chunk.headings),
+            KbChunks.outline_numbers.value(
+                f"{step.level}:{step.number}"
+                for step in chunk.path
+                if step.number is not None
+            ),
         ],
     )

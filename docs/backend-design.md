@@ -117,9 +117,10 @@ built,     KB_EMBEDDER_*  KB_QDRANT_* (as above)  KB_RERANKER_MODEL  KB_RERANKER
 search     KB_RERANKER_MAX_LENGTH  KB_RERANKER_DEVICE  KB_RERANKER_BATCH_SIZE  KB_RERANK_DEPTH
            KB_SEARCH_MAX_LIMIT
            (≤ KB_RERANK_DEPTH, checked when Settings load)
+built,     KB_CHAT_URL  KB_CHAT_MODEL (both unset: answering is off)  KB_CHAT_TIMEOUT_SECONDS
+answers    KB_CHAT_MAX_OUTPUT_TOKENS  KB_ANSWER_PASSAGES (≤ KB_SEARCH_MAX_LIMIT)
 later      KB_S3_ENDPOINT  KB_S3_BUCKET  KB_S3_ACCESS_KEY  KB_S3_SECRET_KEY
-           KB_OLLAMA_URL  KB_CHAT_MODEL  KB_CHAT_CONTEXT_SIZE  KB_CHAT_TIMEOUT
-           KB_ANSWER_PASSAGES  KB_MIN_SCORE  KB_MIN_PASSAGE_SCORE  KB_SECTION_CHARS  KB_HISTORY_TURNS
+           KB_CHAT_CONTEXT_SIZE  KB_MIN_SCORE  KB_MIN_PASSAGE_SCORE  KB_SECTION_CHARS  KB_HISTORY_TURNS
 ```
 
 `.env` holds the database password: it is git-ignored and never committed.
@@ -625,25 +626,44 @@ long work    202 Accepted + job body + Location: /api/v1/jobs/{id}
 | collections (built) | CRUD, `PUT /collections/{id}/groups`, managers |
 | documents | `POST /documents` (built)  `GET /documents/{id}` (built)  `GET /documents` (built)  `PATCH /documents/{id}`  `PUT /documents/{id}/file`  `DELETE /documents/{id}` (built)  `GET /documents/{id}/versions`  `GET /documents/{id}/file`  `GET /documents/{id}/review` |
 | jobs | `GET /jobs`  `GET /jobs/{id}` |
-| search | `POST /search` (built)  `POST /answer` |
-| later | batches, relations, retirements, feedback, `/admin/*`, `/openai/v1` |
+| search | `POST /search` (built)  `POST /answer` (built, first version) |
+| openai (built, first version) | `GET /openai/v1/models`  `POST /openai/v1/chat/completions` (section 11) |
+| later | batches, relations, retirements, feedback, `/admin/*` |
 
 Error codes so far: 401 `login_failed`, `not_authenticated`; 403 `not_allowed`; 404
 `user_not_found`, `group_not_found`, `collection_not_found`, `document_not_found`,
 `credential_not_found`; 409 `email_taken`, `group_name_taken`, `group_in_use`,
 `collection_slug_taken`, `duplicate_file`; 413 `file_too_large`; 415 `unsupported_file_type`;
-422 `invalid_request`; 500 `unexpected_error`.
+422 `invalid_request`; 500 `unexpected_error`; 503 `answer_unavailable`.
 
 An error no handler knows becomes `500 unexpected_error` with a fixed message: its own message
 could reveal paths or SQL. Starlette re-raises it after answering, so uvicorn logs the
 traceback; the handler doesn't log it again.
 
-## 11. OpenAI-compatible: `/openai/v1` (later)
+## 11. Answers and the OpenAI-compatible surface: `/openai/v1` (built, first version)
 
 ```text
-GET  /openai/v1/models              one model per collection + "knowledge-base" (all)
-POST /openai/v1/chat/completions    conversation in, answer + sources out; stream supported
+GET  /openai/v1/models              "knowledge-base" (every collection the asker may read); open:
+                                    the list is fixed, and front ends fetch it naming no user
+POST /openai/v1/chat/completions    the last user message in, answer + numbered sources out
+                                    (Markdown); "stream": true sends it as one chunk
 ```
+
+- `AnswerService.answer(principal, question)`: search with the asker's filter
+  (`KB_ANSWER_PASSAGES` passages), then a local model (`KB_CHAT_URL`, `KB_CHAT_MODEL`, any
+  OpenAI-compatible server such as Ollama) writes the answer from the numbered passages,
+  citing them as [1]. Nothing found → a fixed answer, no model call. The model failing or
+  replying with nothing → 503 `answer_unavailable`, its error type logged, never its message.
+- **Open WebUI:** a front-end key (`act_for_users`) as its OpenAI API key, and
+  `ENABLE_FORWARD_USER_INFO_HEADERS=true` with `KB_ACT_FOR_HEADERS=["x-openwebui-user-email"]`,
+  so each answer draws only on what its user may read. Every Open WebUI user needs a KB user
+  with the same email. Its signup must be closed or SSO: the KB trusts the email it sends.
+  Its title, tag and follow-up generation must use a separate task model, or each runs a
+  search. It stores every chat, and so the quoted passages, in its own database.
+- Gaps of the first version: no relevance threshold (production gap 1: the model is told
+  to say when the passages don't answer, nothing measures it); earlier turns are ignored;
+  the answer isn't streamed token by token; sources are listed even when the model says
+  the passages don't answer.
 
 ## 12. CLI (`kb-cli`, later)
 

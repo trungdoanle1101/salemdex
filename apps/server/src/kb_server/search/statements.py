@@ -6,7 +6,7 @@ statement the API runs, not a copy of it.
 """
 
 from kb_server.domain.chunks import KbChunks
-from salemdex_retrieval import scan, search
+from salemdex_retrieval import Rrf, scan, search
 from salemdex_retrieval.engine import Statement
 
 # Named after what they do, not which model or collection does it, so changing the
@@ -15,6 +15,7 @@ from salemdex_retrieval.engine import Statement
 CHUNKS = "chunks"
 DENSE = KbChunks.dense.name
 CROSS_ENCODER = "cross_encoder"
+OUTLINE_REFERENCE = "outline_reference"
 
 
 def dense_then_rerank(*, depth: int) -> Statement:
@@ -29,5 +30,9 @@ def dense_then_rerank(*, depth: int) -> Statement:
         `DENSE` on it, and `CROSS_ENCODER`.
     """
     return (
-        search(CHUNKS).retrieve(scan(DENSE, depth=depth)).rerank(CROSS_ENCODER).take()
+        search(CHUNKS)
+        .retrieve(scan(DENSE, depth=depth), scan(OUTLINE_REFERENCE, depth=depth))
+        .merge(Rrf())
+        .rerank(CROSS_ENCODER)
+        .take()
     )

@@ -5,27 +5,33 @@ from contextlib import asynccontextmanager, contextmanager
 from fastapi import FastAPI
 
 from kb_server.api import (
+    answers,
     auth,
     collections,
     documents,
     groups,
     health,
     keys,
+    openai,
     search,
     users,
 )
 from kb_server.api.errors import register_error_handlers
+from kb_server.services.answers import AnswerService
 from kb_server.services.search import SearchService
 from kb_server.settings import Settings
 from kb_server.wiring import (
     Services,
     ToolSetupError,
+    build_answer_service,
     build_search_service,
     build_services,
     close_services,
+    open_chat_llm,
     open_search_tools,
 )
 from salemdex_retrieval.engine import PreparedStatement
+from salemdex_retrieval.llms import Llm
 
 API_V1 = "/api/v1"
 
@@ -33,23 +39,38 @@ logger = logging.getLogger(__name__)
 
 
 def create_app(
-    services: Services | None = None, *, search_service: SearchService | None = None
+    services: Services | None = None,
+    *,
+    search_service: SearchService | None = None,
+    answer_service: AnswerService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        # Given services (tests): no models are loaded; search works only when a
-        # search service is given too
+        # Given services (tests): no models are loaded; search and answers work only
+        # when their services are given too
         if services is not None:
             app.state.services = services
             app.state.search_service = search_service
+            app.state.answer_service = answer_service
             yield
             return
         built = build_services(Settings())
         try:
-            with _open_search_tools_or_log(built) as prepared_statement:
-                app.state.services = built
-                app.state.search_service = build_search_service(
+            with (
+                _open_search_tools_or_log(built) as prepared_statement,
+                _open_chat_llm_or_log(built) as llm,
+            ):
+                built_search = build_search_service(
                     built, prepared_statement=prepared_statement
+                )
+                app.state.services = built
+                app.state.search_service = built_search
+                app.state.answer_service = (
+                    None
+                    if llm is None
+                    else build_answer_service(
+                        built, search_service=built_search, llm=llm
+                    )
                 )
                 yield
         finally:
@@ -67,6 +88,8 @@ def create_app(
     app.include_router(collections.router, prefix=API_V1)
     app.include_router(documents.router, prefix=API_V1)
     app.include_router(search.router, prefix=API_V1)
+    app.include_router(answers.router, prefix=API_V1)
+    app.include_router(openai.router)
     return app
 
 
@@ -88,6 +111,27 @@ def _open_search_tools_or_log(
             yield prepared_statement
     except ToolSetupError as error:
         # Uvicorn prints the traceback after this; the line says what to fix
+        logger.error("The API can't start: %s", error)
+        raise
+
+
+@contextmanager
+def _open_chat_llm_or_log(services: Services) -> Generator[Llm | None, None, None]:
+    """Yield `open_chat_llm`, logging whether answering is on, or in one line why the
+    model can't be set up.
+
+    Raises:
+        ToolSetupError: The answering model can't be set up; uvicorn then stops.
+    """
+    settings = services.settings
+    try:
+        with open_chat_llm(settings) as llm:
+            if llm is None:
+                logger.info("answers are off: KB_CHAT_URL and KB_CHAT_MODEL are unset")
+            else:
+                logger.info("answers are written by %s", settings.chat_model)
+            yield llm
+    except ToolSetupError as error:
         logger.error("The API can't start: %s", error)
         raise
 

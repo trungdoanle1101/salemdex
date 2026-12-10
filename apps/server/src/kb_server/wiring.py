@@ -1,4 +1,4 @@
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -17,12 +17,15 @@ from kb_server.indexing.handlers import (
     ProfileChooser,
 )
 from kb_server.indexing.worker import Worker
+from kb_server.search.references import find_outline_reference
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
+    OUTLINE_REFERENCE,
     dense_then_rerank,
 )
 from kb_server.search.validity import ServedVersionsOnly
+from kb_server.services.answers import AnswerService
 from kb_server.services.auth import AuthService
 from kb_server.services.collections import CollectionService
 from kb_server.services.documents import DocumentService
@@ -43,7 +46,9 @@ from salemdex_retrieval import Engine as SalemdexEngine
 from salemdex_retrieval.embedders import DenseEmbedder
 from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.errors import ModelLoadError, SchemaMismatchError
+from salemdex_retrieval.filters import FilterParser
 from salemdex_retrieval.index import Index
+from salemdex_retrieval.llms import Llm
 from salemdex_retrieval.rerankers import Reranker
 
 if TYPE_CHECKING:
@@ -168,6 +173,60 @@ def build_search_service(
     )
 
 
+@contextmanager
+def open_chat_llm(settings: Settings) -> Generator[Llm | None, None, None]:
+    """Yield the model that writes answers, or None when answering is off.
+
+    Answering is off while `KB_CHAT_URL` and `KB_CHAT_MODEL` are both unset; then
+    `POST /answer` and `/openai/v1/chat/completions` answer 503.
+
+    Raises:
+        ToolSetupError: Only one of the two is set, or the adapter refuses them.
+    """
+    if settings.chat_url is None and settings.chat_model is None:
+        yield None
+        return
+    if settings.chat_url is None or settings.chat_model is None:
+        raise ToolSetupError(
+            "KB_CHAT_URL and KB_CHAT_MODEL must be set together: one is missing"
+        )
+    # Imported here, like the models: only the API's answers need httpx's client
+    from salemdex_retrieval.llms.openai_compatible import OpenAICompatibleLlm
+
+    try:
+        llm = OpenAICompatibleLlm(
+            model=settings.chat_model,
+            base_url=settings.chat_url,
+            timeout_seconds=settings.chat_timeout_seconds,
+        )
+    except (ValueError, TypeError) as error:
+        raise ToolSetupError(f"can't set up the answering model: {error}") from error
+    with llm:
+        yield llm
+
+
+def build_answer_service(
+    services: Services, *, search_service: SearchService, llm: Llm
+) -> AnswerService:
+    """Return the answer service the API holds for its whole life.
+
+    Args:
+        services: What every process builds; its settings are used.
+        search_service: Finds the passages each answer is written from.
+        llm: Writes the answers, from `open_chat_llm`.
+
+    Returns:
+        The service, built once, not per request.
+    """
+    settings = services.settings
+    return AnswerService(
+        search=search_service,
+        llm=llm,
+        passage_count=settings.answer_passages,
+        max_output_tokens=settings.chat_max_output_tokens,
+    )
+
+
 class ToolSetupError(Exception):
     """The worker's or the API's tools can't be built.
 
@@ -244,11 +303,17 @@ def open_search_tools(
     settings = services.settings
     embedder, _ = _build_embedder(settings)
     qdrant_client = _open_qdrant_client(settings)
+    chunk_index = _open_index(
+        settings,
+        client=qdrant_client,
+        embedder=embedder,
+        lookups={OUTLINE_REFERENCE: find_outline_reference},
+    )
     try:
         engine = SalemdexEngine(
             validity=ServedVersionsOnly(services.session_factory),
             indexes={
-                CHUNKS: _open_index(settings, client=qdrant_client, embedder=embedder),
+                CHUNKS: chunk_index,
             },
             rerankers={CROSS_ENCODER: _build_reranker(settings)},
         )
@@ -348,6 +413,7 @@ def _open_index(
     *,
     client: "QdrantClient",
     embedder: DenseEmbedder,
+    lookups: Mapping[str, FilterParser] = {},
 ) -> Index:
     """Return the index of `KbChunks` in the Qdrant collection, embedding with `embedder`.
 
@@ -375,6 +441,7 @@ def _open_index(
             client=client,
             collection=settings.qdrant_collection,
             embedders={KbChunks.dense: embedder},
+            lookups=lookups,
         )
     # a connection failure: the URL is the only input to connecting
     except ResponseHandlingException as error:

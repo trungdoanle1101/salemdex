@@ -75,3 +75,7 @@ class DocumentNotFound(Exception):
 
 class StoreNotWritable(Exception):
     """The file store refused a test write; the cause is chained."""
+
+
+class AnswerUnavailable(Exception):
+    """No answer can be written now: answering is off, or the model gave no reply."""

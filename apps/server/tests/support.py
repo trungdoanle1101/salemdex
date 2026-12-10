@@ -11,14 +11,23 @@ from sqlalchemy.orm import Session
 from kb_server.domain.chunks import KbChunks
 from kb_server.domain.credentials import Principal
 from kb_server.domain.documents import Document
-from kb_server.search.statements import CHUNKS, CROSS_ENCODER, dense_then_rerank
+from kb_server.search.references import find_outline_reference
+from kb_server.search.statements import (
+    CHUNKS,
+    CROSS_ENCODER,
+    OUTLINE_REFERENCE,
+    dense_then_rerank,
+)
+from kb_server.services.answers import AnswerService
 from kb_server.services.auth import AuthService
+from kb_server.services.search import SearchService
 from kb_server.storage.files import FileStore
 from kb_server.storage.models import StoredFileRow, UserRow
 from salemdex_retrieval import Chunk, Engine
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import PreparedStatement, Validity
 from salemdex_retrieval.index import Index, InMemoryIndex
+from salemdex_retrieval.llms.fake import FakeLlm, ScriptedReply
 from salemdex_retrieval.rerankers.fake import FakeReranker
 
 PASSWORD = "correct horse battery"
@@ -30,8 +39,15 @@ SEARCH_EMBEDDER = FakeDenseEmbedder(size=KbChunks.dense.size)
 
 
 def search_index() -> InMemoryIndex:
-    """Return an empty in-memory index of `KbChunks`, embedding with the fake model."""
-    return InMemoryIndex(schema=KbChunks, embedders={KbChunks.dense: SEARCH_EMBEDDER})
+    """Return an empty in-memory index of `KbChunks`, embedding with the fake model.
+
+    It gives the lookup scan the API's index gives, with the same parser.
+    """
+    return InMemoryIndex(
+        schema=KbChunks,
+        embedders={KbChunks.dense: SEARCH_EMBEDDER},
+        lookups={OUTLINE_REFERENCE: find_outline_reference},
+    )
 
 
 def prepare_search(index: Index, *, validity: Validity) -> PreparedStatement:
@@ -42,6 +58,23 @@ def prepare_search(index: Index, *, validity: Validity) -> PreparedStatement:
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
     return engine.prepare(dense_then_rerank(depth=10))
+
+
+def answer_with_fake_model(
+    search_service: SearchService,
+    *,
+    replies: list[ScriptedReply],
+    passage_count: int = 5,
+) -> tuple[AnswerService, FakeLlm]:
+    """Return an answer service whose model gives `replies`, and that model."""
+    llm = FakeLlm(replies)
+    service = AnswerService(
+        search=search_service,
+        llm=llm,
+        passage_count=passage_count,
+        max_output_tokens=256,
+    )
+    return service, llm
 
 
 class FakeClock:
@@ -134,6 +167,7 @@ def answering_chunk(
     version: int,
     group_ids: tuple[uuid.UUID, ...],
     headings: tuple[str, ...],
+    outline_numbers: tuple[str, ...] = (),
 ) -> Chunk:
     """A chunk of `document` at `version` holding QUESTION's words."""
     text = f"Người lao động có 12 ngày {QUESTION}."
@@ -148,5 +182,6 @@ def answering_chunk(
             KbChunks.document_version.value(version),
             KbChunks.position.value(0),
             KbChunks.headings.value(headings),
+            KbChunks.outline_numbers.value(outline_numbers),
         ],
     )
