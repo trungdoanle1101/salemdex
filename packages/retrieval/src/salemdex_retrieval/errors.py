@@ -25,9 +25,10 @@ class StatementError(ValueError):
 
     Its stages come in an order its steps don't allow: the steps refuse it, by type
     (mypy) or when called (a second `with_single_query`), and `replay` refuses one built at
-    run time (from config, by an agent). Or it doesn't fit the engine: it names a
-    source, reranker or rewriter the engine didn't register, or its sources can't be
-    searched together. An API can answer it as a bad request.
+    run time (from config, by an agent). Or a union's branches search different
+    indexes, or two are identical. Or it doesn't fit the engine: it names an index,
+    reranker or rewriter the engine didn't register, or a scan its index doesn't
+    have. An API can answer it as a bad request.
     """
 
 

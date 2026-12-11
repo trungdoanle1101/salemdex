@@ -195,7 +195,7 @@ changes is the cost of a missing or wrong one.
   - tools for writing profiles;
   - version diffs.
 - No bridge to `salemdex-retrieval` inside the package: neither imports the other. The
-  app converts passages into its own schema's chunks (the retrieval design puts that
+  app converts passages into its own schema's chunks (the retrieval decisions put that
   conversion in app code, since the app declares the schema).
 
 ### A possible order
@@ -226,8 +226,8 @@ changes is the cost of a missing or wrong one.
 - **Which source parts count:** footnotes, headers and footers, text boxes.
 - **Unknown content:** a warning, or a refusal?
 - **Moving over:** how the old prepared output retires. Its seam with the server is the
-  prepared-chunks-to-salemdex-`Chunk` conversion (retrieval design, "Pick up here",
-  step 1).
+  prepared-chunks-to-salemdex-`Chunk` conversion (built, in the server's
+  `indexing/handlers.py`).
 - **In the meantime:** fix the text-loss bugs in the old `.docx` reader before the real
   end-to-end run (backend build step 4b.8), since the worker uses it today. Among them:
   numbering a paragraph inherits from its style isn't read, so auto-numbered headings

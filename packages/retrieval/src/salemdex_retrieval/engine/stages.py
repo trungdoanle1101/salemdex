@@ -211,8 +211,8 @@ class Rerank:
     The reranker judges against the query as asked, unless the stage names a
     rewrite, wherever the stage sits: a rerank in a chain searching with a rewrite
     still reads the query as asked. If the rewrite it names fails, it falls back to
-    the query as asked. That the rewriter is registered, and gives one text, is
-    checked when the statement is prepared.
+    the query as asked. Any rewriter fits: the reranker reads only its main text, the
+    first. That the rewriter is registered is checked when the statement is prepared.
 
     Attributes:
         reranker: The name of the reranker, as the engine registered it, that scores

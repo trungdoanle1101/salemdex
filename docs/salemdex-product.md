@@ -3,7 +3,8 @@
 Status: direction, from discussions on 2026-11-18 and 19. It holds what concerns the whole
 product; each package's design goes in its own document:
 
-- `salemdex-retrieval`: `salemdex-retrieval-plan.md`
+- `salemdex-retrieval`: `salemdex-retrieval-plan.md` (what's next),
+  `salemdex-retrieval-decisions.md` (why) and `wiki/salemdex-retrieval.md` (how to use it)
 - `salemdex-documents`: `salemdex-documents-plan.md`
 - the server (`kb_server`): `backend-design.md`
 
@@ -150,8 +151,8 @@ built.
    questions, summaries, image descriptions. They help finding, but aren't the source's
    words.
 
-**Extracted facts lead to passages; only passages are evidence.** The retrieval design
-already has the place for this: generated entries, searched as a resolving source that
+**Extracted facts lead to passages; only passages are evidence.** The retrieval plan
+has a place for this: generated entries, searched as a resolving source that
 returns the real chunks. So an extraction error can cost recall, never a wrong citation.
 
 ### Long context blurs retrieval and reasoning
@@ -237,7 +238,7 @@ retrieval worth it; bigger chunks help the model and hurt precision).
 - **The corpus:** internal documents only, or the laws and circulars they implement too? If
   the latter, rank and conflicts between documents become central.
 - **Past dates:** must an answer say what applied on a given date? That cuts into search's
-  "current" guarantee (retrieval design, section 2), so it's decided deliberately, with
+  "current" guarantee (retrieval decisions, "What search must guarantee"), so it's decided deliberately, with
   effective dates and retirements.
 - **How far "solve" goes:** answers with citations, or also checklists, obligations by unit,
   and checks of a person's own design against the rules.

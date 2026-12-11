@@ -13,7 +13,9 @@ with access control by group.
   permissions and raise; repositories only report. Job handlers never touch the database.
 - `apps/cli/`: an HTTP-only client, later.
 - `packages/retrieval/` (`salemdex_retrieval`): the retrieval engine, which the server's
-  indexing and search run on (design: `docs/salemdex-retrieval-plan.md`).
+  indexing and search run on (how to use it: `docs/wiki/salemdex-retrieval.md`, what's
+  next: `docs/salemdex-retrieval-plan.md`, why it's built this way:
+  `docs/salemdex-retrieval-decisions.md`).
 
 The design, with the reason for each decision and the build order:
 @docs/backend-design.md

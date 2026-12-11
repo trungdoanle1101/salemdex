@@ -16,7 +16,8 @@ src/document_processor/     the framework: adapters, cleaning, profiles, chunkin
 tests/                      the framework's tests
 packages/
   retrieval/                package salemdex-retrieval: the engine indexing and search run on
-                            (its design: docs/salemdex-retrieval-plan.md)
+                            (how to use it: docs/wiki/salemdex-retrieval.md;
+                            why: docs/salemdex-retrieval-decisions.md)
 apps/
   server/                   package kb-server → document_processor, salemdex-retrieval (workspace),
                             FastAPI, SQLAlchemy, Alembic, psycopg, pydantic-settings, argon2-cffi,
@@ -133,7 +134,7 @@ later      KB_S3_ENDPOINT  KB_S3_BUCKET  KB_S3_ACCESS_KEY  KB_S3_SECRET_KEY
   commit (`KB_EMBEDDER_REVISION`), loaded from the Hugging Face cache with `revision=`, so
   that commit loads or startup fails. The identity recorded in provenance,
   `huggingface:<hub id>@<commit>`, is built from the two. Why: the framework can't find
-  out which model it runs (retrieval design, section 6, "Embedders"), so the identity is
+  out which model it runs (retrieval decisions, "Naming models: the app's job"), so the identity is
   declared, and a declaration the loader enforces can't drift from the model. A revision
   must be a full commit hash, checked when `Settings` load: a branch or a tag moves. No
   local folders: a folder has no commit to check, and sentence-transformers ignores a
@@ -248,7 +249,7 @@ class KbChunks(Guarded):
   filter (`access_group_ids`, `collection_id`) and validity (`document_id`,
   `document_version`). Why: each search passes one filter and the engine holds one validity
   check, and both apply to every index a statement searches. A field on one schema only would be refused
-  on the others (retrieval design, section 6, "One filter for every schema"). Generated
+  on the others (retrieval decisions, "How the slots plug in"). Generated
   entries will inherit it too.
 - **The access filter, by asker:**
 
@@ -357,12 +358,11 @@ a document without its job (the outbox idea).
 - Profiles describe how a kind of document is structured. Built in: `vn_regulation`
   (Chương, Điều, khoản…) and `plain` (no levels: chunked by size only). `vn_regulation`
   moves into the app with the `salemdex-ingest` rename: domain profiles are the app's, the
-  framework keeps `plain` and lets the app register its own (retrieval plan, sections 10
-  and 12).
+  framework keeps `plain` and lets the app register its own (retrieval plan, "Housekeeping").
 - Chunks are sized in words (`KB_CHUNK_WORDS`, 450 by default: about 512 bge-m3 tokens for
   Vietnamese), so preparation needs no model's tokenizer. Nothing yet checks that a chunk
   fits a model: sentence-transformers truncates a longer text without warning. Checking fit
-  against each model by its own tokenization comes later (retrieval design, section 6,
+  against each model by its own tokenization comes later (retrieval decisions,
   "Chunk length and the models").
 - **Automatic choice:** `KB_PROFILES` lists candidates; each is tried in order, and the first
   whose outline has a section wins. If none does, `KB_FALLBACK_PROFILE` (`plain`) is used.
