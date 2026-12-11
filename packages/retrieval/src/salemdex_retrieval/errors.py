@@ -34,10 +34,11 @@ class StatementError(ValueError):
 class ModelLoadError(Exception):
     """Raised when a model can't be loaded.
 
-    No local folder or hub model has its name, or what is there isn't a model. Each
-    calls for the same fix, correcting the model's name, so they share one error; the
-    library's own error is chained as the cause and tells them apart. Neither an
-    `OSError` nor a `ValueError`, since each would be wrong for some of the causes.
+    No local folder or hub model has its name, what is there isn't a model, or the GPU
+    asked for hasn't the memory for it. The model can't be used as configured, whichever
+    it was, so they share one error: its message says which, and the library's own error
+    is chained as the cause. Neither an `OSError` nor a `ValueError`, since each would be
+    wrong for some of the causes.
     """
 
 

@@ -15,7 +15,7 @@ from sentence_transformers import SentenceTransformer, SparseEncoder
 from sentence_transformers.util import load_file_path
 from torch import Tensor
 
-from salemdex_retrieval._huggingface import Device, load_model, resolve_device
+from salemdex_retrieval._huggingface import Device, load_model
 from salemdex_retrieval.checks import check_positive_int
 from salemdex_retrieval.errors import ModelLoadError
 
@@ -29,7 +29,8 @@ class HuggingFaceDenseEmbedder:
     `encode_document`, so each gets the prompt the model declares for it, or none.
 
     Attributes:
-        device: Where the model runs, with `"auto"` already decided, for logging.
+        device: Where the model runs, for logging: the CPU when `"auto"` fell back to
+            it.
 
     Example:
         embedder = HuggingFaceDenseEmbedder("BAAI/bge-m3", device="auto", batch_size=16)
@@ -53,24 +54,27 @@ class HuggingFaceDenseEmbedder:
             revision: The commit, branch or tag of a hub model to load. Left `None`,
                 the hub's default branch loads. Only for a hub id: a local folder has
                 no revisions.
-            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
+            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU,
+                and the CPU when the model doesn't fit in the GPU's memory, logging a
+                warning. A GPU asked for by name is never swapped for the CPU.
             batch_size: How many texts the model encodes at once.
 
         Raises:
             ValueError: `batch_size` isn't a positive `int`, or `device` names a GPU
                 PyTorch can't find. Both are checked before the model loads.
             ModelLoadError: `revision` is given with a local folder; no local folder
-                or hub model has that name, or the hub has no such revision of it; or
-                what is there isn't a model. The error from Hugging Face is chained.
+                or hub model has that name, or the hub has no such revision of it; what
+                is there isn't a model; or `device` names a GPU without enough memory
+                for it. The error from Hugging Face or PyTorch is chained.
         """
         check_positive_int(batch_size, name="batch_size")
-        self.device: Final = resolve_device(device)
-        self._model = load_model(
+        self._model, resolved = load_model(
             model,
             revision=revision,
             model_class=SentenceTransformer,
-            device=self.device,
+            device=device,
         )
+        self.device: Final = resolved
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
@@ -123,7 +127,8 @@ class HuggingFaceSparseEmbedder:
     inference-free model runs its network on passages only, as it was trained to.
 
     Attributes:
-        device: Where the model runs, with `"auto"` already decided, for logging.
+        device: Where the model runs, for logging: the CPU when `"auto"` fell back to
+            it.
 
     Example:
         embedder = HuggingFaceSparseEmbedder(
@@ -149,7 +154,9 @@ class HuggingFaceSparseEmbedder:
             revision: The commit, branch or tag of a hub model to load. Left `None`,
                 the hub's default branch loads. Only for a hub id: a local folder has
                 no revisions.
-            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
+            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU,
+                and the CPU when the model doesn't fit in the GPU's memory, logging a
+                warning. A GPU asked for by name is never swapped for the CPU.
             batch_size: How many texts the model encodes at once.
 
         Raises:
@@ -157,18 +164,19 @@ class HuggingFaceSparseEmbedder:
                 PyTorch can't find. Both are checked before the model loads.
             ModelLoadError: `revision` is given with a local folder; no local folder
                 or hub model has that name, or the hub has no such revision of it; what
-                is there isn't a model (the error from Hugging Face is chained); or it
-                isn't a `SparseEncoder`: a dense model or a bare transformers
+                is there isn't a model; `device` names a GPU without enough memory for
+                it (in each case the error from Hugging Face or PyTorch is chained); or
+                it isn't a `SparseEncoder`: a dense model or a bare transformers
                 checkpoint, which sentence-transformers would turn into a sparse
                 encoder with weights never trained for it.
         """
         check_positive_int(batch_size, name="batch_size")
-        self.device: Final = resolve_device(device)
-        self._model = load_model(
-            model, revision=revision, model_class=SparseEncoder, device=self.device
+        self._model, resolved = load_model(
+            model, revision=revision, model_class=SparseEncoder, device=device
         )
         # After loading, so a name that isn't a model gets load_model's error
         _check_is_sparse_encoder(model, revision=revision)
+        self.device: Final = resolved
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]:

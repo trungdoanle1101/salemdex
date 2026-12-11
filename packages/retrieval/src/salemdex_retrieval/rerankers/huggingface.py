@@ -11,7 +11,7 @@ from typing import Final
 
 from sentence_transformers import CrossEncoder
 
-from salemdex_retrieval._huggingface import Device, load_model, resolve_device
+from salemdex_retrieval._huggingface import Device, load_model
 from salemdex_retrieval.checks import check_positive_int
 from salemdex_retrieval.errors import ModelLoadError
 
@@ -24,7 +24,8 @@ class HuggingFaceReranker:
     without an error.
 
     Attributes:
-        device: Where the model runs, with `"auto"` already decided, for logging.
+        device: Where the model runs, for logging: the CPU when `"auto"` fell back to
+            it.
 
     Example:
         reranker = HuggingFaceReranker(
@@ -61,7 +62,9 @@ class HuggingFaceReranker:
             revision: The commit, branch or tag of a hub model to load. Left `None`,
                 the hub's default branch loads. Only for a hub id: a local folder has
                 no revisions.
-            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU.
+            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU,
+                and the CPU when the model doesn't fit in the GPU's memory, logging a
+                warning. A GPU asked for by name is never swapped for the CPU.
             batch_size: How many query-text pairs the model scores at once.
             max_length: The most tokens the model reads of each pair, the query and
                 the text together; at most the model's own limit. Each pair costs time
@@ -75,16 +78,17 @@ class HuggingFaceReranker:
                 the model loads; or `max_length` is above the model's own limit.
             ModelLoadError: `revision` is given with a local folder; no local folder
                 or hub model has that name, or the hub has no such revision of it; what
-                is there isn't a model; or the model gives more than one output per pair
-                (a classifier, not a reranker).
+                is there isn't a model; `device` names a GPU without enough memory for
+                it; or the model gives more than one output per pair (a classifier, not
+                a reranker).
         """
         if max_length is not None:
             check_positive_int(max_length, name="max_length")
         check_positive_int(batch_size, name="batch_size")
-        self.device: Final = resolve_device(device)
-        self._model = load_model(
-            model, revision=revision, model_class=CrossEncoder, device=self.device
+        self._model, resolved = load_model(
+            model, revision=revision, model_class=CrossEncoder, device=device
         )
+        self.device: Final = resolved
         # A classifier (an NLI model, say) gives a row per pair; refuse it at startup
         # rather than at the first search.
         num_labels = self._model.num_labels
