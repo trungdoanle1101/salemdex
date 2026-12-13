@@ -1,4 +1,4 @@
-"""The quote judge: a chunk answers when it holds one of a key point's quotes.
+"""The quote judge: a chunk is evidence when it holds one of a key point's quotes.
 
 It reads no model and gives the same grades every time, in microseconds, so it judges
 everything it's given. A chunk holds a quote when it matches the quote's `where` and its
@@ -19,10 +19,10 @@ from salemdex_retrieval.evaluation.questions import Question
 
 
 class QuoteJudge:
-    """A judge grading a chunk "answered" when it holds a quote of some key point.
+    """A judge grading a chunk "evidence" when it holds a quote of some key point.
 
-    A key point's quotes are alternatives, so any one supplies it; a chunk answers when it
-    supplies any key point, and "unrelated" otherwise. It never gives "related".
+    A key point's quotes are alternatives, so any one supplies it; a chunk is evidence
+    when it supplies any key point, and "unrelated" otherwise. It never gives "related".
 
     Example:
         judgments = QuoteJudge().judge(question, chunks)
@@ -76,7 +76,7 @@ class QuoteJudge:
                 Judgment(
                     question_id=question.id,
                     chunk_id=chunk.id,
-                    grade="answered" if len(found_key_points) > 0 else "unrelated",
+                    grade="evidence" if len(found_key_points) > 0 else "unrelated",
                     key_points=found_key_points,
                     judge=self.name,
                 )

@@ -56,9 +56,9 @@ def test_the_quote_judge_is_named_quote() -> None:
     assert QuoteJudge().name == "quote"
 
 
-def test_a_chunk_holding_the_quote_answers_its_key_point() -> None:
+def test_a_chunk_holding_the_quote_is_evidence_for_its_key_point() -> None:
     assert judge_one(question(RULE), chunk("Staff may work from home.")) == (
-        "answered",
+        "evidence",
         (0,),
     )
 
@@ -86,11 +86,11 @@ def test_any_one_of_a_key_points_quotes_supplies_it() -> None:
     either = key_point("staff may work from home", "remote work is allowed")
 
     assert judge_one(question(either), chunk("Staff may work from home.")) == (
-        "answered",
+        "evidence",
         (0,),
     )
     assert judge_one(question(either), chunk("Remote work is allowed.")) == (
-        "answered",
+        "evidence",
         (0,),
     )
 
@@ -105,14 +105,14 @@ def test_a_key_point_stated_in_two_documents_is_supplied_by_either() -> None:
 
     in_guide = chunk("Employees can work remotely.", document="guide")
 
-    assert judge_one(question(either), in_guide) == ("answered", (0,))
+    assert judge_one(question(either), in_guide) == ("evidence", (0,))
 
 
-def test_a_chunk_supplying_one_key_point_of_two_answers() -> None:
+def test_a_chunk_supplying_one_key_point_of_two_is_evidence() -> None:
     # The grade is about this chunk; whether every point was found is the
     # scorecard's question, across the top passages
     assert judge_one(question(RULE, EXCEPTION), chunk("Staff may work from home.")) == (
-        "answered",
+        "evidence",
         (0,),
     )
 
@@ -120,12 +120,12 @@ def test_a_chunk_supplying_one_key_point_of_two_answers() -> None:
 def test_a_chunk_supplying_several_key_points_names_them_all() -> None:
     both = chunk("Staff may work from home, except on Fridays.")
 
-    assert judge_one(question(RULE, EXCEPTION), both) == ("answered", (0, 1))
+    assert judge_one(question(RULE, EXCEPTION), both) == ("evidence", (0, 1))
 
 
 def test_key_points_are_named_by_their_position_in_the_question() -> None:
     assert judge_one(question(RULE, EXCEPTION), chunk("Except on Fridays.")) == (
-        "answered",
+        "evidence",
         (1,),
     )
 
@@ -156,7 +156,7 @@ def test_a_quote_found_only_in_the_embedded_text_supplies_nothing() -> None:
     ],
 )
 def test_a_quote_matches_whatever_its_case_and_whitespace(text: str) -> None:
-    assert judge_one(question(RULE), chunk(text)) == ("answered", (0,))
+    assert judge_one(question(RULE), chunk(text)) == ("evidence", (0,))
 
 
 def test_a_quote_matches_whether_written_composed_or_decomposed() -> None:
@@ -165,7 +165,7 @@ def test_a_quote_matches_whether_written_composed_or_decomposed() -> None:
     decomposed = key_point("cho phép")
 
     assert judge_one(question(decomposed), chunk("Được cho phép.")) == (
-        "answered",
+        "evidence",
         (0,),
     )
 
@@ -203,7 +203,7 @@ def test_the_quote_judge_takes_chunks_from_a_generator() -> None:
 
     judgments = QuoteJudge().judge(question(RULE), chunks)
 
-    assert [j.grade for j in judgments] == ["answered", "unrelated"]
+    assert [j.grade for j in judgments] == ["evidence", "unrelated"]
 
 
 def test_the_quote_judge_given_no_chunks_judges_nothing() -> None:

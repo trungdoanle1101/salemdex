@@ -2,8 +2,8 @@
 
 A scorecard says how well one run did overall; a comparison says where two runs
 differ, so a developer can look at the questions a change moved. Each question's
-outcome is its first answered rank within a cut-off `k`, the rank every scorecard
-metric reads, graded by one `GradedUnit` on both cards: a window that holds the answer
+outcome is its first evidence rank within a cut-off `k`, the rank every scorecard
+metric reads, graded by one `GradedUnit` on both cards: a window that holds evidence
 and a ranked chunk that holds it are different outcomes, so a comparison never pairs
 one with the other. The questions improved and worsened at `k` are exactly the ones
 that make up the difference in the two cards' mean reciprocal rank at `k`, graded by
@@ -23,17 +23,17 @@ from salemdex_retrieval.evaluation.scorecard import GradedUnit, Scorecard
 
 @dataclass(frozen=True, kw_only=True)
 class RankChange:
-    """Where one question's first answer ranked in each run, within a cut-off.
+    """Where one question's first evidence ranked in each run, within a cut-off.
 
-    A smaller rank is better, and None, no passage answering within the cut-off, is
+    A smaller rank is better, and None, no evidence within the cut-off, is
     worst.
 
     Attributes:
         question: The question, whole.
-        baseline_rank: The baseline's first answered rank, from 1; None if no passage
-            answered within the cut-off.
-        candidate_rank: The candidate's first answered rank, from 1; None if no
-            passage answered within the cut-off.
+        baseline_rank: The baseline's first evidence rank, from 1; None if no
+            passage held evidence within the cut-off.
+        candidate_rank: The candidate's first evidence rank, from 1; None if no
+            passage held evidence within the cut-off.
 
     Example:
         for change in comparison.questions_worsened_at(5, graded_unit="window"):
@@ -46,14 +46,14 @@ class RankChange:
 
     @property
     def is_improvement(self) -> bool:
-        """Whether the candidate ranks the answer higher, or alone finds one."""
+        """Whether the candidate ranks evidence higher, or alone finds some."""
         if self.candidate_rank is None:
             return False
         return self.baseline_rank is None or self.candidate_rank < self.baseline_rank
 
     @property
     def is_regression(self) -> bool:
-        """Whether the candidate ranks the answer lower, or alone misses one."""
+        """Whether the candidate ranks evidence lower, or alone misses it."""
         if self.baseline_rank is None:
             return False
         return self.candidate_rank is None or self.baseline_rank < self.candidate_rank
@@ -86,7 +86,7 @@ class Comparison:
     def questions_improved_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[RankChange, ...]:
-        """Return the questions the candidate answers higher within the top `k`.
+        """Return the questions whose evidence the candidate ranks higher within `k`.
 
         Found by the candidate and missed by the baseline counts, and so does any move
         up within `k`: 3 → 1 at `k=1` and at `k=3`, but 3 → 2 only at `k=3`.
@@ -109,7 +109,7 @@ class Comparison:
     def questions_worsened_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[RankChange, ...]:
-        """Return the questions the candidate answers lower within the top `k`.
+        """Return the questions whose evidence the candidate ranks lower within `k`.
 
         Found by the baseline and missed by the candidate counts, and so does any
         move down within `k`.
@@ -172,10 +172,10 @@ class Comparison:
         Raises:
             ValueError: Either card refuses `k`, or has no answerable question.
         """
-        candidate_ranks = self.candidate.first_answered_ranks_within(
+        candidate_ranks = self.candidate.first_evidence_ranks_within(
             k, graded_unit=graded_unit
         )
-        baseline_ranks = self.baseline.first_answered_ranks_within(
+        baseline_ranks = self.baseline.first_evidence_ranks_within(
             k, graded_unit=graded_unit
         )
 

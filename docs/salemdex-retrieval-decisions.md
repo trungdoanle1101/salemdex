@@ -2819,7 +2819,7 @@ one before the old was deleted (the old/new gate); that gate was dropped on 2026
 | Kind | Question it answers | Input | Measures | When |
 |---|---|---|---|---|
 | quote occurrences (facts) | is each gold quote whole inside some chunk, in its place? | questions, the corpus; no model | per quote: chunks in place, chunks elsewhere | built; first, since a quote no chunk holds makes that question's score meaningless |
-| retrieval | did the key points reach the results, at what rank, at each stage? | questions, a prepared statement, a limit | hit@k, MRR, all-key-points rate@k; per tag; misses. Found by each source and rerank moves aren't built | built |
+| retrieval | did the key points reach the results, at what rank, at each stage? | questions, a prepared statement, a limit | hit@k, MRR, complete rate@k; per tag; misses. Found by each source and rerank moves aren't built | built |
 | comparison | is statement B better than A, on which questions? | two runs scored on one assessment, a cut-off k | questions improved, worsened, unchanged at k, each with both ranks | built |
 | abstention | can a score tell answerable from unanswerable? | a run | top scores of each | next; a threshold holds for one reranker only |
 | cost | what does each stage cost? | the trace (planned) | duration and candidates read, per stage | with the trace |
@@ -2867,18 +2867,24 @@ Run              statement, passages_by_question: question id → tuple[Returned
 ReturnedPassage  chunk_id, window_chunk_ids, trail   a passage the statement returned, by ids
                  (window_chunk_ids in window order, chunk_id among them once)
 Judgment   question id, chunk id (a UUID), grade, key_points: tuple[int, ...], judge (a name)
-           grade: "unrelated" | "related" | "answered"; only "answered" may name key points
+           grade: "unrelated" | "related" | "evidence"; only "evidence" may name key points
 Assessment one judge's judgments, by (question id, chunk id): judge, judged_depth,
            judgment_of(question id, chunk id) → Judgment | None (never judged),
            agreement_with(other) (later)
 Judge      protocol: name, e.g. "quote"; judge(question, chunks) → one question's judgments
 ```
 
-- **The grade is about one chunk:** "answered" when it supplies any key point. Whether
-  every key point was found is the question's, across the top k (the all-key-points rate):
-  a chunk holding only the rule still answered, and gets the credit.
+- **The grade is about one chunk:** "evidence" when it supplies any key point. Whether
+  every key point was found is the question's, across the top k (the complete rate): a
+  chunk holding only the rule is still evidence, and gets the credit.
+- **Why "evidence", not "answered"** (renamed 2026-12-13): "answered" read as the whole
+  answer, while a chunk earns it by supplying one key point of several, so a question
+  "answered" at rank 1 could still lack its exception. The question-level words follow:
+  a **hit** is evidence within the top k (`hit_rate_at`, `is_hit_within`), **complete**
+  is evidence for every key point (`complete_rank`, `complete_rate_at`). Not
+  "relevant": too close to "related".
 - **`key_points` are positions in the question's `key_points`,** a tuple since one chunk
-  may supply several (a rule and its exception in one passage). "Answered" with none named
+  may supply several (a rule and its exception in one passage). "Evidence" with none named
   is allowed, for a judge that can't link (`LlmRelevanceJudge`).
 - **No version and no text hash, for now:** judgments live in memory for one evaluation,
   where neither the judge nor the corpus changes. They come back with reusing judgments
@@ -2911,9 +2917,9 @@ built in `evaluation/runs.py`, tested in `tests/evaluation/test_runs.py`.
 
 | Judge | Asks | Grade | Names the key points | Unlabelled questions |
 |---|---|---|---|---|
-| `QuoteJudge` (built) | does the chunk match a quote's `where` and contain its text? | answered or unrelated | yes | no |
-| `LlmQuoteJudge` (later) | does the passage state what the quote states? | answered or unrelated | yes | no |
-| `LlmRelevanceJudge` (later) | does the passage help answer the question? | unrelated, related, answered | no | yes |
+| `QuoteJudge` (built) | does the chunk match a quote's `where` and contain its text? | evidence or unrelated | yes | no |
+| `LlmQuoteJudge` (later) | does the passage state what the quote states? | evidence or unrelated | yes | no |
+| `LlmRelevanceJudge` (later) | does the passage help answer the question? | unrelated, related, evidence | no | yes |
 
 `QuoteJudge` is built in `evaluation/judges/quote.py`, `Judgment`, `Judge` and
 `Assessment` in `evaluation/judges/protocol.py`, `QuoteMatcher` and `normalize_text` in
@@ -2980,7 +2986,7 @@ scorecard.hit_rate_at(5, graded_unit="window")  # any cut-off up to the judged d
 scorecard.hit_rate_at(5, graded_unit="chunk")  # what the search itself ranked
 scorecard.mean_chunks_delivered_at(5)  # the text the window hit rate was read on
 scorecard.mean_reciprocal_rank_at(10, graded_unit="window")
-scorecard.all_key_points_rate_at(10, graded_unit="window")  # every key point in the top 10
+scorecard.complete_rate_at(10, graded_unit="window")  # every key point in the top 10
 scorecard.questions_missed_at(10, graded_unit="window")  # the rows to look into
 scorecard.questions_left_out  # a quote not found: not counted by any metric
 scorecard.for_tag("paraphrase").hit_rate_at(5, graded_unit="window")  # any metric, one kind
@@ -2995,7 +3001,7 @@ comparison.for_tag("paraphrase").questions_worsened_at(5, graded_unit="chunk")
 | Class | Holds | Offers |
 |---|---|---|
 | `Evaluator` | questions, the corpus (every chunk, by id, read once from the index), where each quote occurs, the fingerprint | `quotes_not_found`, `gradable_questions`, `run_statement`, `judge_top_chunks`, `score`, `compare` |
-| `Scorecard` | one run's top passages joined with their window's judgments, question by question; the questions left out; the judged depth | `hit_rate_at`, `mean_reciprocal_rank_at`, `all_key_points_rate_at`, `mean_chunks_delivered_at`, `questions_missed_at`, `questions_left_out`, `tags`, `for_tag` |
+| `Scorecard` | one run's top passages joined with their window's judgments, question by question; the questions left out; the judged depth | `hit_rate_at`, `mean_reciprocal_rank_at`, `complete_rate_at`, `mean_chunks_delivered_at`, `questions_missed_at`, `questions_left_out`, `tags`, `for_tag` |
 | `Comparison` | two runs' scorecards, from one assessment: the candidate and its baseline | `questions_improved_at`, `questions_worsened_at`, `questions_unchanged_at`, `for_tag` |
 | `Run`, `Assessment` | plain data | saved, loaded, passed around |
 
@@ -3027,14 +3033,14 @@ Scorecard        statement, questions: tuple[ScoredQuestion, ...],
                  questions_left_out: tuple[Question, ...], judged_depth
 ScoredQuestion   question, passages: tuple[RankedPassage, ...]
                    (best first, at most judged_depth)
-                 first_answered_rank(*, graded_unit), all_key_points_rank(*, graded_unit):
+                 first_evidence_rank(*, graded_unit), complete_rank(*, graded_unit):
                    from 1, or None
-                 first_answered_rank_within(k, *, graded_unit): the same, None below k
-                 is_answered_within(k, *, graded_unit), has_all_key_points_within(…)
+                 first_evidence_rank_within(k, *, graded_unit): the same, None below k
+                 is_hit_within(k, *, graded_unit), is_complete_within(…)
 RankedPassage    returned: ReturnedPassage, window_judgments: tuple[Judgment, ...]
                    (one per window chunk, in window order)
                  judgment: the ranked chunk's, from among the window's
-                 is_answered(*, graded_unit), key_points(*, graded_unit)
+                 has_evidence(*, graded_unit), key_points(*, graded_unit)
 GradedUnit       Literal["window", "chunk"]
 ```
 
@@ -3042,8 +3048,8 @@ GradedUnit       Literal["window", "chunk"]
 so every metric reads one row per question. It refuses a run from another evaluator, and a
 run whose top `judged_depth` passages don't have every window chunk judged: one that
 wasn't passed to `judge_top_chunks`. Built in `evaluation/scorecard.py` (`hit_rate_at`,
-`mean_reciprocal_rank_at`, `all_key_points_rate_at`, `questions_missed_at`,
-`first_answered_ranks_within`, `mean_chunks_delivered_at`, `answerable_questions`,
+`mean_reciprocal_rank_at`, `complete_rate_at`, `questions_missed_at`,
+`first_evidence_ranks_within`, `mean_chunks_delivered_at`, `answerable_questions`,
 `for_tag`, `tags`) and
 `evaluation/evaluator.py` (`score`), tested in
 `tests/evaluation/test_scorecard.py` and `tests/evaluation/test_evaluator.py`.
@@ -3059,10 +3065,10 @@ wasn't passed to `judge_top_chunks`. Built in `evaluation/scorecard.py` (`hit_ra
 - **A metric checks its own subset:** a card of any questions, even none, can be built, and
   a rank metric with no answerable question to rank raises rather than returning 0. A card
   of unanswerable questions still serves abstention.
-- **Each metric with a cut-off reads one predicate of the row** (`is_answered_within`,
-  `has_all_key_points_within`), so the hit rate and the questions missed can't drift
+- **Each metric with a cut-off reads one predicate of the row** (`is_hit_within`,
+  `is_complete_within`), so the hit rate and the questions missed can't drift
   apart: the missed are exactly the questions the hit rate doesn't count.
-- **The all-key-points rank compares sets, not counts:** the key points named so far must
+- **The complete rank compares sets, not counts:** the key points named so far must
   include every position, so a judgment naming a position the question lacks can't
   complete it. `judge_top_chunks` refuses such a judgment anyway; an assessment built
   some other way doesn't pass that check.
@@ -3139,7 +3145,7 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
 `evaluation/evaluator.py` (`compare`), tested in `tests/evaluation/test_comparison.py` and
 `tests/evaluation/test_evaluator.py`.
 
-- **A question's outcome is its first answered rank within k,** the rank the scorecard's
+- **A question's outcome is its first evidence rank within k,** the rank the scorecard's
   metrics read; past k it counts as missed, the worst rank. Any rank move and crossing a
   cut-off are then one rule: at the judged depth every move counts, at a small k (the
   passages an answer reads) only the moves that matter there. 3 → 2 is unchanged at
@@ -3153,7 +3159,7 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
 - **Unchanged includes missed by both,** so the three lists hold every answerable question
   once.
 - **Built on two scorecards, checked by `compare`:** the comparison reads ranks through
-  `Scorecard.first_answered_ranks_within`, so the cut-off is checked as every metric checks
+  `Scorecard.first_evidence_ranks_within`, so the cut-off is checked as every metric checks
   it, and `for_tag` is each card's. `compare` scores both runs on one assessment, which
   gives them the same judge, judged depth and questions; built directly, nothing checks
   that, as with `Scorecard`. Ranks are paired by question id, never by position.
@@ -3179,8 +3185,8 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   fixed corpus, so no gate hides a chunk; `where` is `Everything()` unless the caller
   evaluates under one asker's access.
 - **A question's rank** is the best rank of any passage supplying a key point (hit@k,
-  MRR), by its window or its ranked chunk ("Graded units"); the all-key-points rate needs
-  every key point in the top k. Hit rate counts "answered"
+  MRR), by its window or its ranked chunk ("Graded units"); the complete rate needs
+  every key point in the top k. Hit rate counts "evidence"
   as relevant; nDCG, once grades are graded, maps the three grades to gains.
 - **Unanswerable questions** are left out of the rank metrics and appear only in the
   abstention scores.
@@ -3189,8 +3195,8 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   else was pooled; below it, a chunk may be judged only because another run ranked it
   higher, so a score read there would depend on which runs were judged together. To score
   deeper, judge deeper: the quote judge is cheap.
-- **A metric that needs key point links** (the all-key-points rate) refuses a card with an
-  answered chunk that names none (`LlmRelevanceJudge`'s), rather than counting it as
+- **A metric that needs key point links** (the complete rate) refuses a card with an
+  evidence chunk that names none (`LlmRelevanceJudge`'s), rather than counting it as
   supplying nothing. It checks the whole card, not the top k: naming key points is the
   judge's way, so the rate is readable at every k or at none. Unanswerable questions are
   skipped, since they have no key points to name.

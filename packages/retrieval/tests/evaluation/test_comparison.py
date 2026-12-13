@@ -29,19 +29,19 @@ def ids(changes: tuple[RankChange, ...]) -> list[str]:
 # One change of each kind; ranks: baseline → candidate
 EXAMPLE = comparison_of(
     candidate=[
-        scored("up", "AUU"),  # 3 → 1
-        scored("down", "UUA"),  # 1 → 3
-        scored("found", "UAU"),  # missed → 2
+        scored("up", "EUU"),  # 3 → 1
+        scored("down", "UUE"),  # 1 → 3
+        scored("found", "UEU"),  # missed → 2
         scored("lost", "UUU"),  # 2 → missed
-        scored("same", "UAU"),  # 2 → 2
+        scored("same", "UEU"),  # 2 → 2
         scored("never", "UUU"),  # missed → missed
     ],
     baseline=[
-        scored("up", "UUA"),
-        scored("down", "AUU"),
+        scored("up", "UUE"),
+        scored("down", "EUU"),
         scored("found", "UUU"),
-        scored("lost", "UAU"),
-        scored("same", "UAU"),
+        scored("lost", "UEU"),
+        scored("same", "UEU"),
         scored("never", "UUU"),
     ],
 )
@@ -61,7 +61,7 @@ EXAMPLE = comparison_of(
         (None, None, "unchanged"),
     ],
 )
-def test_a_rank_change_improves_when_the_candidate_ranks_the_answer_higher(
+def test_a_rank_change_improves_when_the_candidate_ranks_the_evidence_higher(
     baseline_rank: int | None, candidate_rank: int | None, expected: str
 ) -> None:
     change = RankChange(
@@ -135,7 +135,7 @@ def test_each_change_carries_the_question_and_both_ranks() -> None:
 
 def test_unanswerable_questions_are_left_out() -> None:
     comparison = comparison_of(
-        candidate=[scored("q1", "A"), scored("q4", "A", answerable=False)],
+        candidate=[scored("q1", "E"), scored("q4", "E", answerable=False)],
         baseline=[scored("q1", "U"), scored("q4", "U", answerable=False)],
     )
 
@@ -149,7 +149,7 @@ def test_unanswerable_questions_are_left_out() -> None:
 def test_a_move_below_k_is_unchanged_at_k() -> None:
     # 3 → 2: both missed in the top 1, so unchanged there; improved in the top 3
     comparison = comparison_of(
-        candidate=[scored("q1", "UAU")], baseline=[scored("q1", "UUA")]
+        candidate=[scored("q1", "UEU")], baseline=[scored("q1", "UUE")]
     )
 
     assert ids(comparison.questions_unchanged_at(1, graded_unit="chunk")) == ["q1"]
@@ -159,7 +159,7 @@ def test_a_move_below_k_is_unchanged_at_k() -> None:
 def test_a_move_into_the_top_k_is_an_improvement_at_k() -> None:
     # 3 → 1: in the top 1 for the candidate only
     comparison = comparison_of(
-        candidate=[scored("q1", "AUU")], baseline=[scored("q1", "UUA")]
+        candidate=[scored("q1", "EUU")], baseline=[scored("q1", "UUE")]
     )
 
     [change] = comparison.questions_improved_at(1, graded_unit="chunk")
@@ -198,14 +198,14 @@ def test_a_comparison_refuses_a_cut_off_its_cards_refuse(k: int) -> None:
 
 TAGGED = comparison_of(
     candidate=[
-        scored("q1", "A", tags=("paraphrase",)),
+        scored("q1", "E", tags=("paraphrase",)),
         scored("q2", "U", tags=("exact",)),
-        scored("q3", "A", tags=("exact", "paraphrase")),
+        scored("q3", "E", tags=("exact", "paraphrase")),
     ],
     baseline=[
         scored("q1", "U", tags=("paraphrase",)),
-        scored("q2", "A", tags=("exact",)),
-        scored("q3", "A", tags=("exact", "paraphrase")),
+        scored("q2", "E", tags=("exact",)),
+        scored("q3", "E", tags=("exact", "paraphrase")),
     ],
 )
 
@@ -227,9 +227,9 @@ def test_a_comparison_for_a_tag_refuses_a_tag_no_question_has() -> None:
 
 
 def test_a_comparison_grades_both_cards_by_the_unit_it_is_given() -> None:
-    # The candidate's answer sits beside its ranked chunk; the baseline ranked it
+    # The candidate's evidence sits beside its ranked chunk; the baseline ranked it
     comparison = comparison_of(
-        candidate=[windowed("q1", "Ua")], baseline=[windowed("q1", "A")]
+        candidate=[windowed("q1", "Ue")], baseline=[windowed("q1", "E")]
     )
 
     assert ids(comparison.questions_unchanged_at(1, graded_unit="window")) == ["q1"]

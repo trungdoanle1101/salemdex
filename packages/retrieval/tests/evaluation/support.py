@@ -24,14 +24,14 @@ from salemdex_retrieval.filters import Everything
 STATEMENT = search("chunks").retrieve(scan("body", depth=10)).take()
 JUDGED_DEPTH = 10
 
-# One letter per returned chunk, best first: A answered, R related, U unrelated
+# One letter per returned chunk, best first: E evidence, R related, U unrelated
 type Grades = str
 
 # One letter per chunk of a window, in window order: the ranked chunk upper case and
-# its neighbours lower case, so "uAr" is an answered chunk between two neighbours
+# its neighbours lower case, so "uEr" is an evidence chunk between two neighbours
 type WindowGrades = str
 
-GRADE_OF_LETTER: dict[str, Grade] = {"A": "answered", "R": "related", "U": "unrelated"}
+GRADE_OF_LETTER: dict[str, Grade] = {"E": "evidence", "R": "related", "U": "unrelated"}
 
 
 def question_of(
@@ -65,7 +65,7 @@ def scored(
             ranked(
                 question_id,
                 grade=GRADE_OF_LETTER[letter],
-                key_points=(0,) if letter == "A" else (),
+                key_points=(0,) if letter == "E" else (),
                 rank=rank,
             )
             for rank, letter in enumerate(grades, start=1)
@@ -86,7 +86,7 @@ def windowed(
 ) -> ScoredQuestion:
     """Return a row whose passages, best first, have windows graded `windows`.
 
-    Answered chunks, neighbours included, supply key point 0.
+    Evidence chunks, neighbours included, supply key point 0.
     """
     return ScoredQuestion(
         question=question_of(question_id, key_point_count=key_point_count),
@@ -104,7 +104,7 @@ def window_of(question_id: str, window: WindowGrades, *, rank: int) -> RankedPas
         judged(
             question_id,
             grade=GRADE_OF_LETTER[letter.upper()],
-            key_points=(0,) if letter.upper() == "A" else (),
+            key_points=(0,) if letter.upper() == "E" else (),
         )
         for letter in window
     )

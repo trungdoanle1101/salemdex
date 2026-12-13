@@ -1,7 +1,7 @@
 """What a judge says about a chunk, and the protocol every judge follows.
 
 A judge reads one question and the chunks a run returned for it, and grades each chunk:
-does it answer the question, and which of the question's key points does it supply? A
+is it evidence for the answer, and which of the question's key points does it supply? A
 run records what was returned and a judgment what is relevant, kept apart (TREC's runs
 and qrels), so a slow or costly judge (an LLM) judges once, and every metric and
 comparison reads the same judgments.
@@ -19,9 +19,11 @@ from salemdex_retrieval.checks import check_positive_int, to_stripped_str
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.evaluation.questions import Question
 
-# How relevant a chunk is to a question. "related" is on topic without giving the answer:
-# only a judge that reads for meaning (an LLM) gives it; the quote judge never does.
-type Grade = Literal["unrelated", "related", "answered"]
+# How relevant a chunk is to a question. "evidence" supplies at least one key point, not
+# necessarily all: whether a question is complete is read across passages. "related" is
+# on topic without being evidence: only a judge that reads for meaning (an LLM) gives
+# it; the quote judge never does.
+type Grade = Literal["unrelated", "related", "evidence"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -37,8 +39,8 @@ class Judgment:
         grade: How relevant the chunk is to the question.
         key_points: The positions, in the question's `key_points`, of those the chunk
             supplies; several when one chunk holds several (a rule and its exception).
-            Only an "answered" judgment may name any, and an "answered" one may name
-            none: a judge reading for meaning can say a chunk answers without saying
+            Only an "evidence" judgment may name any, and an "evidence" one may name
+            none: a judge reading for meaning can say a chunk is evidence without saying
             which point it supplies.
         judge: The name of the judge that gave the grade, e.g. "quote"; stripped of
             whitespace at either end. Grades from two judges aren't comparable, so
@@ -48,7 +50,7 @@ class Judgment:
         Judgment(
             question_id="q-01",
             chunk_id=chunk.id,
-            grade="answered",
+            grade="evidence",
             key_points=(0, 1),
             judge="quote",
         )
@@ -67,7 +69,7 @@ class Judgment:
             TypeError: A key point isn't an `int` (a `bool` isn't one either), or the
                 question id or the judge isn't a `str`.
             ValueError: A key point is negative or named twice, a grade other than
-                "answered" names key points, or the question id or the judge is empty
+                "evidence" names key points, or the question id or the judge is empty
                 or only whitespace.
         """
         seen: set[int] = set()
@@ -82,9 +84,9 @@ class Judgment:
                 raise ValueError(f"duplicate key point: {key_point}")
             seen.add(key_point)
 
-        if self.grade != "answered" and self.key_points:
+        if self.grade != "evidence" and self.key_points:
             raise ValueError(
-                "only a judgment of grade 'answered' may contain key points"
+                "only a judgment of grade 'evidence' may contain key points"
             )
 
         # The dataclass is frozen; this is the one place its fields are set

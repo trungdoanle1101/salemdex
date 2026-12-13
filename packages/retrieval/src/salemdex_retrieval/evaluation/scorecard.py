@@ -9,8 +9,8 @@ judged together.
 
 Each grading metric reads the card one of two ways (`GradedUnit`): by each passage's
 whole window, what a reader is given, or by its ranked chunk alone, what the search
-ranked. The formulas are the same; only what answers at a rank changes. Without a
-window the two agree, since a passage's window is then its chunk alone.
+ranked. The formulas are the same; only what counts as evidence at a rank changes.
+Without a window the two agree, since a passage's window is then its chunk alone.
 """
 
 from __future__ import annotations
@@ -77,25 +77,26 @@ class RankedPassage:
             f"chunk {self.returned.chunk_id}: its window holds no judgment of it"
         )
 
-    def is_answered(self, *, graded_unit: GradedUnit) -> bool:
-        """Return whether the passage answers the question, graded by `graded_unit`.
+    def has_evidence(self, *, graded_unit: GradedUnit) -> bool:
+        """Return whether the passage holds evidence, graded by `graded_unit`.
 
-        A window answers when any of its chunks was graded "answered"; a ranked chunk
-        when it was.
+        A window holds evidence when any of its chunks was graded "evidence"; a ranked
+        chunk when it was. Evidence may supply one key point of several: whether a
+        question is complete is read across passages (`complete_rank`).
 
         Args:
             graded_unit: What is graded at each rank: `"window"`, the passage's whole
                 window, or `"chunk"`, only its ranked chunk.
 
         Returns:
-            Whether the unit graded holds a chunk graded "answered".
+            Whether the unit graded holds a chunk graded "evidence".
         """
         match graded_unit:
             case "chunk":
-                return self.judgment.grade == "answered"
+                return self.judgment.grade == "evidence"
             case "window":
                 return any(
-                    judgment.grade == "answered" for judgment in self.window_judgments
+                    judgment.grade == "evidence" for judgment in self.window_judgments
                 )
             case _:
                 assert_never(graded_unit)
@@ -105,7 +106,7 @@ class RankedPassage:
 
         A window supplies every key point its chunks' judgments name, so a rule in the
         ranked chunk and its exception beside it complete a question together. Only
-        "answered" judgments name key points, so every chunk can be read.
+        "evidence" judgments name key points, so every chunk can be read.
 
         Args:
             graded_unit: What is graded at each rank: `"window"`, the passage's whole
@@ -141,22 +142,22 @@ class ScoredQuestion:
     question: Question
     passages: tuple[RankedPassage, ...]
 
-    def first_answered_rank(self, *, graded_unit: GradedUnit) -> int | None:
-        """Return the rank of the first passage that answers, from 1.
+    def first_evidence_rank(self, *, graded_unit: GradedUnit) -> int | None:
+        """Return the rank of the first passage with evidence, from 1.
 
         Args:
             graded_unit: What is graded at each rank: `"window"`, the passage's whole
                 window, or `"chunk"`, only its ranked chunk.
 
         Returns:
-            The rank, or None if no passage answers.
+            The rank, or None if no passage holds evidence.
         """
         for rank, passage in enumerate(self.passages, start=1):
-            if passage.is_answered(graded_unit=graded_unit):
+            if passage.has_evidence(graded_unit=graded_unit):
                 return rank
         return None
 
-    def all_key_points_rank(self, *, graded_unit: GradedUnit) -> int | None:
+    def complete_rank(self, *, graded_unit: GradedUnit) -> int | None:
         """Return the rank at which the passages so far supply every key point.
 
         Read only from the key points each judgment names, so a judge that names none
@@ -172,7 +173,7 @@ class ScoredQuestion:
         seen_key_points: set[int] = set()
         all_key_points = set(range(len(self.question.key_points)))
         for rank, passage in enumerate(self.passages, start=1):
-            if not passage.is_answered(graded_unit=graded_unit):
+            if not passage.has_evidence(graded_unit=graded_unit):
                 continue
             seen_key_points.update(passage.key_points(graded_unit=graded_unit))
             if seen_key_points >= all_key_points:
@@ -180,8 +181,8 @@ class ScoredQuestion:
 
         return None
 
-    def is_answered_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
-        """Return whether a passage among the top `k` answers.
+    def is_hit_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
+        """Return whether a passage among the top `k` holds evidence: a hit.
 
         Args:
             k: The cut-off: how many of each question's top passages to read.
@@ -189,15 +190,15 @@ class ScoredQuestion:
                 window, or `"chunk"`, only its ranked chunk.
 
         Returns:
-            Whether the first answered rank is at most `k`.
+            Whether the first evidence rank is at most `k`.
         """
-        rank = self.first_answered_rank(graded_unit=graded_unit)
+        rank = self.first_evidence_rank(graded_unit=graded_unit)
         return rank is not None and rank <= k
 
-    def first_answered_rank_within(
+    def first_evidence_rank_within(
         self, k: int, *, graded_unit: GradedUnit
     ) -> int | None:
-        """Return the rank of the first passage that answers, if it's in the top `k`.
+        """Return the rank of the first passage with evidence, if it's in the top `k`.
 
         Args:
             k: The cut-off: how many of each question's top passages to read.
@@ -205,12 +206,12 @@ class ScoredQuestion:
                 window, or `"chunk"`, only its ranked chunk.
 
         Returns:
-            The rank, from 1, or None if no passage in the top `k` answers.
+            The rank, from 1, or None if no passage in the top `k` holds evidence.
         """
-        rank = self.first_answered_rank(graded_unit=graded_unit)
+        rank = self.first_evidence_rank(graded_unit=graded_unit)
         return rank if rank is not None and rank <= k else None
 
-    def has_all_key_points_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
+    def is_complete_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
         """Return whether the top `k` passages together supply every key point.
 
         Args:
@@ -219,9 +220,9 @@ class ScoredQuestion:
                 window, or `"chunk"`, only its ranked chunk.
 
         Returns:
-            Whether the all-key-points rank is at most `k`.
+            Whether the complete rank is at most `k`.
         """
-        rank = self.all_key_points_rank(graded_unit=graded_unit)
+        rank = self.complete_rank(graded_unit=graded_unit)
         return rank is not None and rank <= k
 
 
@@ -257,7 +258,10 @@ class Scorecard:
     judged_depth: int
 
     def hit_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
-        """Return the share of answerable questions answered within the top `k`.
+        """Return the share of answerable questions with evidence within the top `k`.
+
+        A hit needs evidence for one key point, not all of them: see
+        `complete_rate_at`.
 
         Args:
             k: The cut-off: how many of each question's top passages to read.
@@ -270,11 +274,11 @@ class Scorecard:
         """
         self._check_for_rank_metrics(k)
         return sum(
-            question.is_answered_within(k, graded_unit=graded_unit)
+            question.is_hit_within(k, graded_unit=graded_unit)
             for question in self.answerable_questions
         ) / len(self.answerable_questions)
 
-    def all_key_points_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
+    def complete_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
         """Return the share of answerable questions with every key point in the top `k`.
 
         Stricter than the hit rate: a question needing three key points counts only
@@ -287,21 +291,21 @@ class Scorecard:
 
         Raises:
             ValueError: `k` isn't a positive `int` or is past the judged depth, the card
-                has no answerable question, or a chunk graded "answered", in any
+                has no answerable question, or a chunk graded "evidence", in any
                 window, names no key points: its judge doesn't link them, so the rate
                 can't be read by either unit.
         """
         self._check_for_rank_metrics(k)
         self._check_key_points_named()
         return sum(
-            question.has_all_key_points_within(k, graded_unit=graded_unit)
+            question.is_complete_within(k, graded_unit=graded_unit)
             for question in self.answerable_questions
         ) / len(self.answerable_questions)
 
     def mean_reciprocal_rank_at(self, k: int, *, graded_unit: GradedUnit) -> float:
-        """Return the mean of 1 / the first answered rank, over answerable questions.
+        """Return the mean of 1 / the first evidence rank, over answerable questions.
 
-        A question with no passage answering in the top `k` counts 0.
+        A question with no evidence in the top `k` counts 0.
 
         Args:
             k: The cut-off: how many of each question's top passages to read.
@@ -315,7 +319,7 @@ class Scorecard:
         self._check_for_rank_metrics(k)
         score = 0.0
         for question in self.answerable_questions:
-            rank = question.first_answered_rank_within(k, graded_unit=graded_unit)
+            rank = question.first_evidence_rank_within(k, graded_unit=graded_unit)
             if rank is not None:
                 score += 1.0 / rank
 
@@ -342,7 +346,7 @@ class Scorecard:
         return tuple(
             question
             for question in self.answerable_questions
-            if not question.is_answered_within(k, graded_unit=graded_unit)
+            if not question.is_hit_within(k, graded_unit=graded_unit)
         )
 
     def mean_chunks_delivered_at(self, k: int) -> float:
@@ -378,13 +382,13 @@ class Scorecard:
             chunks_delivered += len(chunk_ids)
         return chunks_delivered / len(self.questions)
 
-    def first_answered_ranks_within(
+    def first_evidence_ranks_within(
         self, k: int, *, graded_unit: GradedUnit
     ) -> Mapping[str, int | None]:
-        """Return each answerable question's first answered rank in the top `k`, by id.
+        """Return each answerable question's first evidence rank in the top `k`, by id.
 
         Keyed by question id, so two cards' ranks pair up by question rather than by
-        position; None where no passage in the top `k` answers.
+        position; None where no passage in the top `k` holds evidence.
 
         Args:
             k: The cut-off: how many of each question's top passages to read.
@@ -397,7 +401,7 @@ class Scorecard:
         """
         self._check_for_rank_metrics(k)
         return {
-            row.question.id: row.first_answered_rank_within(k, graded_unit=graded_unit)
+            row.question.id: row.first_evidence_rank_within(k, graded_unit=graded_unit)
             for row in self.answerable_questions
         }
 
@@ -465,20 +469,20 @@ class Scorecard:
             )
 
     def _check_key_points_named(self) -> None:
-        """Check every answered chunk names its key points, on the whole card.
+        """Check every evidence chunk names its key points, on the whole card.
 
         The whole card, not the top `k`, and every window chunk, whatever unit is
         graded: whether a judge names key points is the judge's way, so the rate is
         readable at every `k` and by both units, or not at all.
 
         Raises:
-            ValueError: An answered chunk of an answerable question names none.
+            ValueError: An evidence chunk of an answerable question names none.
         """
         for row in self.answerable_questions:
             for passage in row.passages:
                 for judgment in passage.window_judgments:
-                    if judgment.grade == "answered" and not judgment.key_points:
+                    if judgment.grade == "evidence" and not judgment.key_points:
                         raise ValueError(
                             f"question {row.question.id!r}: judge {judgment.judge!r} "
-                            f"graded a chunk 'answered' without naming its key points"
+                            f"graded a chunk 'evidence' without naming its key points"
                         )

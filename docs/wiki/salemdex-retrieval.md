@@ -739,7 +739,7 @@ print(comparison.questions_worsened_at(5, graded_unit="chunk"))
 |---|---|
 | How often is an answer in the top 5? | `hit_rate_at(5, …)` |
 | How near the top is it? | `mean_reciprocal_rank_at(5, …)` |
-| Did we find *everything* the answer needs? | `all_key_points_rate_at(5, …)` |
+| Did we find *everything* the answer needs? | `complete_rate_at(5, …)` |
 | Which questions failed? | `questions_missed_at(5, …)` |
 | How did one kind of question do? | `card.for_tag("timing")` |
 | How much text does a reader get? | `mean_chunks_delivered_at(5)` |

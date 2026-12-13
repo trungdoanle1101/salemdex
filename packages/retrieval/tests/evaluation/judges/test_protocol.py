@@ -19,7 +19,7 @@ TEXTS_WITHOUT_TEXT = ["", "   ", "\n\t"]
 def judgment(
     *,
     question_id: str = "q-01",
-    grade: Grade = "answered",
+    grade: Grade = "evidence",
     key_points: tuple[int, ...] = (0,),
     judge: str = "quote",
 ) -> Judgment:
@@ -33,11 +33,11 @@ def judgment(
 
 
 def test_a_judgment_keeps_what_it_was_given() -> None:
-    judged = judgment(question_id="q-07", grade="answered", key_points=(0, 2))
+    judged = judgment(question_id="q-07", grade="evidence", key_points=(0, 2))
 
     assert judged.question_id == "q-07"
     assert judged.chunk_id == CHUNK_ID
-    assert judged.grade == "answered"
+    assert judged.grade == "evidence"
     assert judged.key_points == (0, 2)
     assert judged.judge == "quote"
 
@@ -49,15 +49,15 @@ def test_a_judgment_strips_its_question_id_and_judge() -> None:
     assert judged.judge == "quote"
 
 
-@pytest.mark.parametrize("grade", ["unrelated", "related", "answered"])
+@pytest.mark.parametrize("grade", ["unrelated", "related", "evidence"])
 def test_a_judgment_of_any_grade_may_name_no_key_points(grade: Grade) -> None:
-    # "answered" without key points: a judge that can't say which point it supplies
+    # "evidence" without key points: a judge that can't say which point it supplies
     assert judgment(grade=grade, key_points=()).key_points == ()
 
 
 @pytest.mark.parametrize("grade", ["unrelated", "related"])
-def test_only_an_answered_judgment_may_name_key_points(grade: Grade) -> None:
-    with pytest.raises(ValueError, match="only a judgment of grade 'answered'"):
+def test_only_an_evidence_judgment_may_name_key_points(grade: Grade) -> None:
+    with pytest.raises(ValueError, match="only a judgment of grade 'evidence'"):
         judgment(grade=grade, key_points=(0,))
 
 

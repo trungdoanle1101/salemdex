@@ -477,7 +477,7 @@ def test_the_assessment_holds_the_judges_grades_under_its_name() -> None:
     holds_quote = assessment.judgment_of("q-01", home)
     lacks_quote = assessment.judgment_of("q-01", writing)
     assert holds_quote is not None and lacks_quote is not None
-    assert (holds_quote.grade, holds_quote.key_points) == ("answered", (0,))
+    assert (holds_quote.grade, holds_quote.key_points) == ("evidence", (0,))
     assert (lacks_quote.grade, lacks_quote.key_points) == ("unrelated", ())
 
 
@@ -565,7 +565,7 @@ def test_judging_refuses_a_judge_that_doesnt_judge_each_chunk_given_once(
 
 def name_a_key_point_the_question_lacks(judged: list[Judgment]) -> list[Judgment]:
     return [
-        dataclasses.replace(judged[0], grade="answered", key_points=(0, 1)),
+        dataclasses.replace(judged[0], grade="evidence", key_points=(0, 1)),
         *judged[1:],
     ]
 
@@ -612,7 +612,7 @@ def test_scoring_keeps_each_questions_top_chunks_to_the_judged_depth() -> None:
 
     [row] = card.questions
     assert [chunk.returned.chunk_id for chunk in row.passages] == [writing, home]
-    assert row.first_answered_rank(graded_unit="chunk") == 2
+    assert row.first_evidence_rank(graded_unit="chunk") == 2
 
 
 def test_a_question_with_fewer_chunks_than_the_judged_depth_keeps_them_all() -> None:
@@ -723,7 +723,7 @@ def test_comparing_scores_both_runs_on_the_one_assessment() -> None:
     assert comparison.baseline == evaluator.score(baseline, assessment=assessment)
 
 
-def test_comparing_finds_a_question_the_candidate_answers_and_the_baseline_misses() -> (
+def test_comparing_finds_a_question_the_candidate_hits_and_the_baseline_misses() -> (
     None
 ):
     evaluator, [home, writing, answers] = evaluator_with_ids(
