@@ -685,29 +685,41 @@ goes on without it. Any other error stops the search.
 
 ## Measure quality
 
-Write questions with known answers, run two statements on them, and compare. Each answer is
-a **quote** copied from the source.
+Write questions with known answers in a file, run two statements on them, and compare.
+Each answer is a **quote** copied from the source.
+
+### Write the questions
+
+One question per line, in a JSON Lines file:
+
+```jsonl
+{"id": "q1", "question": "how long should the dough rest", "document": "bread", "key_points": ["rest for two hours"], "tags": ["timing"]}
+{"id": "q2", "question": "how warm should the oven be", "document": "bread", "key_points": ["220°C", ["a hot oven", "very hot"]]}
+{"id": "q3", "question": "how do I make sushi", "key_points": [], "note": "no recipe covers it"}
+```
+
+| Key | |
+|---|---|
+| `id`, `question` | required |
+| `key_points` | required: everything the answer needs. Each is a quote, or a list of quotes any one of which will do. `[]` when the documents can't answer it |
+| `document` | the document the quotes come from, by the name you give it below; required when there are key points |
+| `tags` | optional: kinds of question, for per-tag scores |
+| `note` | optional: for people; never read |
+
+Any other key is an error, so a misspelt one can't slip by. Errors name the file and the
+line. A quote must be the document's own words, as a chunk's text holds them.
+
+### Run and score
 
 ```python
 from salemdex_retrieval.evaluation.evaluator import Evaluator
+from salemdex_retrieval.evaluation.files import load_questions
 from salemdex_retrieval.evaluation.judges.quote import QuoteJudge
-from salemdex_retrieval.evaluation.questions import KeyPoint, Question, Quote
 
-questions = [
-    Question(
-        id="q1",
-        text="how long should the dough rest",
-        tags=("timing",),
-        key_points=(
-            KeyPoint(
-                quotes=(
-                    Quote(text="rest for two hours", where=RecipeChunks.recipe_id.eq(bread)),
-                )
-            ),
-        ),
-    ),
-    Question(id="q2", text="how do I make sushi", tags=(), key_points=()),  # no answer
-]
+questions = load_questions(
+    "data/questions.jsonl",
+    documents={"bread": RecipeChunks.recipe_id.eq(bread)},  # each name → its chunks
+)
 
 engine = Engine(
     validity=AlwaysValid(),
@@ -735,17 +747,27 @@ comparison = evaluator.compare(reranked_run, baseline=dense_run, assessment=asse
 print(comparison.questions_worsened_at(5, graded_unit="chunk"))
 ```
 
+The `documents` names are yours: a file name, a title, anything people know a document by.
+Map them to ids when you load, so the file survives a document being uploaded again. To
+build questions in code instead, e.g. in tests, use `Question`, `KeyPoint` and `Quote`
+from `evaluation.questions`.
+
 | Ask | Use |
 |---|---|
-| How often is an answer in the top 5? | `hit_rate_at(5, …)` |
+| How often is some evidence in the top 5? | `hit_rate_at(5, …)` |
 | How near the top is it? | `mean_reciprocal_rank_at(5, …)` |
 | Did we find *everything* the answer needs? | `complete_rate_at(5, …)` |
-| Which questions failed? | `questions_missed_at(5, …)` |
+| Which questions found no evidence? | `questions_missed_at(5, …)` |
 | How did one kind of question do? | `card.for_tag("timing")` |
 | How much text does a reader get? | `mean_chunks_delivered_at(5)` |
 
 - **Key points** are everything a full answer says: it needs all of them. **Quotes** are
   different places that say the same key point: any one will do.
+- **Evidence, hits and complete:** a chunk is *evidence* when it holds a quote of some key
+  point. A question is a *hit* when its top k hold evidence for at least one key point, and
+  *complete* when they hold evidence for every one. A hit can be partial: it may find the
+  rule but miss its exception. Read `complete_rate_at` when questions have several key
+  points.
 - **`graded_unit`** is `"chunk"` to grade the chunk that was ranked, or `"window"` to include
   the chunks around it.
 - **No key points means no answer exists.** These questions don't count in the scores.

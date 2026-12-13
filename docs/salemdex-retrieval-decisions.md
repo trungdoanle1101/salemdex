@@ -2845,9 +2845,17 @@ Built in `evaluation/questions.py`, tested in `tests/evaluation/test_questions.p
   new outline; an article label doesn't. So evaluation needs no reference keys.
 - **`where` instead of a document id:** for this server, `KbChunks.document_id.eq(…)`.
   Salemdex then knows nothing of documents, and any schema works.
-- **Types only.** A file format would need filters written as JSON, a design of its own;
-  the app's loader builds the objects (mapping its file names to document ids). A format
-  comes when a second app needs one.
+- **A file format, with documents by name** (`evaluation/files.py`, `load_questions`;
+  replaced "types only" on 2026-12-13). People write questions, not code, and every app
+  would otherwise write the same loader. Filters stay out of the file: a question names
+  its document as people know it, and the caller maps each name to a filter
+  (`documents={"handbook": Chunks.document_id.eq(…)}`), so the file survives a document
+  being uploaded again and needs no filter syntax. One JSON object per line; a key point
+  is a quote or a list of alternatives, so the common case (one quote) is one string.
+  Unknown keys are refused, so a misspelt key fails rather than vanishing; `note` is
+  reserved for people and never loaded, which keeps the "No location" rule below: a note
+  never reaches a `Question`, a run or a log. Every error names the file and the line.
+  The types stay for questions built in code.
 - **No location.** A label such as "Article 1, clause 2: …" is cheap to write but goes
   stale, can't be checked, and often paraphrases the document, so it's restricted text. A
   miss is explained instead by the ids of the chunks its quotes occur in;

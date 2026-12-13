@@ -17,8 +17,8 @@ the evaluation toolkit.
 
 Everything below waits for this: without a score, there's no telling whether a change helps.
 
-- [ ] **A baseline:** score today's search on the real question set (kept under `data/`). The
-  app needs a loader for it first.
+- [ ] **A baseline:** score today's search on the real question set (kept under `data/`,
+  in the format `load_questions` reads). The app maps the file's document names to ids.
 - [ ] **Knowing when to say nothing:** compare the top scores of questions that have an answer
   with those that don't.
 - [ ] **Which step lost the answer:** metrics for what each scan found and what the rerank

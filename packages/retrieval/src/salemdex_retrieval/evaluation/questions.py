@@ -11,8 +11,8 @@ and a new outline, where a section label doesn't. Each quote says where it may s
 filter over the chunks' fields, so the app decides what a document is, and one question
 may draw on several documents.
 
-These are types, not a file format: the app's loader builds them from its own files.
-They hold no location or other description of where an answer sits, since that would be
+Build them in code, or load them from a file with `files.load_questions`, which also
+maps the file's document names to filters. They hold no location or other description of where an answer sits, since that would be
 document text; a miss is explained by the ids of the chunks holding its quotes.
 """
 
