@@ -64,6 +64,7 @@ def test_an_answer_is_written_from_the_passages_the_asker_may_read(
     answer = service.answer(reader, QUESTION)
 
     assert answer.text == "Mỗi năm được 12 ngày phép [1]."
+    assert not answer.was_cut_off
     assert [passage.document.title for passage in answer.passages] == [
         "Quy chế nhân sự"
     ]
@@ -89,6 +90,7 @@ def test_when_nothing_readable_is_found_the_answer_says_so_without_the_model(
 
     assert answer.text == NOTHING_FOUND
     assert answer.passages == ()
+    assert not answer.was_cut_off
     assert llm.calls == []
 
 
@@ -111,6 +113,26 @@ def test_an_answer_is_written_from_at_most_the_configured_number_of_passages(
     [call] = llm.calls
     assert "[2] " in call.messages[0].text
     assert "[3] " not in call.messages[0].text
+
+
+def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_off(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))
+    service, _ = answer_with_fake_model(
+        search_service,
+        replies=[LlmResponse(text="Mỗi năm được 12 ngày", reached_output_limit=True)],
+    )
+
+    answer = service.answer(reader, QUESTION)
+
+    assert answer.text == "Mỗi năm được 12 ngày"
+    assert answer.was_cut_off
+    assert len(answer.passages) == 1
 
 
 @pytest.mark.parametrize(

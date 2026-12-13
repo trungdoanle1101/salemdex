@@ -15,3 +15,4 @@ class Answer:
 
     text: str
     passages: tuple[Passage, ...]
+    was_cut_off: bool

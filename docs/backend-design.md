@@ -654,6 +654,43 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
   OpenAI-compatible server such as Ollama) writes the answer from the numbered passages,
   citing them as [1]. Nothing found → a fixed answer, no model call. The model failing or
   replying with nothing → 503 `answer_unavailable`, its error type logged, never its message.
+- **A reply cut off at the output limit is kept,** marked `Answer.was_cut_off` (`/answer`
+  returns it; the chat adds a note under the answer, before the sources). Why not a 503: the
+  same question hits the same limit again, so "try later" would be wrong, and the cut-off
+  text usually holds the main point with its citations. Why a note: a regulation's exception
+  often comes last, so a cut-off answer can read as a complete rule. A cut-off reply with no
+  text at all (the limit hit while the model was still reasoning) is still a 503.
+- **The chat model's server must give it room** (Ollama, `gemma4` 8B, tried 2026-12-13).
+  Everything shares the model's context window: the system prompt, `KB_ANSWER_PASSAGES`
+  passages of up to `KB_CHUNK_WORDS` words, the model's reasoning and the answer. Five
+  450-word passages make a prompt of about 2,900 tokens, and a reasoning model then spends
+  about 1,000 to 1,500 tokens before and on its answer.
+  - Ollama loads a model with a 4096-token context unless told otherwise, whatever the
+    model supports, and its OpenAI-compatible endpoint ignores a size sent with the
+    request. At 4096 the answer was cut off; at 16384 it finished. Set it on the Ollama
+    side, either for every model, in a systemd drop-in (`sudo systemctl edit ollama`, then
+    restart):
+
+    ```ini
+    [Service]
+    Environment="OLLAMA_CONTEXT_LENGTH=16384"
+    ```
+
+    or for one model, as a variant named in `KB_CHAT_MODEL`:
+
+    ```bash
+    printf 'FROM gemma4:latest\nPARAMETER num_ctx 16384\n' > Modelfile
+    ollama create gemma4-16k -f Modelfile
+    ```
+
+    `curl -s localhost:11434/api/ps` shows the `context_length` a loaded model runs with.
+    A larger window takes more GPU memory, which the reranker shares when both run on one
+    machine.
+  - A reasoning model's reasoning counts against `KB_CHAT_MAX_OUTPUT_TOKENS`: at the
+    default 1024 the answer was cut off or empty. Use about 6000, and
+    `KB_CHAT_TIMEOUT_SECONDS=300`, since an answer with reasoning took close to a minute.
+  - Nothing checks any of this at startup yet: `KB_CHAT_CONTEXT_SIZE` (later) would let
+    the answer step check that the prompt fits.
 - **Open WebUI:** a front-end key (`act_for_users`) as its OpenAI API key, and
   `ENABLE_FORWARD_USER_INFO_HEADERS=true` with `KB_ACT_FOR_HEADERS=["x-openwebui-user-email"]`,
   so each answer draws only on what its user may read. Every Open WebUI user needs a KB user

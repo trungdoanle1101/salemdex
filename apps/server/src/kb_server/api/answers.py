@@ -18,12 +18,14 @@ class AnswerOut(BaseModel):
     # cites passages as [1], [2]…: their positions in `passages`, from 1
     answer: str
     passages: list[PassageOut]
+    was_cut_off: bool
 
     @classmethod
     def from_answer(cls, answer: Answer) -> "AnswerOut":
         return AnswerOut(
             answer=answer.text,
             passages=SearchOut.from_passages(list(answer.passages)).passages,
+            was_cut_off=answer.was_cut_off,
         )
 
 

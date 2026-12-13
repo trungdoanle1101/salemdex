@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
+from kb_server.api.openai import CUT_OFF_NOTE
 from kb_server.app import create_app
 from kb_server.domain.collections import Collection
 from kb_server.domain.documents import Document
@@ -19,6 +20,7 @@ from kb_server.storage.repositories.collections import CollectionRepository
 from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.wiring import Services
 from salemdex_retrieval.errors import LlmError
+from salemdex_retrieval.llms import LlmResponse
 from tests.support import QUESTION, answer_with_fake_model, bearer, sign_in
 
 OPEN_WEBUI_HEADER = "x-openwebui-user-email"
@@ -128,6 +130,7 @@ def test_answer_returns_the_answer_and_the_passages_it_cites(
     assert response.status_code == 200
     body = response.json()
     assert body["answer"] == REPLY
+    assert body["was_cut_off"] is False
     [passage] = body["passages"]
     assert passage["document"]["id"] == str(shared.id)
     assert passage["headings"] == ["Điều 12. Nghỉ phép năm"]
@@ -205,6 +208,36 @@ def test_a_chat_answers_the_last_user_message_with_its_sources(
     assert choice["message"]["role"] == "assistant"
     assert choice["message"]["content"] == (
         f"{REPLY}\n\n**Nguồn**\n\n1. Quy chế nhân sự › Điều 12. Nghỉ phép năm"
+    )
+
+
+def test_a_chat_cut_off_at_the_output_limit_says_so_before_its_sources(
+    open_webui_services: Services,
+    search_service: SearchService,
+    open_webui_headers: dict[str, str],
+    shared: Document,
+) -> None:
+    answer_service, _ = answer_with_fake_model(
+        search_service,
+        replies=[LlmResponse(text="Mỗi năm được 12", reached_output_limit=True)],
+    )
+    app = create_app(
+        open_webui_services,
+        search_service=search_service,
+        answer_service=answer_service,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/openai/v1/chat/completions",
+            json=chat(QUESTION),
+            headers=open_webui_headers,
+        )
+
+    assert response.status_code == 200
+    [choice] = response.json()["choices"]
+    assert choice["message"]["content"] == (
+        f"Mỗi năm được 12\n\n{CUT_OFF_NOTE}\n\n"
+        "**Nguồn**\n\n1. Quy chế nhân sự › Điều 12. Nghỉ phép năm"
     )
 
 

@@ -18,9 +18,21 @@ NOTHING_FOUND = (
     "câu hỏi này."
 )
 
+# Search ranks by shared words, so the passages can include sections whose names
+# overlap the one asked about but which cover something else; the headings line tells
+# them apart, and the model is told to read it before using a passage
 SYSTEM_PROMPT = """\
 Bạn là trợ lý trả lời câu hỏi về các văn bản quy định nội bộ.
 - Chỉ trả lời dựa trên các đoạn trích được cung cấp, không dùng kiến thức bên ngoài.
+- Dòng đầu của mỗi đoạn trích là nguồn của nó: tên văn bản, rồi chương, mục, điều \
+chứa đoạn đó. Hãy đọc nguồn trước khi dùng một đoạn trích.
+- Các mục có tên gần giống nhau có thể nói về những việc khác nhau, ví dụ "Quản lý \
+tài khoản" và "Quản lý tài khoản đặc quyền". Chỉ trả lời theo mục có tên khớp nhất \
+với điều câu hỏi hỏi tới; không dùng các đoạn thuộc mục khác, dù có chung nhiều từ \
+với câu hỏi.
+- Nếu có đoạn trích thuộc một mục có tên gần giống nhưng khác, chỉ thêm một câu ở \
+cuối nêu tên mục đó và gợi ý người hỏi hỏi riêng nếu họ muốn hỏi về mục đó.
+- Nêu rõ câu trả lời lấy từ điều, mục nào.
 - Ghi nguồn sau mỗi ý bằng số của đoạn trích trong ngoặc vuông, ví dụ [1] hoặc [2][3].
 - Nếu các đoạn trích không trả lời được câu hỏi, hãy nói rõ là tài liệu không có \
 thông tin này, đừng suy đoán.
@@ -79,14 +91,16 @@ class AnswerService:
         """
         passages = self._search.search(principal, question, limit=self._passage_count)
         if not passages:
-            return Answer(text=NOTHING_FOUND, passages=())
+            return Answer(text=NOTHING_FOUND, passages=(), was_cut_off=False)
 
-        text = self._write_answer(question, passages)
+        answer = self._write_answer(question, passages)
         logger.info("answered from %d passages", len(passages))
-        return Answer(text=text, passages=tuple(passages))
+        return answer
 
-    def _write_answer(self, question: str, passages: Sequence[Passage]) -> str:
-        """Return the model's answer to `question` from `passages`.
+    def _write_answer(self, question: str, passages: Sequence[Passage]) -> Answer:
+        """Return the answer the model writes to `question` from `passages`.
+
+        A reply the model stopped at its output limit is kept, marked `was_cut_off`.
 
         Raises:
             AnswerUnavailable: The model failed, or replied with nothing.
@@ -108,7 +122,17 @@ class AnswerService:
         text = response.text.strip()
         if not text:
             raise AnswerUnavailable("the answering model replied with nothing")
-        return text
+        if response.reached_output_limit:
+            logger.warning(
+                "answer cut off at the output limit (%d tokens, %d passages)",
+                self._max_output_tokens,
+                len(passages),
+            )
+        return Answer(
+            text=text,
+            passages=tuple(passages),
+            was_cut_off=response.reached_output_limit,
+        )
 
 
 def source_line(passage: Passage) -> str:

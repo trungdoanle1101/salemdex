@@ -27,6 +27,13 @@ router = APIRouter(prefix="/openai/v1", tags=["openai"])
 # The one model offered: every collection the asker may read
 MODEL_ID = "knowledge-base"
 
+# Shown under an answer the model stopped at its output limit. A regulation's
+# exception often comes last, so a cut-off answer can read as a complete rule
+CUT_OFF_NOTE = (
+    "_Câu trả lời bị cắt vì quá dài nên có thể thiếu nội dung; hãy xem các nguồn "
+    "bên dưới hoặc hỏi cụ thể hơn._"
+)
+
 
 class ChatMessageIn(BaseModel):
     # Front ends send more than these (names, tool calls, files): ignored
@@ -74,7 +81,7 @@ def create_chat_completion(
     # Answered before any response starts, so a failure is an ordinary error
     # response rather than a broken stream
     answer = answer_service.answer(principal, question)
-    content = _with_sources(answer)
+    content = _as_markdown(answer)
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     if body.stream:
@@ -134,15 +141,22 @@ def _text_of(content: str | list[dict[str, object]] | None) -> str:
     return "\n".join(str(text) for text in texts)
 
 
-def _with_sources(answer: Answer) -> str:
-    """Return the answer's text followed by its numbered sources, in Markdown."""
-    if not answer.passages:
-        return answer.text
-    sources = "\n".join(
-        f"{number}. {source_line(passage)}"
-        for number, passage in enumerate(answer.passages, start=1)
-    )
-    return f"{answer.text}\n\n**Nguồn**\n\n{sources}"
+def _as_markdown(answer: Answer) -> str:
+    """Return the answer as a chat front end shows it, in Markdown.
+
+    Its text, then `CUT_OFF_NOTE` when the model stopped at its output limit, then
+    its numbered sources.
+    """
+    parts = [answer.text]
+    if answer.was_cut_off:
+        parts.append(CUT_OFF_NOTE)
+    if answer.passages:
+        sources = "\n".join(
+            f"{number}. {source_line(passage)}"
+            for number, passage in enumerate(answer.passages, start=1)
+        )
+        parts.append(f"**Nguồn**\n\n{sources}")
+    return "\n\n".join(parts)
 
 
 def _stream(content: str, *, completion_id: str, created: int) -> Iterator[str]:
