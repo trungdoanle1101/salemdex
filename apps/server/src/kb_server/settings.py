@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     reranker_max_length: Positive = 1024
     reranker_device: Device = "auto"
     reranker_batch_size: Positive = 32
-    rerank_depth: Positive = 10
+    rerank_depth: Positive = 30
 
     search_max_limit: Positive = 5
 
