@@ -118,4 +118,5 @@ def _to_passage(passage: FoundPassage, *, titles: Mapping[uuid.UUID, str]) -> Pa
             title=titles[chunk[KbChunks.document_id]],
             version=chunk[KbChunks.document_version],
         ),
+        position=chunk[KbChunks.position],
     )

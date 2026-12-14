@@ -31,3 +31,4 @@ class Passage:
     text: str
     headings: tuple[str, ...]
     document: DocumentSearched
+    position: int

@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     # bge-reranker-v2-m3's own 8192: each pair costs time in proportion to its length
     reranker_max_length: Positive = 1024
     reranker_device: Device = "auto"
-    reranker_batch_size: Positive = 32
+    reranker_batch_size: Positive = 8
     rerank_depth: Positive = 30
 
     search_max_limit: Positive = 5
@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     chat_url: str | None = None
     chat_model: str | None = None
     # the whole generation waits on one read: a local model can take a minute
-    chat_timeout_seconds: Annotated[float, Field(gt=0)] = 120.0
+    chat_timeout_seconds: Annotated[float, Field(gt=0)] = 300.0
     chat_max_output_tokens: Positive = 1024
     # the passages each answer is written from (at most KB_SEARCH_MAX_LIMIT)
     answer_passages: Positive = 5

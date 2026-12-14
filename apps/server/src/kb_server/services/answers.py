@@ -1,4 +1,5 @@
 import logging
+import uuid
 from collections.abc import Sequence
 
 from kb_server.domain.answers import Answer
@@ -82,7 +83,8 @@ class AnswerService:
             question: What they ask.
 
         Returns:
-            The answer and the passages it cites by number; when search finds
+            The answer and the passages it cites by number, in reading order (see
+            `_in_reading_order`), so `[n]` is the n-th of them; when search finds
             nothing, a fixed answer saying so, with no passages, and no model call.
 
         Raises:
@@ -93,7 +95,7 @@ class AnswerService:
         if not passages:
             return Answer(text=NOTHING_FOUND, passages=(), was_cut_off=False)
 
-        answer = self._write_answer(question, passages)
+        answer = self._write_answer(question, _in_reading_order(passages))
         logger.info("answered from %d passages", len(passages))
         return answer
 
@@ -142,6 +144,22 @@ def source_line(passage: Passage) -> str:
         "Quy chế nhân sự › Chương II › Điều 12. Nghỉ phép năm"
     """
     return " › ".join((passage.document.title, *passage.headings))
+
+
+def _in_reading_order(passages: Sequence[Passage]) -> list[Passage]:
+    """Return `passages` as a document reads: each document's passages by position.
+
+    Documents come in the order of their best passage, since `passages` come best
+    first and a model reads the start of its context best.
+    """
+    # Validity serves one version of each document, so its id names one sequence
+    document_ranks: dict[uuid.UUID, int] = {}
+    for passage in passages:
+        document_ranks.setdefault(passage.document.id, len(document_ranks))
+    return sorted(
+        passages,
+        key=lambda passage: (document_ranks[passage.document.id], passage.position),
+    )
 
 
 def _prompt(question: str, passages: Sequence[Passage]) -> str:

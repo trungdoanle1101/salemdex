@@ -168,11 +168,12 @@ def answering_chunk(
     group_ids: tuple[uuid.UUID, ...],
     headings: tuple[str, ...],
     outline_numbers: tuple[str, ...] = (),
+    position: int = 0,
+    text: str = f"Người lao động có 12 ngày {QUESTION}.",
 ) -> Chunk:
-    """A chunk of `document` at `version` holding QUESTION's words."""
-    text = f"Người lao động có 12 ngày {QUESTION}."
+    """A chunk of `document` at `version`, by default the first, holding QUESTION's words."""
     return Chunk(
-        id=uuid.uuid5(document.id, f"{version}:0"),
+        id=uuid.uuid5(document.id, f"{version}:{position}"),
         text=text,
         embedded_text=text,
         field_values=[
@@ -180,7 +181,7 @@ def answering_chunk(
             KbChunks.collection_id.value(document.collection_id),
             KbChunks.document_id.value(document.id),
             KbChunks.document_version.value(version),
-            KbChunks.position.value(0),
+            KbChunks.position.value(position),
             KbChunks.headings.value(headings),
             KbChunks.outline_numbers.value(outline_numbers),
         ],

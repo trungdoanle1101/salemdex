@@ -15,9 +15,11 @@ from kb_server.services.auth import AuthService
 from kb_server.services.search import SearchService
 from kb_server.storage.repositories.collections import CollectionRepository
 from kb_server.storage.repositories.groups import GroupRepository
+from salemdex_retrieval import Chunk
 from salemdex_retrieval.errors import LlmError
+from salemdex_retrieval.index import InMemoryIndex
 from salemdex_retrieval.llms import LlmResponse
-from tests.support import QUESTION, answer_with_fake_model, sign_in
+from tests.support import QUESTION, answer_with_fake_model, answering_chunk, sign_in
 
 
 @pytest.fixture
@@ -115,6 +117,44 @@ def test_an_answer_is_written_from_at_most_the_configured_number_of_passages(
     assert "[3] " not in call.messages[0].text
 
 
+def test_passages_are_given_in_reading_order_and_numbered_as_the_sources_list_them(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    first = publish(hr_docs, group_ids=(hr.id,), title="Quy chế A")
+    second = publish(hr_docs, group_ids=(hr.id,), title="Quy chế B")
+    # The fake reranker scores the share of the question's six words a text holds,
+    # so these rank b4, a3, b2, a1; the published chunks at position 0 hold none
+    question = "hồ sơ lưu trữ dữ liệu"
+    search_index.put(
+        [
+            _chunk(
+                second, group=hr, position=4, text="Khoản b4: hồ sơ lưu trữ dữ liệu"
+            ),
+            _chunk(first, group=hr, position=3, text="Khoản a3: hồ sơ lưu trữ dữ"),
+            _chunk(second, group=hr, position=2, text="Khoản b2: hồ sơ lưu trữ"),
+            _chunk(first, group=hr, position=1, text="Khoản a1: hồ sơ lưu"),
+        ]
+    )
+    service, llm = answer_with_fake_model(
+        search_service, replies=["…"], passage_count=4
+    )
+
+    answer = service.answer(reader, question)
+
+    # B holds the best passage, so it comes first; each document reads by position
+    reading_order = ["Khoản b2", "Khoản b4", "Khoản a1", "Khoản a3"]
+    assert [passage.text[:8] for passage in answer.passages] == reading_order
+    [call] = llm.calls
+    prompt = call.messages[0].text
+    for number, passage in enumerate(answer.passages, start=1):
+        assert f"[{number}] {passage.document.title}\n{passage.text}\n" in prompt
+
+
 def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_off(
     search_service: SearchService,
     publish: Callable[..., Document],
@@ -157,3 +197,15 @@ def test_a_model_that_gives_no_usable_reply_makes_the_answer_unavailable(
 
     with pytest.raises(AnswerUnavailable):
         service.answer(reader, QUESTION)
+
+
+def _chunk(document: Document, *, group: Group, position: int, text: str) -> Chunk:
+    """A chunk of `document`'s served version, readable by `group`."""
+    return answering_chunk(
+        document,
+        version=1,
+        group_ids=(group.id,),
+        headings=(),
+        position=position,
+        text=text,
+    )

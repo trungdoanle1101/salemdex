@@ -39,6 +39,7 @@ class PassageOut(BaseModel):
     text: str
     headings: list[str]
     document: PassageDocumentOut
+    position: int
 
 
 class SearchOut(BaseModel):
@@ -56,6 +57,7 @@ class SearchOut(BaseModel):
                         title=passage.document.title,
                         version=passage.document.version,
                     ),
+                    position=passage.position,
                 )
                 for passage in passages
             ]
