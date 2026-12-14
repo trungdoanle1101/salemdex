@@ -33,7 +33,7 @@ Compare each with the baseline. Keep it only if it wins.
 |---|---|
 | Fewer or more candidates for the reranker | record how long each step takes. Pick the smallest depth where quality stops improving |
 | Hybrid search | add a sparse vector to `KbChunks`, which means a new collection. Deferred until re-indexing is practical |
-| Windows: `limit=3` with one chunk each side, against `limit=9` alone | nothing. A window that stops at the article needs a section field, so a new collection |
+| Windows: `limit=3` with one chunk each side, against `limit=9` alone | nothing. A window that stops at the article needs a section field, so a new collection ([Reading a whole section](#reading-a-whole-section)) |
 | Rewrites (HyDE, multi-query) | write the prompts in Vietnamese, and decide where they live |
 | Fan-out | decide how to score it: `run_statement` only takes a plain prepared statement |
 | A SPLADE model | run its real-model test on `naver/splade-v3`. A bge-m3 adapter only if this shows it wins |
@@ -64,6 +64,61 @@ What a production system has and we don't, most important first.
 5. **Nothing is cached.** Common questions are embedded and rewritten again every time.
 
 ## Designed, not built
+
+Each design below is held to the same test of its calling side. Existing code keeps working
+unchanged. New behaviour costs at most one argument or one result field, in words the
+engine already uses. The default is the safe choice. An idea with no shape that passes stays
+in the app.
+
+### Reading a whole section
+
+**Problem:** a window reads a fixed number of neighbours, but a named article is wanted
+whole. The server works around it: the named-article read refuses a result reaching its
+depth (`NAMED_ARTICLE_DEPTH`), and the answer sorts passages back into reading order.
+
+```python
+named_articles = (
+    search(CHUNKS)
+    .retrieve(scan(OUTLINE_REFERENCE, depth=10))      # any chunk of the article will do
+    .take(window=Window(
+        partition_by=(KbChunks.document_id, KbChunks.document_version, KbChunks.section),
+        order_by=KbChunks.position,
+        chunks_each_side="all",                       # new: the whole partition
+    ))
+)
+
+for stretch in result.stretches:                       # one whole article each, in reading order
+    ...
+```
+
+- **To remember:** one value, `"all"`.
+- **The app supplies:** a field naming each chunk's section. Which outline level fills it is
+  the app's choice, and needs a new collection.
+- **What it removes:** the depth refusal and the sorting on this path. The lookup needs one
+  match per article, not every match.
+- **Risk:** a section can be long (an article of about 2,900 words), so it wants a word
+  budget (gap 4).
+
+### Keeping the question's exact terms
+
+**Problem:** a split or a rewording that drops "TLS 1.3" or "Điều 9" searches for a
+different question.
+
+```python
+split = LlmQueryRewriter(llm=chat, system_prompt=SPLIT, max_output_tokens=300, max_queries=4)
+# unchanged: a reply losing a term the question names exactly is refused, and the search
+# runs on the question as asked, as for any failed rewrite
+result.decomposition_failure      # "lost_terms", beside "late", "refused", "error"
+
+LlmQueryRewriter(..., keep_terms=None)        # opt out
+LlmQueryRewriter(..., keep_terms=my_terms)    # or the app's own: question -> terms
+```
+
+- **To remember:** one failure code. The argument only to opt out or replace the check.
+- **The built-in terms:** tokens with a digit (versions, article numbers) or several capitals
+  (acronyms), which is close to language-neutral.
+- **One rule for every rewriter:** each term appears in at least one of the texts written, so
+  it covers splits, rewordings and HyDE alike.
 
 ### When a reranker fails
 
@@ -193,14 +248,57 @@ A later package, above the engine. First the pieces, then the two designs they s
 | LLM providers | the LLM protocol, in `salemdex_retrieval/llms/` with adapters behind extras, like the embedders: OpenAI-compatible HTTP for local servers (built), Anthropic for Claude (later) | the model per role, and which roles may use a remote one |
 | The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output ([Loops](#loops)) | the budgets |
 | Corrective retrieval (CRAG) | grade → rewrite → retry, or abstain | the grading prompt, thresholds |
-| Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from | — |
-| Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router | the categories and their statements |
+| Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from. Its caller: [Answer routes](#answer-routes) | the judge, a local model |
+| Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router. Its caller: [Answer routes](#answer-routes) | the categories and their statements |
+| A time budget per answer | quoting the best passages when the writer runs out of time | the seconds |
 | Conversation | condensing a follow-up question with the history | how many turns |
 | Tools for an agent | tools over prepared statements, run with the user's filter: search, expand, get by field, a document's outline; handles (`p2`) instead of ids | which tools, the field names |
 | Browsing structure | an outline as a tree over a path field on chunks; opening a node | the levels (Chương, Điều) |
 | Extraction at ingestion | an LLM step filling a declared schema from a document, checked by the schema | the schema (issuer, number, effective date) |
 | Workflow patterns | prompt chaining, routing, parallel calls, orchestrator-workers, evaluator-optimizer, as small composable pieces | the workflows |
 | Evaluating agents | supported claims, correct citations, abstention, rounds, latency | the labelled cases |
+
+### Answer routes
+
+**Problem:** the server's answer is two hard-coded routes, a named article first, then the
+ranked search. A third ("tóm tắt Điều 3", summarise Điều 3) would be another `if`, and how a
+route answers (quote the source, or have the model write) is buried in the code.
+
+```python
+answerer = Answerer(
+    routes=[
+        Route(named_articles, name="article_summary", reply="write", when=asks_for_summary),
+        Route(named_articles, name="article",         reply="quote"),
+        Route(ranked,         name="search",          reply="write", limit=5),
+    ],
+    writer=AnswerWriter(
+        llm=chat, system_prompt=SYSTEM_PROMPT, max_output_tokens=1024,
+        check=CitedClaims(judge=local_judge),         # optional
+    ),
+    nothing_found="Tài liệu không có thông tin về nội dung này.",
+    seconds=90,                                       # optional
+)
+answer = answerer.answer(question, where=access)
+answer.route                 # "article": safe to log
+answer.reply                 # "quote" or "write"; "quote" too when the writer ran out of time
+answer.passages              # in the order the [n] citations number them
+answer.unsupported_claims    # sentences their cited passage doesn't back; () when all do
+```
+
+- **One rule:** routes are tried in order, and the first whose statement finds anything
+  answers. No classifier: a lookup decides by itself, since a question naming no article
+  finds nothing.
+- **To remember:** an ordered list, and `Route`'s four options: `name`, `reply`, `when`,
+  `limit`. The check and the budget are one argument each.
+- **Quoting** returns the source's text with citations and calls no model. A named article
+  then reads the same whatever the question's wording, and the model can't misquote it.
+- **An unsupported claim keeps the answer and marks it**, as `was_cut_off` does in the server.
+  The check helps only with a judge measured on the labelled set first.
+- **The budget covers only the writer** until the reranker can be stopped (gap 3).
+- **The app supplies:** `asks_for_summary` (the Vietnamese verbs), the prompt and the
+  wording of the "nothing found" answer.
+- **Where to start:** prototype it in the server when a third route arrives. With two, its
+  `if` is simpler.
 
 ### Loops
 
@@ -278,6 +376,13 @@ After the baseline:
   model), and a hash of the chunk's text, since a re-chunked chunk can keep its id.
 - Wording variants (`variant_of` on `Question`), per-question scope (`scope: Filter`),
   timing per question.
+- Questions tagged by how an answer goes wrong, each expecting the answer to abstain:
+  - *specificity:* asks about "TLS 1.3" where the source says only "encrypted";
+  - *relation:* asks "is it mandatory?" where the source says only "is supported";
+  - *completeness:* asks for every item where only fragments are found.
+
+  Rule-based guards for these are word lists, so they stay in the app if ever built. Measure
+  how often each happens first. Checking claims is the general answer.
 - Confidence: paired tests in `Comparison`, bootstrap intervals in `Scorecard`.
 - People's judgments as a judge (`HumanJudge`, from a file); misses counted by stage
   (facts, retrieval, rerank).
