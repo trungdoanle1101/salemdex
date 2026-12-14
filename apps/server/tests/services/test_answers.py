@@ -155,6 +155,68 @@ def test_passages_are_given_in_reading_order_and_numbered_as_the_sources_list_th
         assert f"[{number}] {passage.document.title}\n{passage.text}\n" in prompt
 
 
+# A question naming Điều 2 whose other words match another article better: the
+# fake reranker, scoring shared words, ranks that article first
+NAMED_ARTICLE_QUESTION = "Điều 2 quy định quản lý kiến trúc có nội dung gì?"
+OTHER_ARTICLE_TEXT = "Điều 22 quy định quản lý kiến trúc có nội dung"
+
+
+def test_a_question_naming_an_article_is_answered_from_all_of_it_whatever_ranks_first(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _chunk(
+                document, group=hr, position=2, text="Khoản b: thuật ngữ", article=2
+            ),
+            _chunk(
+                document, group=hr, position=1, text="Khoản a: định nghĩa", article=2
+            ),
+            _chunk(document, group=hr, position=5, text=OTHER_ARTICLE_TEXT, article=22),
+        ]
+    )
+    service, llm = answer_with_fake_model(search_service, replies=["…"])
+
+    answer = service.answer(reader, NAMED_ARTICLE_QUESTION)
+
+    assert [passage.text for passage in answer.passages] == [
+        "Khoản a: định nghĩa",
+        "Khoản b: thuật ngữ",
+    ]
+    [call] = llm.calls
+    assert OTHER_ARTICLE_TEXT not in call.messages[0].text
+
+
+def test_an_article_named_in_several_documents_is_answered_from_the_best_passages(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    first = publish(hr_docs, group_ids=(hr.id,), title="Quy chế A")
+    second = publish(hr_docs, group_ids=(hr.id,), title="Quy chế B")
+    search_index.put(
+        [
+            _chunk(first, group=hr, position=1, text="Khoản a: định nghĩa", article=2),
+            _chunk(second, group=hr, position=1, text="Khoản b: thuật ngữ", article=2),
+            _chunk(first, group=hr, position=5, text=OTHER_ARTICLE_TEXT, article=22),
+        ]
+    )
+    service, _ = answer_with_fake_model(search_service, replies=["…"])
+
+    answer = service.answer(reader, NAMED_ARTICLE_QUESTION)
+
+    assert OTHER_ARTICLE_TEXT in [passage.text for passage in answer.passages]
+
+
 def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_off(
     search_service: SearchService,
     publish: Callable[..., Document],
@@ -199,13 +261,21 @@ def test_a_model_that_gives_no_usable_reply_makes_the_answer_unavailable(
         service.answer(reader, QUESTION)
 
 
-def _chunk(document: Document, *, group: Group, position: int, text: str) -> Chunk:
-    """A chunk of `document`'s served version, readable by `group`."""
+def _chunk(
+    document: Document,
+    *,
+    group: Group,
+    position: int,
+    text: str,
+    article: int | None = None,
+) -> Chunk:
+    """A chunk of `document`'s served version, readable by `group`, in `article` if given."""
     return answering_chunk(
         document,
         version=1,
         group_ids=(group.id,),
         headings=(),
+        outline_numbers=() if article is None else (f"dieu:{article}",),
         position=position,
         text=text,
     )

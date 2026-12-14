@@ -65,8 +65,8 @@ class AnswerService:
         Args:
             search: Finds the passages, showing each asker only what they may read.
             llm: Writes the answer from them.
-            passage_count: How many passages each answer is written from
-                (`KB_ANSWER_PASSAGES`).
+            passage_count: How many passages an answer not from a named article is
+                written from (`KB_ANSWER_PASSAGES`).
             max_output_tokens: The longest answer, in the model's tokens
                 (`KB_CHAT_MAX_OUTPUT_TOKENS`).
         """
@@ -78,19 +78,32 @@ class AnswerService:
     def answer(self, principal: Principal, question: str) -> Answer:
         """Return an answer to `question` from the passages `principal` may read.
 
+        A question naming an article that one document holds is answered from the
+        whole article, and nothing is ranked: the reranker barely reads a number, so
+        it could drop the very article asked for. Any other question is answered from
+        the best `passage_count` passages search finds. An article named in several
+        documents falls back to them too, since nothing yet tells which document is
+        meant.
+
         Args:
             principal: Who asks; the answer draws only on documents they may read.
             question: What they ask.
 
         Returns:
             The answer and the passages it cites by number, in reading order (see
-            `_in_reading_order`), so `[n]` is the n-th of them; when search finds
-            nothing, a fixed answer saying so, with no passages, and no model call.
+            `_in_reading_order`), so `[n]` is the n-th of them; when nothing is
+            found, a fixed answer saying so, with no passages, and no model call.
 
         Raises:
             InvalidRequest: The search refuses the request.
             AnswerUnavailable: The model gave no usable reply.
         """
+        articles = self._search.read_named_articles(principal, question)
+        if _from_one_document(articles):
+            answer = self._write_answer(question, _in_reading_order(articles))
+            logger.info("answered from a named article: %d chunks", len(articles))
+            return answer
+
         passages = self._search.search(principal, question, limit=self._passage_count)
         if not passages:
             return Answer(text=NOTHING_FOUND, passages=(), was_cut_off=False)
@@ -144,6 +157,14 @@ def source_line(passage: Passage) -> str:
         "Quy chế nhân sự › Chương II › Điều 12. Nghỉ phép năm"
     """
     return " › ".join((passage.document.title, *passage.headings))
+
+
+def _from_one_document(articles: Sequence[Passage]) -> bool:
+    """Return whether there are `articles`, and all come from one document."""
+    if not articles:
+        return False
+    document_id = articles[0].document.id
+    return all(article.document.id == document_id for article in articles)
 
 
 def _in_reading_order(passages: Sequence[Passage]) -> list[Passage]:

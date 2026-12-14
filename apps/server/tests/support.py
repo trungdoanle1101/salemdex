@@ -15,8 +15,11 @@ from kb_server.search.references import find_outline_reference
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
+    NAMED_ARTICLE_DEPTH,
     OUTLINE_REFERENCE,
+    SearchStatements,
     dense_then_rerank,
+    named_articles,
 )
 from kb_server.services.answers import AnswerService
 from kb_server.services.auth import AuthService
@@ -25,7 +28,7 @@ from kb_server.storage.files import FileStore
 from kb_server.storage.models import StoredFileRow, UserRow
 from salemdex_retrieval import Chunk, Engine
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
-from salemdex_retrieval.engine import PreparedStatement, Validity
+from salemdex_retrieval.engine import Validity
 from salemdex_retrieval.index import Index, InMemoryIndex
 from salemdex_retrieval.llms.fake import FakeLlm, ScriptedReply
 from salemdex_retrieval.rerankers.fake import FakeReranker
@@ -50,14 +53,17 @@ def search_index() -> InMemoryIndex:
     )
 
 
-def prepare_search(index: Index, *, validity: Validity) -> PreparedStatement:
-    """Return the API's statement prepared on `index`, with the fake models."""
+def prepare_search_statements(index: Index, *, validity: Validity) -> SearchStatements:
+    """Return the API's statements prepared on `index`, with the fake models."""
     engine = Engine(
         validity=validity,
         indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
-    return engine.prepare(dense_then_rerank(depth=10))
+    return SearchStatements(
+        ranked=engine.prepare(dense_then_rerank(depth=10)),
+        named_articles=engine.prepare(named_articles(depth=NAMED_ARTICLE_DEPTH)),
+    )
 
 
 def answer_with_fake_model(

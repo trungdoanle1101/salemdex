@@ -47,7 +47,7 @@ from tests.support import (
     FakeClock,
     add_stored_file,
     answering_chunk,
-    prepare_search,
+    prepare_search_statements,
 )
 from tests.support import (
     search_index as empty_search_index,
@@ -281,7 +281,7 @@ def search_service(services: Services, search_index: InMemoryIndex) -> SearchSer
     """The search service, on the in-memory index with the fake models."""
     return build_search_service(
         services,
-        prepared_statement=prepare_search(
+        search_statements=prepare_search_statements(
             search_index, validity=ServedVersionsOnly(services.session_factory)
         ),
     )

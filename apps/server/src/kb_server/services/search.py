@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -8,12 +8,12 @@ from kb_server.domain.chunks import Guarded, KbChunks
 from kb_server.domain.credentials import Principal
 from kb_server.domain.errors import InvalidRequest
 from kb_server.domain.search import DocumentSearched, Passage
+from kb_server.search.statements import NAMED_ARTICLE_DEPTH, SearchStatements
 from kb_server.services.access import read_access
 from kb_server.storage.repositories.documents import DocumentRepository
 from kb_server.storage.repositories.users import UserRepository
 from salemdex_retrieval import Everything, or_
 from salemdex_retrieval.engine import Passage as FoundPassage
-from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.filters import Filter
 
 
@@ -30,7 +30,7 @@ class SearchService:
         *,
         max_limit: int,
         session_factory: sessionmaker[Session],
-        prepared_statement: PreparedStatement,
+        search_statements: SearchStatements,
     ) -> None:
         """Build the service.
 
@@ -38,13 +38,13 @@ class SearchService:
             max_limit: The most passages one search may ask for (`KB_SEARCH_MAX_LIMIT`).
             session_factory: Opens the short transactions for the asker's groups and
                 the titles.
-            prepared_statement: The statement every search runs, given the question,
-                the limit and the asker's access filter; it checks validity at
-                every gate.
+            search_statements: The statements searches run, given the question, the
+                limit and the asker's access filter; they check validity at every
+                gate.
         """
         self._max_limit = max_limit
         self._session_factory = session_factory
-        self._prepared_statement = prepared_statement
+        self._search_statements = search_statements
 
     def search(
         self, principal: Principal, question: str, *, limit: int | None = None
@@ -69,18 +69,35 @@ class SearchService:
             raise InvalidRequest(f"limit can be at most {self._max_limit}")
 
         access_filter = self._read_access_filter(principal)
-        search_result = self._prepared_statement.execute(
+        search_result = self._search_statements.ranked.execute(
             question, limit=limit, where=access_filter
         )
-        titles = self._read_titles(
-            {_document_id(passage) for passage in search_result.passages}
+        return self._to_passages(search_result.passages)
+
+    def read_named_articles(self, principal: Principal, question: str) -> list[Passage]:
+        """Return every chunk of the articles `question` names, as passages, unranked.
+
+        The articles come from every document `principal` may read: "Điều 2" names
+        the Điều 2 of each. Nothing is ranked, so the reranker, which barely reads a
+        number, can't drop the article the question asks for.
+
+        Args:
+            principal: Who asks; they see only documents they may read.
+            question: The question as asked, read for article numbers ("Điều 15").
+
+        Returns:
+            The articles' chunks, in no useful order. Empty when the question names no
+            article, none is visible, or the chunks reach `NAMED_ARTICLE_DEPTH`: the
+            read may then have cut an article short, and part of an article must not
+            pass for the whole.
+        """
+        access_filter = self._read_access_filter(principal)
+        search_result = self._search_statements.named_articles.execute(
+            question, limit=None, where=access_filter
         )
-        # A document deleted or deactivated since the last gate has no title: dropped
-        return [
-            _to_passage(passage, titles=titles)
-            for passage in search_result.passages
-            if _document_id(passage) in titles
-        ]
+        if len(search_result.passages) >= NAMED_ARTICLE_DEPTH:
+            return []
+        return self._to_passages(search_result.passages)
 
     def _read_access_filter(self, principal: Principal) -> Filter:
         """Return the filter of what `principal` may see, read in a short transaction."""
@@ -93,6 +110,18 @@ class SearchService:
             Guarded.access_group_ids.any_of(access.group_ids),
             Guarded.collection_id.in_(access.managed_collection_ids),
         )
+
+    def _to_passages(self, found: Sequence[FoundPassage]) -> list[Passage]:
+        """Return `found` as search shows them, with their documents' titles, in order."""
+        if not found:
+            return []
+        titles = self._read_titles({_document_id(passage) for passage in found})
+        # A document deleted or deactivated since the last gate has no title: dropped
+        return [
+            _to_passage(passage, titles=titles)
+            for passage in found
+            if _document_id(passage) in titles
+        ]
 
     def _read_titles(
         self, document_ids: AbstractSet[uuid.UUID]

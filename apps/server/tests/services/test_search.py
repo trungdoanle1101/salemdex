@@ -13,6 +13,7 @@ from kb_server.domain.documents import Document
 from kb_server.domain.errors import InvalidRequest
 from kb_server.domain.groups import Group
 from kb_server.domain.users import User, UserRole
+from kb_server.search.statements import NAMED_ARTICLE_DEPTH
 from kb_server.services.auth import AuthService
 from kb_server.services.search import SearchService
 from kb_server.storage.models import DocumentRow
@@ -20,9 +21,15 @@ from kb_server.storage.repositories.collections import CollectionRepository
 from kb_server.storage.repositories.documents import DocumentRepository
 from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.wiring import Services
+from salemdex_retrieval import Chunk
 from salemdex_retrieval.engine import AlwaysValid
 from salemdex_retrieval.index.in_memory import InMemoryIndex
-from tests.support import QUESTION, prepare_search, sign_in
+from tests.support import (
+    QUESTION,
+    answering_chunk,
+    prepare_search_statements,
+    sign_in,
+)
 
 # people and places
 
@@ -332,9 +339,104 @@ def test_a_passage_whose_document_stops_being_served_after_the_last_gate_is_drop
     search_service = SearchService(
         max_limit=services.settings.search_max_limit,
         session_factory=services.session_factory,
-        prepared_statement=prepare_search(search_index, validity=AlwaysValid()),
+        search_statements=prepare_search_statements(
+            search_index, validity=AlwaysValid()
+        ),
     )
 
     passages = search_service.search(admin, QUESTION)
 
     assert [passage.document.id for passage in passages] == [kept.id]
+
+
+# reading the articles a question names
+
+
+def test_the_articles_a_question_names_are_read_whole_from_every_readable_document(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    first = publish(hr_docs, group_ids=(hr.id,))
+    second = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(first, group=hr, article=2, position=1),
+            _article_chunk(first, group=hr, article=2, position=2),
+            _article_chunk(first, group=hr, article=3, position=3),
+            _article_chunk(second, group=hr, article=2, position=1),
+        ]
+    )
+
+    passages = search_service.read_named_articles(hr_reader, "Điều 2 có nội dung gì")
+
+    assert {(passage.document.id, passage.position) for passage in passages} == {
+        (first.id, 1),
+        (first.id, 2),
+        (second.id, 1),
+    }
+
+
+def test_a_question_naming_no_article_reads_nothing(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put([_article_chunk(document, group=hr, article=2, position=1)])
+
+    assert search_service.read_named_articles(hr_reader, "điều kiện nghỉ phép") == []
+
+
+def test_an_article_in_a_document_the_asker_may_not_read_is_not_read(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    it: Group,
+    it_docs: Collection,
+) -> None:
+    hidden = publish(it_docs, group_ids=(it.id,))
+    search_index.put([_article_chunk(hidden, group=it, article=2, position=1)])
+
+    assert search_service.read_named_articles(hr_reader, "Điều 2") == []
+
+
+def test_articles_reaching_the_read_depth_are_not_read_since_one_may_be_cut_short(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=position)
+            for position in range(1, NAMED_ARTICLE_DEPTH + 1)
+        ]
+    )
+
+    assert search_service.read_named_articles(hr_reader, "Điều 2") == []
+
+
+def _article_chunk(
+    document: Document, *, group: Group, article: int, position: int
+) -> Chunk:
+    """A chunk of `article` in `document`'s served version, readable by `group`."""
+    return answering_chunk(
+        document,
+        version=1,
+        group_ids=(group.id,),
+        headings=(f"Điều {article}.",),
+        outline_numbers=(f"dieu:{article}",),
+        position=position,
+        text=f"Khoản {position} của Điều {article}.",
+    )

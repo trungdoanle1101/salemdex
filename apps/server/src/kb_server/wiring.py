@@ -21,8 +21,11 @@ from kb_server.search.references import find_outline_reference
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
+    NAMED_ARTICLE_DEPTH,
     OUTLINE_REFERENCE,
+    SearchStatements,
     dense_then_rerank,
+    named_articles,
 )
 from kb_server.search.validity import ServedVersionsOnly
 from kb_server.services.answers import AnswerService
@@ -44,7 +47,6 @@ from kb_server.storage.repositories.jobs import JobRepository
 from kb_server.storage.repositories.users import UserRepository
 from salemdex_retrieval import Engine as SalemdexEngine
 from salemdex_retrieval.embedders import DenseEmbedder
-from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.errors import ModelLoadError, SchemaMismatchError
 from salemdex_retrieval.filters import FilterParser
 from salemdex_retrieval.index import Index
@@ -153,14 +155,14 @@ def build_file_store(settings: Settings) -> FileStore:
 
 
 def build_search_service(
-    services: Services, *, prepared_statement: PreparedStatement
+    services: Services, *, search_statements: SearchStatements
 ) -> SearchService:
     """Return the search service the API holds for its whole life.
 
     Args:
         services: What every process builds; its settings and session factory are
             used.
-        prepared_statement: The statement every search runs, prepared by
+        search_statements: The statements searches run, prepared by
             `open_search_tools` with the models.
 
     Returns:
@@ -169,7 +171,7 @@ def build_search_service(
     return SearchService(
         max_limit=services.settings.search_max_limit,
         session_factory=services.session_factory,
-        prepared_statement=prepared_statement,
+        search_statements=search_statements,
     )
 
 
@@ -279,11 +281,11 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
 @contextmanager
 def open_search_tools(
     services: Services,
-) -> Generator[PreparedStatement, None, None]:
-    """Yield the API's prepared statement, closing the Qdrant client however it stops.
+) -> Generator[SearchStatements, None, None]:
+    """Yield the API's prepared statements, closing the Qdrant client however it stops.
 
     Built in this order: the embedder, the index of `KbChunks`, the reranker, then the
-    engine registering them with the validity check, which prepares the statement.
+    engine registering them with the validity check, which prepares the statements.
     The dense scan returns `KB_RERANK_DEPTH` candidates, all of which the reranker reads.
 
     A statement the engine refuses raises `StatementError`, not `ToolSetupError`: the
@@ -294,7 +296,8 @@ def open_search_tools(
             the validity check) are used.
 
     Yields:
-        The prepared statement: dense retrieval, then reranking.
+        The prepared statements: the ranked search (dense retrieval and the lookup,
+        then reranking) and the read of named articles (the lookup alone).
 
     Raises:
         ToolSetupError: A setting is missing or wrong, a model can't be loaded, or
@@ -318,7 +321,12 @@ def open_search_tools(
             rerankers={CROSS_ENCODER: _build_reranker(settings)},
         )
         with engine:
-            yield engine.prepare(dense_then_rerank(depth=settings.rerank_depth))
+            yield SearchStatements(
+                ranked=engine.prepare(dense_then_rerank(depth=settings.rerank_depth)),
+                named_articles=engine.prepare(
+                    named_articles(depth=NAMED_ARTICLE_DEPTH)
+                ),
+            )
     finally:
         qdrant_client.close()
 

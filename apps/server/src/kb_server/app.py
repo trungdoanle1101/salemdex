@@ -17,6 +17,7 @@ from kb_server.api import (
     users,
 )
 from kb_server.api.errors import register_error_handlers
+from kb_server.search.statements import SearchStatements
 from kb_server.services.answers import AnswerService
 from kb_server.services.search import SearchService
 from kb_server.settings import Settings
@@ -30,7 +31,6 @@ from kb_server.wiring import (
     open_chat_llm,
     open_search_tools,
 )
-from salemdex_retrieval.engine import PreparedStatement
 from salemdex_retrieval.llms import Llm
 
 API_V1 = "/api/v1"
@@ -57,11 +57,11 @@ def create_app(
         built = build_services(Settings())
         try:
             with (
-                _open_search_tools_or_log(built) as prepared_statement,
+                _open_search_tools_or_log(built) as search_statements,
                 _open_chat_llm_or_log(built) as llm,
             ):
                 built_search = build_search_service(
-                    built, prepared_statement=prepared_statement
+                    built, search_statements=search_statements
                 )
                 app.state.services = built
                 app.state.search_service = built_search
@@ -96,19 +96,22 @@ def create_app(
 @contextmanager
 def _open_search_tools_or_log(
     services: Services,
-) -> Generator[PreparedStatement, None, None]:
-    """Yield `open_search_tools`, logging the statement it prepared, or in one line why
-    it can't be built.
+) -> Generator[SearchStatements, None, None]:
+    """Yield `open_search_tools`, logging the statements it prepared, or in one line why
+    they can't be built.
 
     Raises:
         ToolSetupError: The search tools can't be built; uvicorn then stops.
     """
     try:
-        with open_search_tools(services) as prepared_statement:
-            # Written as its steps: names, depths and field names only, never document
-            # text, so the log says exactly how this server searches
-            logger.info("search runs %s", prepared_statement.statement)
-            yield prepared_statement
+        with open_search_tools(services) as statements:
+            # Each written as its steps: names, depths and field names only, never
+            # document text, so the log says exactly how this server searches
+            logger.info("search runs %s", statements.ranked.statement)
+            logger.info(
+                "named articles are read by %s", statements.named_articles.statement
+            )
+            yield statements
     except ToolSetupError as error:
         # Uvicorn prints the traceback after this; the line says what to fix
         logger.error("The API can't start: %s", error)
