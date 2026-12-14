@@ -9,8 +9,12 @@ class Answer:
 
     Attributes:
         text: The answer, citing passages by their number in `passages`, from 1.
-        passages: The passages the answer was written from, in the order they were
-            numbered; empty when search found none, and `text` then says so.
+        passages: The passages `text` cites, in the order they were numbered: only
+            those, not every passage the model was given. Empty when the answer
+            cites none (a decline, as a rule), or when search found none and `text`
+            says so.
+        was_cut_off: Whether the model stopped at its output limit, so `text` may
+            end early.
     """
 
     text: str

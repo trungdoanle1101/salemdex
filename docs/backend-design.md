@@ -654,6 +654,13 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
   OpenAI-compatible server such as Ollama) writes the answer from the numbered passages,
   citing them as [1]. Nothing found → a fixed answer, no model call. The model failing or
   replying with nothing → 503 `answer_unavailable`, its error type logged, never its message.
+- **The sources are the passages the answer cites, nothing else.** The service keeps only
+  the passages the reply cites as `[n]`, renumbered in the order they're first cited, and
+  drops a number that names no passage. A decline cites nothing, so it lists no sources.
+  Why: a listed source reads as evidence. Five sources under "the document doesn't say"
+  make the answer look better supported than it is. The prompt tells the model to cite
+  only what it uses and not to write its own list. The one risk: an answer the model
+  forgot to cite also lists none. The log counts passages given and cited.
 - **A reply cut off at the output limit is kept,** marked `Answer.was_cut_off` (`/answer`
   returns it; the chat adds a note under the answer, before the sources). Why not a 503: the
   same question hits the same limit again, so "try later" would be wrong, and the cut-off
@@ -699,8 +706,7 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
   search. It stores every chat, and so the quoted passages, in its own database.
 - Gaps of the first version: no relevance threshold (production gap 1: the model is told
   to say when the passages don't answer, nothing measures it); earlier turns are ignored;
-  the answer isn't streamed token by token; sources are listed even when the model says
-  the passages don't answer.
+  the answer isn't streamed token by token.
 
 ## 12. CLI (`kb-cli`, later)
 

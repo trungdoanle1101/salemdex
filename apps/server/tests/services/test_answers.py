@@ -106,7 +106,7 @@ def test_an_answer_is_written_from_at_most_the_configured_number_of_passages(
     for number in range(3):
         publish(hr_docs, group_ids=(hr.id,), title=f"Quy chế {number}")
     service, llm = answer_with_fake_model(
-        search_service, replies=["…"], passage_count=2
+        search_service, replies=["… [1][2]"], passage_count=2
     )
 
     answer = service.answer(reader, QUESTION)
@@ -141,7 +141,7 @@ def test_passages_are_given_in_reading_order_and_numbered_as_the_sources_list_th
         ]
     )
     service, llm = answer_with_fake_model(
-        search_service, replies=["…"], passage_count=4
+        search_service, replies=["… [1][2][3][4]"], passage_count=4
     )
 
     answer = service.answer(reader, question)
@@ -181,7 +181,7 @@ def test_a_question_naming_an_article_is_answered_from_all_of_it_whatever_ranks_
             _chunk(document, group=hr, position=5, text=OTHER_ARTICLE_TEXT, article=22),
         ]
     )
-    service, llm = answer_with_fake_model(search_service, replies=["…"])
+    service, llm = answer_with_fake_model(search_service, replies=["… [1][2]"])
 
     answer = service.answer(reader, NAMED_ARTICLE_QUESTION)
 
@@ -210,11 +210,69 @@ def test_an_article_named_in_several_documents_is_answered_from_the_best_passage
             _chunk(first, group=hr, position=5, text=OTHER_ARTICLE_TEXT, article=22),
         ]
     )
-    service, _ = answer_with_fake_model(search_service, replies=["…"])
+    service, llm = answer_with_fake_model(search_service, replies=["…"])
 
-    answer = service.answer(reader, NAMED_ARTICLE_QUESTION)
+    service.answer(reader, NAMED_ARTICLE_QUESTION)
 
-    assert OTHER_ARTICLE_TEXT in [passage.text for passage in answer.passages]
+    [call] = llm.calls
+    assert OTHER_ARTICLE_TEXT in call.messages[0].text
+
+
+def test_an_answer_lists_only_the_passages_it_cites_renumbered_as_it_first_cites_them(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    for number in range(3):
+        publish(hr_docs, group_ids=(hr.id,), title=f"Quy chế {number}")
+    service, llm = answer_with_fake_model(
+        search_service, replies=["B [3], A [1][3]."], passage_count=3
+    )
+
+    answer = service.answer(reader, QUESTION)
+
+    assert answer.text == "B [1], A [2][1]."
+    prompt = llm.calls[0].messages[0].text
+    third, first = answer.passages
+    assert f"[3] {third.document.title}\n" in prompt
+    assert f"[1] {first.document.title}\n" in prompt
+
+
+def test_an_answer_citing_nothing_lists_no_sources(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))
+    decline = "Tài liệu không có thông tin về nội dung này."
+    service, _ = answer_with_fake_model(search_service, replies=[decline])
+
+    answer = service.answer(reader, QUESTION)
+
+    assert answer.text == decline
+    assert answer.passages == ()
+
+
+def test_a_citation_naming_no_passage_is_removed_with_the_space_before_it(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))
+    service, _ = answer_with_fake_model(
+        search_service, replies=["Mười hai ngày [1] [2], [0] không hơn [7]."]
+    )
+
+    answer = service.answer(reader, QUESTION)
+
+    assert answer.text == "Mười hai ngày [1], không hơn."
+    assert len(answer.passages) == 1
 
 
 def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_off(
@@ -227,12 +285,14 @@ def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_
     publish(hr_docs, group_ids=(hr.id,))
     service, _ = answer_with_fake_model(
         search_service,
-        replies=[LlmResponse(text="Mỗi năm được 12 ngày", reached_output_limit=True)],
+        replies=[
+            LlmResponse(text="Mỗi năm được 12 ngày [1], trừ", reached_output_limit=True)
+        ],
     )
 
     answer = service.answer(reader, QUESTION)
 
-    assert answer.text == "Mỗi năm được 12 ngày"
+    assert answer.text == "Mỗi năm được 12 ngày [1], trừ"
     assert answer.was_cut_off
     assert len(answer.passages) == 1
 

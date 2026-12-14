@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from collections.abc import Sequence
 
@@ -34,7 +35,10 @@ với câu hỏi.
 - Nếu có đoạn trích thuộc một mục có tên gần giống nhưng khác, chỉ thêm một câu ở \
 cuối nêu tên mục đó và gợi ý người hỏi hỏi riêng nếu họ muốn hỏi về mục đó.
 - Nêu rõ câu trả lời lấy từ điều, mục nào.
-- Ghi nguồn sau mỗi ý bằng số của đoạn trích trong ngoặc vuông, ví dụ [1] hoặc [2][3].
+- Ghi nguồn sau mỗi ý bằng số của đoạn trích trong ngoặc vuông, ví dụ [1] hoặc [2][3]. \
+Chỉ ghi số của những đoạn trích bạn thực sự dùng.
+- Không tự liệt kê danh sách nguồn ở cuối câu trả lời: hệ thống tự thêm danh sách \
+các đoạn trích bạn đã ghi số.
 - Nếu các đoạn trích không trả lời được câu hỏi, hãy nói rõ là tài liệu không có \
 thông tin này, đừng suy đoán.
 - Trả lời ngắn gọn, bằng ngôn ngữ của câu hỏi."""
@@ -42,6 +46,10 @@ thông tin này, đừng suy đoán.
 # Predictable wording for facts from regulations, with a little room so a small model
 # doesn't loop
 TEMPERATURE = 0.2
+
+# A citation as the prompt asks for it: one passage's number in square brackets ("[2]"),
+# with the spaces before it, so a citation removed takes them along
+_CITATION = re.compile(r"(?P<space>[ \t]*)\[(?P<number>\d+)\]")
 
 
 class AnswerService:
@@ -90,9 +98,11 @@ class AnswerService:
             question: What they ask.
 
         Returns:
-            The answer and the passages it cites by number, in reading order (see
-            `_in_reading_order`), so `[n]` is the n-th of them; when nothing is
-            found, a fixed answer saying so, with no passages, and no model call.
+            The answer and only the passages it cites, so a source is listed only
+            when the answer uses it, and an answer citing nothing (a decline, as a
+            rule) lists none. Its citations are renumbered in the order they first
+            appear, so `[n]` is the n-th of the passages. When nothing is found, a
+            fixed answer saying so, with no passages, and no model call.
 
         Raises:
             InvalidRequest: The search refuses the request.
@@ -101,7 +111,11 @@ class AnswerService:
         articles = self._search.read_named_articles(principal, question)
         if _from_one_document(articles):
             answer = self._write_answer(question, _in_reading_order(articles))
-            logger.info("answered from a named article: %d chunks", len(articles))
+            logger.info(
+                "answered from a named article: %d chunks, %d cited",
+                len(articles),
+                len(answer.passages),
+            )
             return answer
 
         passages = self._search.search(principal, question, limit=self._passage_count)
@@ -109,13 +123,17 @@ class AnswerService:
             return Answer(text=NOTHING_FOUND, passages=(), was_cut_off=False)
 
         answer = self._write_answer(question, _in_reading_order(passages))
-        logger.info("answered from %d passages", len(passages))
+        logger.info(
+            "answered from %d passages, %d cited", len(passages), len(answer.passages)
+        )
         return answer
 
     def _write_answer(self, question: str, passages: Sequence[Passage]) -> Answer:
         """Return the answer the model writes to `question` from `passages`.
 
-        A reply the model stopped at its output limit is kept, marked `was_cut_off`.
+        Only the passages the reply cites are kept, with its citations renumbered to
+        match (see `_keep_cited`). A reply the model stopped at its output limit is
+        kept, marked `was_cut_off`.
 
         Raises:
             AnswerUnavailable: The model failed, or replied with nothing.
@@ -143,9 +161,10 @@ class AnswerService:
                 self._max_output_tokens,
                 len(passages),
             )
+        text, cited = _keep_cited(text, passages)
         return Answer(
             text=text,
-            passages=tuple(passages),
+            passages=tuple(cited),
             was_cut_off=response.reached_output_limit,
         )
 
@@ -190,3 +209,30 @@ def _prompt(question: str, passages: Sequence[Passage]) -> str:
         for number, passage in enumerate(passages, start=1)
     )
     return f"Các đoạn trích:\n\n{excerpts}\n\nCâu hỏi: {question}"
+
+
+def _keep_cited(text: str, passages: Sequence[Passage]) -> tuple[str, list[Passage]]:
+    """Return `text` citing only the passages it cites, renumbered, and those passages.
+
+    `text` cites `passages` as `[n]`, numbered from 1 as the prompt gave them. The
+    passages come back in the order the text first cites them, and each citation is
+    renumbered to its passage's place among them, so a reader sees no gaps. A number
+    naming no passage points at nothing, so it's removed, with the spaces before it.
+
+    Example:
+        >>> _keep_cited("A [3], B [5][3] [9].", [p1, p2, p3, p4, p5])
+        ("A [1], B [2][1].", [p3, p5])
+    """
+    cited: list[Passage] = []
+    new_numbers: dict[int, int] = {}
+
+    def renumber(citation: re.Match[str]) -> str:
+        number = int(citation["number"])
+        if not 1 <= number <= len(passages):
+            return ""
+        if number not in new_numbers:
+            cited.append(passages[number - 1])
+            new_numbers[number] = len(cited)
+        return f"{citation['space']}[{new_numbers[number]}]"
+
+    return _CITATION.sub(renumber, text), cited

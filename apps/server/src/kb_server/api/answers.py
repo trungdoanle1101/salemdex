@@ -15,7 +15,8 @@ class AnswerIn(BaseModel):
 
 
 class AnswerOut(BaseModel):
-    # cites passages as [1], [2]…: their positions in `passages`, from 1
+    # cites passages as [1], [2]…: their positions in `passages`, from 1; `passages`
+    # holds only the ones it cites
     answer: str
     passages: list[PassageOut]
     was_cut_off: bool

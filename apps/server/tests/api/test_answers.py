@@ -219,7 +219,7 @@ def test_a_chat_cut_off_at_the_output_limit_says_so_before_its_sources(
 ) -> None:
     answer_service, _ = answer_with_fake_model(
         search_service,
-        replies=[LlmResponse(text="Mỗi năm được 12", reached_output_limit=True)],
+        replies=[LlmResponse(text="Mỗi năm được 12 [1]", reached_output_limit=True)],
     )
     app = create_app(
         open_webui_services,
@@ -236,9 +236,34 @@ def test_a_chat_cut_off_at_the_output_limit_says_so_before_its_sources(
     assert response.status_code == 200
     [choice] = response.json()["choices"]
     assert choice["message"]["content"] == (
-        f"Mỗi năm được 12\n\n{CUT_OFF_NOTE}\n\n"
+        f"Mỗi năm được 12 [1]\n\n{CUT_OFF_NOTE}\n\n"
         "**Nguồn**\n\n1. Quy chế nhân sự › Điều 12. Nghỉ phép năm"
     )
+
+
+def test_a_chat_answer_citing_nothing_shows_no_sources(
+    open_webui_services: Services,
+    search_service: SearchService,
+    open_webui_headers: dict[str, str],
+    shared: Document,
+) -> None:
+    decline = "Tài liệu không có thông tin về nội dung này."
+    answer_service, _ = answer_with_fake_model(search_service, replies=[decline])
+    app = create_app(
+        open_webui_services,
+        search_service=search_service,
+        answer_service=answer_service,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/openai/v1/chat/completions",
+            json=chat(QUESTION),
+            headers=open_webui_headers,
+        )
+
+    assert response.status_code == 200
+    [choice] = response.json()["choices"]
+    assert choice["message"]["content"] == decline
 
 
 def test_a_chat_draws_only_on_what_the_named_user_may_read(
