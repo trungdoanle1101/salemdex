@@ -3,10 +3,13 @@
 What's left to do, and nothing else. Delete an item when it's built: how to use it goes in
 `wiki/salemdex-retrieval.md`, and why it's that way in `salemdex-retrieval-decisions.md`.
 
-## Where things stand (2026-12-11)
+## Where things stand (2026-12-15)
 
-The engine is built. The server runs on it with one search: by meaning and by article
-number, merged, then reranked. A first version of written answers sits on top.
+The engine is built. The server runs on it with two statements: a ranked search, by
+meaning and by article number, each reranked on its own and then merged; and a read of
+the whole articles a question names. A first version of written answers sits on top: a
+named article is quoted when the question asks for its whole content, and a local model
+writes every other answer.
 
 **Built, but the server doesn't use it yet:** hybrid search, rewrites, fan-out, windows, and
 the evaluation toolkit.

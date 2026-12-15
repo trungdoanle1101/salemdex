@@ -46,7 +46,7 @@ apps/server/
     manage.py               kb-server create-admin | serve | worker (built); migrate | reprepare | gc
     api/                    routers + request/response schemas; HTTP only
     services/               use cases and permission checks; no HTTP, no SQL
-    search/                 the search statements (dense_then_rerank, named_articles, and the
+    search/                 the search statements (meaning_and_reference, named_articles, and the
                             names they use), the article lookup (find_outline_reference) and
                             the validity adapter (ServedVersionsOnly), plugged into
                             salemdex_retrieval; prepared once at startup (built)
@@ -70,8 +70,8 @@ apps/server/
   (whose `dense` scan comes from its vector, `KbChunks.dense`) and the reranker under
   the names in `search/statements.py`, and prepares the statements at startup
   (`SearchStatements`: `ranked` and `named_articles`); the API logs each, written as its
-  steps (`search('chunks').retrieve(scan('dense', depth=…))…`), so the log says how it
-  searches. Services receive the prepared statements, never the engine or an index. Why: a
+  steps (`union(search('chunks').retrieve(scan('dense', depth=…)).rerank(…), …)…`), so
+  the log says how it searches. Services receive the prepared statements, never the engine or an index. Why: a
   service can then run only those checked statements, with the filter it passes (least
   authority), and a wrong statement stops `serve` before it answers anyone. An
   import-boundary check in CI will enforce it (later).
@@ -805,6 +805,7 @@ Project hygiene alongside: CI (ruff, mypy, pytest with Postgres), a pre-commit g
 | `SearchService` lives for the app and reads in short transactions | A request holding a connection through the models can exhaust the pool |
 | The search statements are prepared at startup; `SearchService` holds only the prepared statements | A wrong statement stops `serve` at startup; the service can run those checked statements and nothing else, never an index directly |
 | A named article is read by the lookup alone, never ranked | The reranker barely reads numbers: ranking dropped the article asked for |
+| Ranked search reranks the article lookup's matches in their own branch, merged after the dense branch's | Reranked together, the article asked for was pushed below passages sharing more of the question's words |
 | A question asking for a whole article is quoted, not written | The same answer whatever the wording; nothing misquoted or cut off |
 | Indexes and rerankers are registered by role (`chunks`, `cross_encoder`), and scans are named after the schema's vectors (`dense`), not by model or collection | Changing a model's spec leaves the statement, and every log of it, true |
 | Models named by hub id and full commit hash, loaded with `revision=` | The framework can't identify a model; a commit the loader enforces is an identity that can't drift, where a branch or a folder can |
