@@ -1,7 +1,7 @@
 import uuid
 
 from kb_server.domain.chunks import KbChunks
-from kb_server.search.statements import CHUNKS, CROSS_ENCODER, dense_then_rerank
+from kb_server.search.statements import CHUNKS, CROSS_ENCODER, meaning_and_reference
 from salemdex_retrieval import Chunk, Engine, Everything
 from salemdex_retrieval.engine import AlwaysValid
 from salemdex_retrieval.rerankers.fake import FakeReranker
@@ -40,7 +40,7 @@ def test_a_question_naming_an_article_finds_its_chunks_the_dense_scan_misses() -
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
     # Depth 1: the dense scan keeps only the chunk sharing the question's words
-    prepared = engine.prepare(dense_then_rerank(depth=1))
+    prepared = engine.prepare(meaning_and_reference(depth=1))
 
     result = prepared.execute(
         "Điều 15 về nghỉ phép năm", limit=None, where=Everything()
@@ -65,7 +65,7 @@ def test_a_question_naming_no_article_finds_only_what_the_dense_scan_finds() -> 
         indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
-    prepared = engine.prepare(dense_then_rerank(depth=1))
+    prepared = engine.prepare(meaning_and_reference(depth=1))
 
     result = prepared.execute("nghỉ phép năm", limit=None, where=Everything())
 

@@ -24,7 +24,7 @@ from kb_server.search.statements import (
     NAMED_ARTICLE_DEPTH,
     OUTLINE_REFERENCE,
     SearchStatements,
-    dense_then_rerank,
+    meaning_and_reference,
     named_articles,
 )
 from kb_server.search.validity import ServedVersionsOnly
@@ -322,7 +322,9 @@ def open_search_tools(
         )
         with engine:
             yield SearchStatements(
-                ranked=engine.prepare(dense_then_rerank(depth=settings.rerank_depth)),
+                ranked=engine.prepare(
+                    meaning_and_reference(depth=settings.rerank_depth)
+                ),
                 named_articles=engine.prepare(
                     named_articles(depth=NAMED_ARTICLE_DEPTH)
                 ),

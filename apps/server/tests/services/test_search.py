@@ -352,6 +352,42 @@ def test_a_passage_whose_document_stops_being_served_after_the_last_gate_is_drop
 # reading the articles a question names
 
 
+def test_an_article_a_question_names_is_found_however_low_the_reranker_ranks_it(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    # The reranker reads the question's other words, which Điều 22 holds and Điều 2
+    # doesn't, as it barely reads the number asked for
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=1),
+            *(
+                answering_chunk(
+                    document,
+                    version=1,
+                    group_ids=(hr.id,),
+                    headings=("Điều 22.",),
+                    outline_numbers=("dieu:22",),
+                    position=position,
+                    text="Điều 22 quy định quản lý kiến trúc có nội dung",
+                )
+                for position in (5, 6, 7)
+            ),
+        ]
+    )
+
+    passages = search_service.search(
+        hr_reader, "Điều 2 quy định quản lý kiến trúc có nội dung gì?", limit=1
+    )
+
+    assert [passage.position for passage in passages] == [1]
+
+
 def test_the_articles_a_question_names_are_read_whole_from_every_readable_document(
     search_service: SearchService,
     search_index: InMemoryIndex,

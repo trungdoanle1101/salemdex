@@ -37,7 +37,7 @@ from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
     OUTLINE_REFERENCE,
-    dense_then_rerank,
+    meaning_and_reference,
 )
 from kb_server.search.validity import ServedVersionsOnly
 from kb_server.settings import Settings
@@ -83,7 +83,9 @@ def main() -> None:
         )
         with open_search_engine(services) as (engine, index):
             evaluator = Evaluator.from_index(questions, index=index)
-            prepared = engine.prepare(dense_then_rerank(depth=settings.rerank_depth))
+            prepared = engine.prepare(
+                meaning_and_reference(depth=settings.rerank_depth)
+            )
 
             started = time.perf_counter()
             run = evaluator.run_statement(prepared)

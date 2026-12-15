@@ -8,7 +8,7 @@ run the statements the API runs, not copies of them.
 from dataclasses import dataclass
 
 from kb_server.domain.chunks import KbChunks
-from salemdex_retrieval import Rrf, scan, search
+from salemdex_retrieval import Rrf, scan, search, union
 from salemdex_retrieval.engine import PreparedStatement, Statement
 
 # Named after what they do, not which model or collection does it, so changing the
@@ -32,7 +32,8 @@ class SearchStatements:
     Two of the same type, held by name so they can't be swapped unnoticed.
 
     Attributes:
-        ranked: Finds the passages that best answer a question (`dense_then_rerank`).
+        ranked: Finds the passages that best answer a question
+            (`meaning_and_reference`).
         named_articles: Reads every chunk of the articles a question names
             (`named_articles`).
     """
@@ -41,24 +42,29 @@ class SearchStatements:
     named_articles: PreparedStatement
 
 
-def dense_then_rerank(*, depth: int) -> Statement:
-    """Return the statement finding passages by their dense vector, then reranking them.
+def meaning_and_reference(*, depth: int) -> Statement:
+    """Return the statement finding passages by meaning and by the articles a query names.
+
+    Two branches, each reranked on its own, then merged by rank: the dense search, and
+    the lookup of the articles the query names ("Điều 2"), which finds nothing when it
+    names none. The reranker barely reads a number, so reranking the two together let
+    it push an article asked for below others sharing more of the query's words. Here
+    it only orders each branch, and an article's chunks keep the top places of theirs.
 
     Args:
-        depth: How many candidates the dense search returns, all of which the
-            reranker reads (`KB_RERANK_DEPTH`).
+        depth: How many candidates each branch finds, all of which the reranker
+            reads (`KB_RERANK_DEPTH`).
 
     Returns:
         The statement, to be prepared on an engine registering `CHUNKS`, with
-        `DENSE` on it, and `CROSS_ENCODER`.
+        `DENSE` and the lookup `OUTLINE_REFERENCE` on it, and `CROSS_ENCODER`.
     """
-    return (
-        search(CHUNKS)
-        .retrieve(scan(DENSE, depth=depth), scan(OUTLINE_REFERENCE, depth=depth))
-        .merge(Rrf())
-        .rerank(CROSS_ENCODER)
-        .take()
+    chunks = search(CHUNKS)
+    by_meaning = chunks.retrieve(scan(DENSE, depth=depth)).rerank(CROSS_ENCODER)
+    by_reference = chunks.retrieve(scan(OUTLINE_REFERENCE, depth=depth)).rerank(
+        CROSS_ENCODER
     )
+    return union(by_meaning, by_reference).merge(Rrf()).take()
 
 
 def named_articles(*, depth: int) -> Statement:

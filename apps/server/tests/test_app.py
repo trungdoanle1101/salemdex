@@ -36,9 +36,11 @@ def test_starting_the_api_logs_the_statements_search_runs(
         pass
 
     ranked = (
-        "search runs search('chunks')"
-        ".retrieve(scan('dense', depth=10), scan('outline_reference', depth=10))"
-        ".merge(Rrf(k=60)).rerank('cross_encoder').take()"
+        "search runs union("
+        "search('chunks').retrieve(scan('dense', depth=10)).rerank('cross_encoder'), "
+        "search('chunks').retrieve(scan('outline_reference', depth=10))"
+        ".rerank('cross_encoder'))"
+        ".merge(Rrf(k=60)).take()"
     )
     named_articles = (
         "named articles are read by search('chunks')"

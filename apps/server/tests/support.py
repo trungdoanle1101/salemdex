@@ -18,7 +18,7 @@ from kb_server.search.statements import (
     NAMED_ARTICLE_DEPTH,
     OUTLINE_REFERENCE,
     SearchStatements,
-    dense_then_rerank,
+    meaning_and_reference,
     named_articles,
 )
 from kb_server.services.answers import AnswerService
@@ -61,7 +61,7 @@ def prepare_search_statements(index: Index, *, validity: Validity) -> SearchStat
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
     return SearchStatements(
-        ranked=engine.prepare(dense_then_rerank(depth=10)),
+        ranked=engine.prepare(meaning_and_reference(depth=10)),
         named_articles=engine.prepare(named_articles(depth=NAMED_ARTICLE_DEPTH)),
     )
 
