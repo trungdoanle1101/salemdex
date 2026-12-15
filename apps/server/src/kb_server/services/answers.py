@@ -1,5 +1,6 @@
 import logging
 import re
+import unicodedata
 import uuid
 from collections.abc import Sequence
 
@@ -51,6 +52,15 @@ TEMPERATURE = 0.2
 # with the spaces before it, so a citation removed takes them along
 _CITATION = re.compile(r"(?P<space>[ \t]*)\[(?P<number>\d+)\]")
 
+# A question asking for a named article's whole content, not one point in it, has one
+# of these, and the article is quoted. Without one, the model writes the answer, as for
+# any other question, so a wording missed here loses nothing
+_WHOLE_ARTICLE_PHRASES = ("nội dung", "liệt kê", "gồm những gì", "quy định gì", "có gì")
+
+# Asking for a summary wants the model's words, even about a whole article, so these
+# win over the phrases above ("tóm tắt nội dung Điều 9")
+_SUMMARY_PHRASES = ("tóm tắt", "tổng quan", "khái quát")
+
 
 class AnswerService:
     """Answers questions from the passages each asker may read, with a local model.
@@ -88,10 +98,13 @@ class AnswerService:
 
         A question naming an article that one document holds is answered from the
         whole article, and nothing is ranked: the reranker barely reads a number, so
-        it could drop the very article asked for. Any other question is answered from
-        the best `passage_count` passages search finds. An article named in several
-        documents falls back to them too, since nothing yet tells which document is
-        meant.
+        it could drop the very article asked for. When it asks for the article's whole
+        content, not a summary or one point in it, the article is quoted, with no model
+        call: it then reads the same however the question is worded, can't be
+        misquoted, and is never cut off at the output limit. Any other question is
+        answered from the best `passage_count` passages search finds. An article named
+        in several documents falls back to them too, since nothing yet tells which
+        document is meant.
 
         Args:
             principal: Who asks; the answer draws only on documents they may read.
@@ -110,9 +123,15 @@ class AnswerService:
         """
         articles = self._search.read_named_articles(principal, question)
         if _from_one_document(articles):
-            answer = self._write_answer(question, _in_reading_order(articles))
+            in_order = _in_reading_order(articles)
+            is_quoted = _asks_for_whole_article(question)
+            if is_quoted:
+                answer = _quote(in_order)
+            else:
+                answer = self._write_answer(question, in_order)
             logger.info(
-                "answered from a named article: %d chunks, %d cited",
+                "answered from a named article, %s: %d chunks, %d cited",
+                "quoted" if is_quoted else "written",
                 len(articles),
                 len(answer.passages),
             )
@@ -200,6 +219,25 @@ def _in_reading_order(passages: Sequence[Passage]) -> list[Passage]:
         passages,
         key=lambda passage: (document_ranks[passage.document.id], passage.position),
     )
+
+
+def _asks_for_whole_article(question: str) -> bool:
+    """Return whether `question` asks for an article's whole content, not a summary."""
+    # NFC first: a front end may send Vietnamese decomposed (NFD), which looks the
+    # same as the phrases but doesn't match them
+    text = " ".join(unicodedata.normalize("NFC", question).casefold().split())
+    if any(phrase in text for phrase in _SUMMARY_PHRASES):
+        return False
+    return any(phrase in text for phrase in _WHOLE_ARTICLE_PHRASES)
+
+
+def _quote(passages: Sequence[Passage]) -> Answer:
+    """Return `passages` as the answer, word for word, each cited by its number."""
+    # A blank line between passages: Markdown joins lines split by a single newline
+    text = "\n\n".join(
+        f"{passage.text} [{number}]" for number, passage in enumerate(passages, start=1)
+    )
+    return Answer(text=text, passages=tuple(passages), was_cut_off=False)
 
 
 def _prompt(question: str, passages: Sequence[Passage]) -> str:

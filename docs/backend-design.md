@@ -46,8 +46,9 @@ apps/server/
     manage.py               kb-server create-admin | serve | worker (built); migrate | reprepare | gc
     api/                    routers + request/response schemas; HTTP only
     services/               use cases and permission checks; no HTTP, no SQL
-    search/                 the search statement (dense_then_rerank, and the names it uses)
-                            and the validity adapter (ServedVersionsOnly), plugged into
+    search/                 the search statements (dense_then_rerank, named_articles, and the
+                            names they use), the article lookup (find_outline_reference) and
+                            the validity adapter (ServedVersionsOnly), plugged into
                             salemdex_retrieval; prepared once at startup (built)
     domain/                 frozen dataclasses and errors: User, Principal, Document, StoredFile, …;
                             chunks.py: the index schema (Guarded, KbChunks), read by the worker and search
@@ -67,9 +68,11 @@ apps/server/
   salemdex_retrieval; `indexing` → `storage` and the framework. Nothing imports upward. Why: each layer can be tested without the ones above it.
 - Only the wiring builds the retrieval `Engine`: `open_search_tools` registers the index
   (whose `dense` scan comes from its vector, `KbChunks.dense`) and the reranker under
-  the names in `search/statements.py`, and prepares the statement at startup; the API logs it, written as its steps
-  (`search('chunks').retrieve(scan('dense', depth=…))…`), so the log says how it searches. Services receive the prepared statement, never the engine or an index. Why: a
-  service can then run only that checked statement, with the filter it passes (least
+  the names in `search/statements.py`, and prepares the statements at startup
+  (`SearchStatements`: `ranked` and `named_articles`); the API logs each, written as its
+  steps (`search('chunks').retrieve(scan('dense', depth=…))…`), so the log says how it
+  searches. Services receive the prepared statements, never the engine or an index. Why: a
+  service can then run only those checked statements, with the filter it passes (least
   authority), and a wrong statement stops `serve` before it answers anyone. An
   import-boundary check in CI will enforce it (later).
 - Routers convert `XIn` → arguments, call one service method, convert the result → `XOut`.
@@ -649,11 +652,36 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
                                     (Markdown); "stream": true sends it as one chunk
 ```
 
-- `AnswerService.answer(principal, question)`: search with the asker's filter
-  (`KB_ANSWER_PASSAGES` passages), then a local model (`KB_CHAT_URL`, `KB_CHAT_MODEL`, any
-  OpenAI-compatible server such as Ollama) writes the answer from the numbered passages,
-  citing them as [1]. Nothing found → a fixed answer, no model call. The model failing or
-  replying with nothing → 503 `answer_unavailable`, its error type logged, never its message.
+- `AnswerService.answer(principal, question)`, with the asker's filter throughout:
+  1. **A question naming an article ("Điều 9") that one readable document holds** is
+     answered from the whole article, read by the lookup alone (`named_articles`) and put
+     back in reading order. Nothing is ranked. Why: the reranker and the embedder barely
+     read numbers, so ranking dropped the very article asked for, or kept a few of its
+     chunks out of order. A read reaching `NAMED_ARTICLE_DEPTH` chunks may hold part of
+     an article, so it's refused and the question goes to step 2, as does an article
+     named in several documents, since nothing yet tells which one is meant.
+     - **It's quoted when the question asks for the whole content** ("có nội dung gì",
+       "liệt kê", …, in `_WHOLE_ARTICLE_PHRASES`), and not for a summary ("tóm tắt", …,
+       which wins): each chunk word for word, cited `[n]`, with no model call. Why: written
+       by the model, the same article came back as a list or as a summary depending on
+       the wording and the sampling, and a full listing ran past the output limit.
+       Quoted, it reads the same however it's asked, can't be misquoted, and is never
+       cut off. The phrases are matched, not classified by a model: a wording they miss
+       is written by the model as before. Known risk: a question holding a phrase but
+       asking more ("liệt kê Điều 9 và cho biết …") is quoted, and its second half goes
+       unanswered (retrieval plan, "Showing a source behind its citation").
+     - Otherwise a local model writes the answer from the whole article.
+  2. **Any other question:** search (`KB_ANSWER_PASSAGES` passages), then a local model
+     (`KB_CHAT_URL`, `KB_CHAT_MODEL`, any OpenAI-compatible server such as Ollama) writes
+     the answer from the numbered passages, in reading order, citing them as [1].
+
+  Nothing found → a fixed answer, no model call. The model failing or replying with
+  nothing → 503 `answer_unavailable`, its error type logged, never its message. The log
+  says which path answered (quoted or written) and how many passages it cited.
+- **A document's title is part of every passage the model reads,** on the source line
+  ("Quy định quản lý kiến trúc CNTT › … › Điều 2. …"). A title typed without
+  diacritics made a 4B model decide a passage wasn't about the document the question
+  named, and decline. Titles should be written as the document writes them.
 - **The sources are the passages the answer cites, nothing else.** The service keeps only
   the passages the reply cites as `[n]`, renumbered in the order they're first cited, and
   drops a number that names no passage. A decline cites nothing, so it lists no sources.
@@ -775,7 +803,9 @@ Project hygiene alongside: CI (ruff, mypy, pytest with Postgres), a pre-commit g
 | One worker | No races between jobs; follow-up jobs run in order |
 | Model dependencies imported inside `open_job_tools` and `open_search_tools` | A top-level import loads torch in every command |
 | `SearchService` lives for the app and reads in short transactions | A request holding a connection through the models can exhaust the pool |
-| The search statement is prepared at startup; `SearchService` holds only the prepared statement | A wrong statement stops `serve` at startup; the service can run that checked statement and nothing else, never an index directly |
+| The search statements are prepared at startup; `SearchService` holds only the prepared statements | A wrong statement stops `serve` at startup; the service can run those checked statements and nothing else, never an index directly |
+| A named article is read by the lookup alone, never ranked | The reranker barely reads numbers: ranking dropped the article asked for |
+| A question asking for a whole article is quoted, not written | The same answer whatever the wording; nothing misquoted or cut off |
 | Indexes and rerankers are registered by role (`chunks`, `cross_encoder`), and scans are named after the schema's vectors (`dense`), not by model or collection | Changing a model's spec leaves the statement, and every log of it, true |
 | Models named by hub id and full commit hash, loaded with `revision=` | The framework can't identify a model; a commit the loader enforces is an identity that can't drift, where a branch or a folder can |
 | The claim commits before the handler runs | A rolled-back claim is retried forever and never counts its attempts |

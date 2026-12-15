@@ -1,5 +1,6 @@
 """Answering: which passages an answer is written from, and when no answer is written."""
 
+import unicodedata
 from collections.abc import Callable
 
 import pytest
@@ -158,10 +159,12 @@ def test_passages_are_given_in_reading_order_and_numbered_as_the_sources_list_th
 # A question naming Điều 2 whose other words match another article better: the
 # fake reranker, scoring shared words, ranks that article first
 NAMED_ARTICLE_QUESTION = "Điều 2 quy định quản lý kiến trúc có nội dung gì?"
+# Names Điều 2 but asks one point in it, so the model writes the answer
+NARROW_ARTICLE_QUESTION = "Điều 2 quy định quản lý kiến trúc định nghĩa thuật ngữ nào?"
 OTHER_ARTICLE_TEXT = "Điều 22 quy định quản lý kiến trúc có nội dung"
 
 
-def test_a_question_naming_an_article_is_answered_from_all_of_it_whatever_ranks_first(
+def test_a_question_on_one_point_of_a_named_article_is_written_from_all_of_it(
     search_service: SearchService,
     search_index: InMemoryIndex,
     publish: Callable[..., Document],
@@ -169,21 +172,10 @@ def test_a_question_naming_an_article_is_answered_from_all_of_it_whatever_ranks_
     hr: Group,
     hr_docs: Collection,
 ) -> None:
-    document = publish(hr_docs, group_ids=(hr.id,))
-    search_index.put(
-        [
-            _chunk(
-                document, group=hr, position=2, text="Khoản b: thuật ngữ", article=2
-            ),
-            _chunk(
-                document, group=hr, position=1, text="Khoản a: định nghĩa", article=2
-            ),
-            _chunk(document, group=hr, position=5, text=OTHER_ARTICLE_TEXT, article=22),
-        ]
-    )
+    _put_article_2_and_another(search_index, publish(hr_docs, group_ids=(hr.id,)), hr)
     service, llm = answer_with_fake_model(search_service, replies=["… [1][2]"])
 
-    answer = service.answer(reader, NAMED_ARTICLE_QUESTION)
+    answer = service.answer(reader, NARROW_ARTICLE_QUESTION)
 
     assert [passage.text for passage in answer.passages] == [
         "Khoản a: định nghĩa",
@@ -191,6 +183,56 @@ def test_a_question_naming_an_article_is_answered_from_all_of_it_whatever_ranks_
     ]
     [call] = llm.calls
     assert OTHER_ARTICLE_TEXT not in call.messages[0].text
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Điều 2 có nội dung gì?",
+        NAMED_ARTICLE_QUESTION,
+        "Liệt kê điều 2",
+        unicodedata.normalize("NFD", "Điều 2 có nội dung gì?"),
+    ],
+    ids=["short", "naming the document", "list", "decomposed diacritics"],
+)
+def test_a_question_asking_for_a_named_articles_content_is_quoted_without_the_model(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    question: str,
+) -> None:
+    _put_article_2_and_another(search_index, publish(hr_docs, group_ids=(hr.id,)), hr)
+    service, llm = answer_with_fake_model(search_service, replies=[])
+
+    answer = service.answer(reader, question)
+
+    assert answer.text == "Khoản a: định nghĩa [1]\n\nKhoản b: thuật ngữ [2]"
+    assert [passage.text for passage in answer.passages] == [
+        "Khoản a: định nghĩa",
+        "Khoản b: thuật ngữ",
+    ]
+    assert not answer.was_cut_off
+    assert llm.calls == []
+
+
+def test_a_summary_of_a_named_article_is_written_by_the_model(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    _put_article_2_and_another(search_index, publish(hr_docs, group_ids=(hr.id,)), hr)
+    service, llm = answer_with_fake_model(search_service, replies=["Tóm lại … [1]"])
+
+    answer = service.answer(reader, "Tóm tắt nội dung Điều 2")
+
+    assert answer.text == "Tóm lại … [1]"
+    assert len(llm.calls) == 1
 
 
 def test_an_article_named_in_several_documents_is_answered_from_the_best_passages(
@@ -319,6 +361,25 @@ def test_a_model_that_gives_no_usable_reply_makes_the_answer_unavailable(
 
     with pytest.raises(AnswerUnavailable):
         service.answer(reader, QUESTION)
+
+
+def _put_article_2_and_another(
+    search_index: InMemoryIndex, document: Document, group: Group
+) -> None:
+    """Index `document`'s Điều 2 in two chunks, stored out of order, and its Điều 22."""
+    search_index.put(
+        [
+            _chunk(
+                document, group=group, position=2, text="Khoản b: thuật ngữ", article=2
+            ),
+            _chunk(
+                document, group=group, position=1, text="Khoản a: định nghĩa", article=2
+            ),
+            _chunk(
+                document, group=group, position=5, text=OTHER_ARTICLE_TEXT, article=22
+            ),
+        ]
+    )
 
 
 def _chunk(

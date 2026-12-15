@@ -300,6 +300,42 @@ answer.unsupported_claims    # sentences their cited passage doesn't back; () wh
 - **Where to start:** prototype it in the server when a third route arrives. With two, its
   `if` is simpler.
 
+### Showing a source behind its citation
+
+**Problem:** a reader wants both the model's answer and the source's own words, without
+the reply doubling in length. The server's chat surface returns plain Markdown, so a
+source can only be listed by its title under the answer, or pasted into the reply.
+
+**Where things stand:** the server quotes a named article, with no model call, when the
+question asks for its whole content (a phrase list); otherwise the model writes. A
+question holding one of the phrases but asking more ("liệt kê Điều 9 và cho biết …") is
+quoted, and its second half goes unanswered. Two fixes were tried and set aside
+(2026-12-15):
+
+- **Write, then quote every time:** the model answers, and the whole article follows. No
+  classifying, and complex questions are answered, but "Liệt kê toàn bộ Điều 8" came back
+  at almost twice its length, the answer and the article saying the same twice.
+- **Quote only when nothing else is asked:** remove the article references, content
+  phrases, title words and filler words from the question, and quote when nothing is
+  left. Strict and deterministic, but fiddly to get right in Vietnamese.
+
+**The fix that needs an interface:** the model's answer, with each `[n]` opening its
+passage's text. Open WebUI can likely show this through a **Function** (a pipe: Python
+installed in Open WebUI) rather than the OpenAI-compatible connection. The pipe calls
+`/answer` with the user's identity, prints the answer, and sends one citation event per
+passage, holding its text; Open WebUI shows them as sources to open, and recent versions
+link the inline `[n]` to them. Write, then quote then becomes the answer plus its
+sources, with nothing doubled.
+
+Before building it:
+
+- Check the citation event format, and whether inline `[n]` link to the sources, in the
+  Open WebUI version deployed. Neither has been tried.
+- Decide how the pipe reaches the KB: it's code running inside Open WebUI, a second way in
+  beside the front-end key, and it must still act for the asking user only.
+- The passages' text then sits in Open WebUI's database with each chat, as the quoted
+  answers already do.
+
 ### Loops
 
 Loops are common in advanced retrieval (retrieve → grade → rewrite → retrieve again: CRAG,
