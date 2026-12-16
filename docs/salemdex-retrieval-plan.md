@@ -249,10 +249,10 @@ A later package, above the engine. First the pieces, then the two designs they s
 | Technique | Framework piece | The app supplies |
 |---|---|---|
 | LLM providers | the LLM protocol, in `salemdex_retrieval/llms/` with adapters behind extras, like the embedders: OpenAI-compatible HTTP for local servers (built), Anthropic for Claude (later) | the model per role, and which roles may use a remote one |
-| The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output ([Loops](#loops)) | the budgets |
+| The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output ([Loops](#loops)). Its first form: `follow_up` in [Composing an answer](#composing-an-answer) | the budgets |
 | Corrective retrieval (CRAG) | grade → rewrite → retry, or abstain | the grading prompt, thresholds |
-| Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from. Its caller: [Answer routes](#answer-routes) | the judge, a local model |
-| Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router. Its caller: [Answer routes](#answer-routes) | the categories and their statements |
+| Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from. Its caller: [Composing an answer](#composing-an-answer) | the judge, a local model |
+| Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router. Its caller: [Composing an answer](#composing-an-answer) | the categories and their statements |
 | A time budget per answer | quoting the best passages when the writer runs out of time | the seconds |
 | Conversation | condensing a follow-up question with the history | how many turns |
 | Tools for an agent | tools over prepared statements, run with the user's filter: search, expand, get by field, a document's outline; handles (`p2`) instead of ids | which tools, the field names |
@@ -261,47 +261,117 @@ A later package, above the engine. First the pieces, then the two designs they s
 | Workflow patterns | prompt chaining, routing, parallel calls, orchestrator-workers, evaluator-optimizer, as small composable pieces | the workflows |
 | Evaluating agents | supported claims, correct citations, abstention, rounds, latency | the labelled cases |
 
-### Answer routes
+### Composing an answer
 
 **Problem:** the server's answer is two hard-coded routes, a named article first, then the
-ranked search. A third ("tóm tắt Điều 3", summarise Điều 3) would be another `if`, and how a
-route answers (quote the source, or have the model write) is buried in the code.
+ranked search. A question asking several things, or one needing a first answer before its
+second search, would each be another branch in the code. A single class with a switch per
+technique would only move the problem: an app wanting another step, or another order, would
+wait for the framework to add an argument.
+
+**The app declares what happens, the framework runs it.** Two small interfaces, and
+everything else is an implementation of one of them:
 
 ```python
-answerer = Answerer(
-    routes=[
-        Route(named_articles, name="article_summary", reply="write", when=asks_for_summary),
-        Route(named_articles, name="article",         reply="quote"),
-        Route(ranked,         name="search",          reply="write", limit=5),
-    ],
-    writer=AnswerWriter(
-        llm=chat, system_prompt=SYSTEM_PROMPT, max_output_tokens=1024,
-        check=CitedClaims(judge=local_judge),         # optional
-    ),
-    nothing_found="Tài liệu không có thông tin về nội dung này.",
-    seconds=90,                                       # optional
-)
-answer = answerer.answer(question, where=access)
-answer.route                 # "article": safe to log
-answer.reply                 # "quote" or "write"; "quote" too when the writer ran out of time
-answer.passages              # in the order the [n] citations number them
-answer.unsupported_claims    # sentences their cited passage doesn't back; () when all do
+class Finder(Protocol):      # question -> evidence
+    def find(self, question: str, *, where: Filter) -> Evidence: ...
+
+class Reply(Protocol):       # question + evidence -> answer
+    def reply(self, question: str, evidence: Evidence) -> Answer: ...
 ```
 
-- **One rule:** routes are tried in order, and the first whose statement finds anything
-  answers. No classifier: a lookup decides by itself, since a question naming no article
-  finds nothing.
-- **To remember:** an ordered list, and `Route`'s four options: `name`, `reply`, `when`,
-  `limit`. The check and the budget are one argument each.
-- **Quoting** returns the source's text with citations and calls no model. A named article
-  then reads the same whatever the question's wording, and the model can't misquote it.
-- **An unsupported claim keeps the answer and marks it**, as `was_cut_off` does in the server.
-  The check helps only with a judge measured on the labelled set first.
-- **The budget covers only the writer** until the reranker can be stopped (gap 3).
-- **The app supplies:** `asks_for_summary` (the Vietnamese verbs), the prompt and the
-  wording of the "nothing found" answer.
-- **Where to start:** prototype it in the server when a third route arrives. With two, its
-  `if` is simpler.
+Wrapping a finder gives a finder, so they nest as statements do:
+
+| Finder | What it does |
+|---|---|
+| `one_search(ranked, limit=5)` | runs one prepared statement |
+| `first_of(a, b)` | the first that finds anything |
+| `each_part(finder, split_by=…)` | splits the question with a `QueryRewriter`, then runs the finder on the question as asked and on each part. A failed split runs the question alone |
+| `follow_up(finder, gap_found_by=…, max_rounds=1)` | finds, asks a model what's missing, finds that. Stops at the limit, or when nothing new turns up |
+| the app's own | anything else: an article read that refuses a partial article, an agent |
+
+```python
+write = Write(llm=chat, system_prompt=SYSTEM_PROMPT, max_output_tokens=1024)
+look_up = first_of(whole_article, one_search(ranked, limit=5))   # whole_article: the app's
+
+answerer = Answerer(
+    routes=[
+        Route(
+            each_part(look_up, split_by=split),
+            name="parts", reply=write, when=asks_several_things,
+        ),
+        Route(whole_article, name="article", reply=Quote(), when=asks_for_whole_article),
+        Route(follow_up(look_up, gap_found_by=gaps), name="search", reply=write),
+    ],
+    nothing_found="Tài liệu không có thông tin về nội dung này.",
+)
+answer = answerer.answer(question, where=access)
+answer.route                 # "parts": safe to log
+answer.passages              # in the order the [n] citations number them
+
+# the least an app writes
+Answerer(routes=[Route(one_search(ranked, limit=5), name="search", reply=write)], nothing_found=…)
+```
+
+- **One rule:** routes are tried in order, and the first whose `when` holds and whose finder
+  finds anything answers. So "never quote a question asking several things" is only the
+  order of the routes.
+- **Where to look is chosen per search, how to reply once per question.** A route holding
+  a bare statement tied the two together, which fails once a question is split: one part
+  reads an article, another needs the ranked search.
+- **The question as asked is always searched, and is the one answered.** Parts and
+  follow-ups only add evidence. A comparison needs its sides read together, and a part can
+  lose its context in the split.
+- **Not `fan_out`:** it runs one statement for every part, and parts need different ones.
+  It stays the tool when every part runs the same statement.
+- **An agent is a finder** whose tools are finders, so it's one more route beside the fast
+  ones. `Answerer` is optional too: an app can call `find` and `reply` in its own loop.
+- **A finder is evaluated alone,** with no model writing answers.
+- **Replies:** `Quote` returns the source's text with citations and calls no model, so it
+  reads the same whatever the wording and can't be misquoted. `Write` may take a check on
+  its claims (`check=CitedClaims(judge=…)`), which keeps the answer and marks what isn't
+  backed, and a time limit, past which it quotes. The check helps only with a judge
+  measured on the labelled set first.
+- **The app supplies:** the prompts, the `when` functions (Vietnamese phrases), the article
+  lookup, the wording of "nothing found".
+
+**What the framework guarantees:** its own finders pass `where` to every search, those a
+model wrote included; `follow_up` always has a limit; an answer cites only passages in its
+evidence. **What it can't:** an app's own finder could ignore `where`, so each needs its own
+access tests.
+
+**What a small probe showed** (2026-12-16, `qwen3:4b-instruct`, 36 invented questions, no
+real documents). The questions and the text rule have one author, so expect worse on real
+questions, and repeat it on the real question set:
+
+- **Splitting works, knowing when not to doesn't.** 12 of 13 questions asking several things
+  were split into the right number of parts, but 4 of 11 asking one were split too, mostly
+  at a "và" inside one topic ("sao lưu và phục hồi"). A rule on the text blocked 3 of
+  those 4: hence `when`. Worked examples in the prompt didn't help.
+- **A dependency shows only after reading.** From the question alone the model spotted 0 of
+  4. Given the first passage, it wrote the right follow-up in 5 of 6 cases.
+- **The model can't tell when to stop.** It asked for more in 5 of 6 cases already answered,
+  each time naming an article it had just read: hence "nothing new turns up" ends the loop.
+
+**To settle first:**
+
+- [ ] **A whole article against a size limit.** The evidence must fit the model's context.
+  Ranked passages can be dropped from the bottom, but a trimmed article passes for a
+  complete one, so evidence must say which of its passages stand or fall together.
+- [ ] **Where a passage's document title comes from.** `Write` shows it to the model, and
+  it's in the app's database, not on the chunk.
+- [ ] **Checking validity once more before answering.** A document can be deleted between
+  two searches ([Loops](#loops)).
+- [ ] **The trail:** evidence should record which finder, and which search, found each
+  passage, or nested finders can't be followed.
+- [ ] **"Nothing new" after a ranked search,** which always returns something. It stops a
+  repeated article read, not a pointless ranked search.
+
+**Where to start:** in the server, as plain functions of these two shapes, without `Route`
+or `Answerer`. If splitting, following up and the article read all fit
+`find(question, where=…)`, the interfaces are right. Build in this order, each kept only if
+it beats the one before on the question set: the evidence with its size limit, the split,
+the follow-up.
 
 ### Showing a source behind its citation
 
