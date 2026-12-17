@@ -251,7 +251,7 @@ A later package, above the engine. First the pieces, then the two designs they s
 | LLM providers | the LLM protocol, in `salemdex_retrieval/llms/` with adapters behind extras, like the embedders: OpenAI-compatible HTTP for local servers (built), Anthropic for Claude (later) | the model per role, and which roles may use a remote one |
 | The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output ([Loops](#loops)). Its first form: `follow_up` in [Composing an answer](#composing-an-answer) | the budgets |
 | Corrective retrieval (CRAG) | grade → rewrite → retry, or abstain | the grading prompt, thresholds |
-| Checking claims | each claim tied to a passage handle; unsupported claims revised or abstained from. Its caller: [Composing an answer](#composing-an-answer) | the judge, a local model |
+| Checking claims | in code first: every statement cited, its numbers found in the evidence, one rewrite, then the passages instead. Later a judge: each claim tied to a passage handle, unsupported ones marked. Its caller: [Composing an answer](#composing-an-answer) | the patterns for its references ("Điều 9"), the judge, a local model |
 | Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router. Its caller: [Composing an answer](#composing-an-answer) | the categories and their statements |
 | A time budget per answer | quoting the best passages when the writer runs out of time | the seconds |
 | Conversation | condensing a follow-up question with the history | how many turns |
@@ -262,6 +262,12 @@ A later package, above the engine. First the pieces, then the two designs they s
 | Evaluating agents | supported claims, correct citations, abstention, rounds, latency | the labelled cases |
 
 ### Composing an answer
+
+**The method as a diagram** (English and Vietnamese):
+[From a question to an answer people can check](https://claude.ai/artifact/2tu63XWEwXqmjGzrgieMqX).
+It follows one invented question through the five steps, plan, find, combine, check and
+write, with how each might be done and what works today. It shows the method; this section
+is how the framework would support it.
 
 **Problem:** the server's answer is two hard-coded routes, a named article first, then the
 ranked search. A question asking several things, or one needing a first answer before its
@@ -291,7 +297,11 @@ Wrapping a finder gives a finder, so they nest as statements do:
 | the app's own | anything else: an article read that refuses a partial article, an agent |
 
 ```python
-write = Write(llm=chat, system_prompt=SYSTEM_PROMPT, max_output_tokens=1024)
+write = Write(
+    llm=chat, system_prompt=SYSTEM_PROMPT, max_output_tokens=1024,
+    checks=[not_cut_off, every_statement_cited, numbers_in_evidence, articles_in_evidence],
+    or_else=Quote(intro=NO_SAFE_ANSWER),   # articles_in_evidence, NO_SAFE_ANSWER: the app's
+)
 look_up = first_of(whole_article, one_search(ranked, limit=5))   # whole_article: the app's
 
 answerer = Answerer(
@@ -328,12 +338,12 @@ Answerer(routes=[Route(one_search(ranked, limit=5), name="search", reply=write)]
   ones. `Answerer` is optional too: an app can call `find` and `reply` in its own loop.
 - **A finder is evaluated alone,** with no model writing answers.
 - **Replies:** `Quote` returns the source's text with citations and calls no model, so it
-  reads the same whatever the wording and can't be misquoted. `Write` may take a check on
-  its claims (`check=CitedClaims(judge=…)`), which keeps the answer and marks what isn't
-  backed, and a time limit, past which it quotes. The check helps only with a judge
-  measured on the labelled set first.
+  reads the same whatever the wording and can't be misquoted. `Write` drops a citation
+  naming no passage, as the server does today. It may take `checks` on what the model wrote
+  ([Guardrails](#guardrails-on-a-written-answer)), and a time limit, past which it quotes.
 - **The app supplies:** the prompts, the `when` functions (Vietnamese phrases), the article
-  lookup, the wording of "nothing found".
+  lookup, the check on its article references, the wording of "nothing found" and of "no
+  safe answer".
 
 **What the framework guarantees:** its own finders pass `where` to every search, those a
 model wrote included; `follow_up` always has a limit; an answer cites only passages in its
@@ -366,12 +376,60 @@ questions, and repeat it on the real question set:
   passage, or nested finders can't be followed.
 - [ ] **"Nothing new" after a ranked search,** which always returns something. It stops a
   repeated article read, not a pointless ranked search.
+- [ ] **Telling a decline from a forgotten citation.** "The documents don't say" rightly
+  cites nothing, and `every_statement_cited` must let it pass. The text alone doesn't tell
+  the two apart reliably; the prompt could ask for a fixed wording when declining.
+- [ ] **What counts as the same number.** Citation and list numbers aren't claims;
+  "ba mươi" and "30", or "1.000" and "1000", are the same; a total the model added up is in
+  no passage; a number repeated from the question may not be in one either. Each false alarm
+  can cost a right answer, so count those as well as the wrong answers caught.
 
 **Where to start:** in the server, as plain functions of these two shapes, without `Route`
 or `Answerer`. If splitting, following up and the article read all fit
 `find(question, where=…)`, the interfaces are right. Build in this order, each kept only if
 it beats the one before on the question set: the evidence with its size limit, the split,
-the follow-up.
+the follow-up. `numbers_in_evidence` waits for none of them: it can check today's answers,
+first by only logging how often it fails.
+
+#### Guardrails on a written answer
+
+**Problem:** a model can cite a real passage and still write "30 ngày" where it says 20. The
+reader sees a source and trusts the number. Only replies a model wrote need checking: a
+quote and a fixed reply hold nothing it made up.
+
+A check is a function of the answer and its evidence, returning the problems it found, none
+when the answer passes. `Write` runs them all:
+
+```text
+write → passes                    → the answer
+      → fails → write once more, told what was wrong
+                  → passes        → the answer
+                  → fails again   → or_else: the passages found, after a line saying no answer was written
+```
+
+| Check | What it catches | Where |
+|---|---|---|
+| a citation naming no passage | an invented source number | `Write`, which removes it (the server today) |
+| `not_cut_off` | a missing ending, often where the exceptions are | framework |
+| `every_statement_cited` | a claim with no source | framework |
+| `numbers_in_evidence` | a number no passage holds | framework |
+| `articles_in_evidence` | a reference to an article no passage holds | the app: its reference pattern |
+| a judge, later | a real citation that doesn't back its claim | framework, with the app's model |
+
+- **The code checks reject, the judge only marks.** A number missing from the evidence is a
+  fact code can establish, so the answer isn't shown. A judge is a model and can be wrong
+  itself, so it keeps the answer and marks the claims it doubts, and it's used only once
+  measured on the labelled set.
+- **The rewrite is told what failed.** Asked the same way, a cut-off answer hits the same
+  limit again, so it's asked for a shorter one. That's why the checks belong to `Write` and
+  not to a wrapper around any reply: `reply(question, evidence)` has no place for what
+  failed, and only a written reply needs checking.
+- **One rewrite, never a loop.** It already doubles the time an answer can take.
+- **Cut-off answers change:** today the server keeps one, with a note. Here it gets one
+  rewrite, then the passages.
+- **What code can't see:** a right number under the wrong condition, or a rule turned
+  around. That's the judge's part.
+- **Log the check's name only,** never the problem it describes, which can quote a document.
 
 ### Showing a source behind its citation
 
