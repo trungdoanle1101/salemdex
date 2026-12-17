@@ -16,9 +16,57 @@ the evaluation toolkit.
 
 ## Next
 
-### 1. Measure what we have
+### 1. Fall back from one search to another: `coalesce`
 
-Everything below waits for this: without a score, there's no telling whether a change helps.
+**Problem:** whole searches don't combine. The server reads a named article first and the
+ranked search only if that gives nothing, in its own code, and `fan_out` can't wrap that
+choice. Since 2026-12-17 every `execute` returns an `ExecutionResult`; this is the next
+step, on the side of what goes in.
+
+```python
+look_up = coalesce(named_articles, ranked)
+result = engine.prepare(look_up).execute(question, limit=5, where=access)
+
+result.passages                  # from the first statement that found anything
+[*_, answered] = result.searches
+answered.statement               # proposed: which statement it ran
+```
+
+Decided:
+
+- **The name,** after SQL's `COALESCE`: left to right, stop at the first that has something,
+  and don't run the rest. It replaces `first_of`.
+
+Proposed:
+
+- **It falls back only when a search finds nothing,** with no condition of the caller's. Then
+  `searches` can list every search that ran, the empty ones too, and `passages` never
+  holds results that were turned down.
+- **`SearchResult.statement`:** which statement the search ran. The server needs it: it
+  quotes a named article, never ranked passages. Under a `fan_out`, `query` says which part
+  a search belongs to and `statement` which option, so a `path` field may never be needed.
+- **`coalesce(…)` returns a small frozen type,** as `fan_out` does (`CoalescedStatement`),
+  which `prepare` accepts.
+
+To settle, in this order:
+
+- [ ] **How the named-article search gives nothing when it can't give one whole article.**
+  The server also falls back when several documents hold the article, and when the read
+  reaches `NAMED_ARTICLE_DEPTH`. Both find something, so `coalesce` alone wouldn't. If a
+  statement can't say this, `coalesce` can't replace the server's code: stop there.
+- [ ] **A limit per statement:** a named article is read whole, the ranked search stops at 5.
+- [ ] **Nesting in `fan_out`:**
+  - it accepts only a plain `Statement` today;
+  - every part's rewrites must still run at once, under one deadline;
+  - `searches[position]` would no longer be part `position`, as `Decomposed` says it is.
+
+Then `route`, which picks one statement from the question before any search runs. Once these
+work, revisit the finders in [Composing an answer](#composing-an-answer): `first_of` and
+`each_part` there do the same jobs.
+
+### 2. Measure what we have
+
+Every item after this one waits for it: without a score, there's no telling whether a change helps.
 
 - [ ] **A baseline:** score today's search on the real question set (kept under `data/`,
   in the format `load_questions` reads). The app maps the file's document names to ids.
@@ -28,7 +76,7 @@ Everything below waits for this: without a score, there's no telling whether a c
   moved (`found_by_source_rate`, `count_rerank_moves`). These need chunks the rerank pushed
   below the cut, so each run must also judge the top of each of its own stages.
 
-### 2. Try what's already built
+### 3. Try what's already built
 
 Compare each with the baseline. Keep it only if it wins.
 
@@ -41,7 +89,7 @@ Compare each with the baseline. Keep it only if it wins.
 | Fan-out | decide how to score it: `run_statement` only takes a plain prepared statement |
 | A SPLADE model | run its real-model test on `naver/splade-v3`. A bge-m3 adapter only if this shows it wins |
 
-### 3. Loose ends
+### 4. Loose ends
 
 - [ ] **Model check:** at startup, compare the configured model with the one recorded for the
   indexed versions. `serve` refuses a mismatch. *To decide: what the worker does.*
