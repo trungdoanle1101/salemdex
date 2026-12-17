@@ -677,8 +677,14 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
 
   Nothing found → a fixed answer, no model call. The model failing or replying with
   nothing → 503 `answer_unavailable`, its error type logged, never its message. The log
-  says which path answered (quoted or written), how many passages it cited, and how
-  long the model took.
+  says the question's route, whether a named article or ranked search answered it, how
+  many passages were given and cited, and how long the model took. A question on the
+  `whole_article` route answered from ranked search is one that couldn't be quoted.
+- **`choose_route(question)` names the kind of question, and nothing more:**
+  `whole_article` or `general`. `answer` decides what each leads to. Why apart: the route
+  reads only the question's words, so it's tested without a database or a model, while
+  falling back to ranked search depends on what was found. A wrong route gives a worse
+  answer, never a leak: every read gets the asker's filter.
 - **A document's title is part of every passage the model reads,** on the source line
   ("Quy định quản lý kiến trúc CNTT › … › Điều 2. …"). A title typed without
   diacritics made a 4B model decide a passage wasn't about the document the question

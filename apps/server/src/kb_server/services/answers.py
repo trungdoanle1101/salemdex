@@ -3,6 +3,7 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Sequence
+from typing import Literal, assert_never
 
 from kb_server.domain.answers import Answer
 from kb_server.domain.credentials import Principal
@@ -60,6 +61,10 @@ _WHOLE_ARTICLE_PHRASES = ("nội dung", "liệt kê", "gồm những gì", "quy 
 # Asking for a summary wants the model's words, even about a whole article, so these
 # win over the phrases above ("tóm tắt nội dung Điều 9")
 _SUMMARY_PHRASES = ("tóm tắt", "tổng quan", "khái quát")
+
+# The kinds of question answered in different ways. One answered as another is needs no
+# name of its own: a summary is written as any other answer, so it's "general"
+type Route = Literal["whole_article", "general"]
 
 
 class AnswerService:
@@ -121,31 +126,48 @@ class AnswerService:
             InvalidRequest: The search refuses the request.
             AnswerUnavailable: The model gave no usable reply.
         """
-        articles = self._search.read_named_articles(principal, question)
-        if _from_one_document(articles):
-            in_order = _in_reading_order(articles)
-            is_quoted = _asks_for_whole_article(question)
-            if is_quoted:
-                answer = _quote(in_order)
-            else:
-                answer = self._write_answer(question, in_order)
-            logger.info(
-                "answered from a named article, %s: %d chunks, %d cited",
-                "quoted" if is_quoted else "written",
-                len(articles),
-                len(answer.passages),
-            )
-            return answer
-
-        passages = self._search.search(principal, question, limit=self._passage_count)
+        route = choose_route(question)
+        article = self._read_named_article(principal, question)
+        passages = article or self._search_ranked(principal, question)
         if not passages:
             return Answer(text=NOTHING_FOUND, passages=(), was_cut_off=False)
 
-        answer = self._write_answer(question, _in_reading_order(passages))
+        match route:
+            case "whole_article" if article:
+                answer = _quote(article)
+            # Without one article to quote, it's answered as any other question
+            case "whole_article" | "general":
+                answer = self._write_answer(question, passages)
+            case _:
+                assert_never(route)
+
         logger.info(
-            "answered from %d passages, %d cited", len(passages), len(answer.passages)
+            "answered on route %s from %s: %d passages, %d cited",
+            route,
+            "a named article" if article else "ranked search",
+            len(passages),
+            len(answer.passages),
         )
         return answer
+
+    def _read_named_article(self, principal: Principal, question: str) -> list[Passage]:
+        """Return the article `question` names, whole and in reading order.
+
+        Empty when it names none the asker may read, or one that several documents
+        hold: nothing yet tells which document is meant.
+        """
+        articles = self._search.read_named_articles(principal, question)
+        return _in_reading_order(articles) if _from_one_document(articles) else []
+
+    def _search_ranked(self, principal: Principal, question: str) -> list[Passage]:
+        """Return the best `passage_count` passages for `question`, in reading order.
+
+        Raises:
+            InvalidRequest: The search refuses the request.
+        """
+        return _in_reading_order(
+            self._search.search(principal, question, limit=self._passage_count)
+        )
 
     def _write_answer(self, question: str, passages: Sequence[Passage]) -> Answer:
         """Return the answer the model writes to `question` from `passages`.
@@ -188,6 +210,23 @@ class AnswerService:
             passages=tuple(cited),
             was_cut_off=response.reached_output_limit,
         )
+
+
+def choose_route(question: str) -> Route:
+    """Return the kind of question `question` is, read from its words alone.
+
+    It only names the kind: `AnswerService.answer` decides how each is answered, and
+    what to do when the article isn't found. A wrong route gives a worse answer, never
+    one from documents the asker may not read.
+
+    Args:
+        question: What was asked.
+
+    Returns:
+        `"whole_article"` when it asks for an article's whole content, and not for a
+        summary of it; `"general"` for anything else.
+    """
+    return "whole_article" if _asks_for_whole_article(question) else "general"
 
 
 def source_line(passage: Passage) -> str:

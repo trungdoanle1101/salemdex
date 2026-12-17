@@ -12,7 +12,12 @@ from kb_server.domain.documents import Document
 from kb_server.domain.errors import AnswerUnavailable
 from kb_server.domain.groups import Group
 from kb_server.domain.users import User
-from kb_server.services.answers import NOTHING_FOUND, SYSTEM_PROMPT
+from kb_server.services.answers import (
+    NOTHING_FOUND,
+    SYSTEM_PROMPT,
+    Route,
+    choose_route,
+)
 from kb_server.services.auth import AuthService
 from kb_server.services.search import SearchService
 from kb_server.storage.repositories.collections import CollectionRepository
@@ -217,6 +222,42 @@ def test_a_question_asking_for_a_named_articles_content_is_quoted_without_the_mo
     ]
     assert not answer.was_cut_off
     assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    ("question", "route"),
+    [
+        pytest.param("Điều 2 có nội dung gì?", "whole_article", id="content"),
+        pytest.param("LIỆT KÊ  điều 2", "whole_article", id="capitals and spaces"),
+        pytest.param(
+            unicodedata.normalize("NFD", "Điều 2 gồm những gì?"),
+            "whole_article",
+            id="decomposed diacritics",
+        ),
+        pytest.param("Tóm tắt nội dung Điều 2", "general", id="a summary"),
+        pytest.param("Điều 2 áp dụng cho ai?", "general", id="one point"),
+        pytest.param("Nghỉ phép năm mấy ngày?", "general", id="no article"),
+    ],
+)
+def test_a_questions_route_is_read_from_its_words(question: str, route: Route) -> None:
+    assert choose_route(question) == route
+
+
+def test_the_log_shows_a_whole_article_question_that_couldnt_be_quoted(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))  # holds no Điều 2
+    service, _ = answer_with_fake_model(search_service, replies=["… [1]"])
+
+    with caplog.at_level(logging.INFO, logger="kb_server.services.answers"):
+        service.answer(reader, "Điều 2 có nội dung gì?")
+
+    assert "route whole_article from ranked search" in caplog.text
 
 
 def test_a_summary_of_a_named_article_is_written_by_the_model(
