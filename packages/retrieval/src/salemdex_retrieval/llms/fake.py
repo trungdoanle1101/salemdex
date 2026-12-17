@@ -16,7 +16,7 @@ from typing import assert_never
 from salemdex_retrieval.llms.protocol import LlmMessage, LlmResponse, check_messages
 
 # One scripted reply: a text the model finished, a whole response (to set
-# `reached_output_limit`), or an exception to raise, such as `LlmError`
+# `reached_output_limit` or `seconds`), or an exception to raise, such as `LlmError`
 type ScriptedReply = str | LlmResponse | Exception
 
 
@@ -45,8 +45,8 @@ class FakeLlm:
     Like a real adapter, it checks the messages with `check_messages` before anything
     else. Tests can rely on:
 
-    - the n-th call gets the n-th reply: a `str` as a finished reply, an `LlmResponse`
-      as it is, an exception raised;
+    - the n-th call gets the n-th reply: a `str` as a finished reply that took 0
+      seconds, an `LlmResponse` as it is, an exception raised;
     - `calls` holds every call whose messages passed the check, in order; a call
       refused by the check uses no reply;
     - a call with no reply left raises `AssertionError`, so a test calling more often
@@ -114,7 +114,7 @@ class FakeLlm:
 
         match reply:
             case str():
-                return LlmResponse(text=reply, reached_output_limit=False)
+                return LlmResponse(text=reply, reached_output_limit=False, seconds=0.0)
             case LlmResponse():
                 return reply
             case Exception():

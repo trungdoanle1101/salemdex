@@ -12,6 +12,7 @@ status codes and reasons, never the response body, which may quote the prompt.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from types import TracebackType
 
@@ -139,7 +140,8 @@ class OpenAICompatibleLlm:
                 given; a server may ignore it, so the caller checks the reply.
 
         Returns:
-            The reply's text, unparsed, and whether it stopped at the token limit.
+            The reply's text, unparsed, whether it stopped at the token limit, and how
+            long the request took.
 
         Raises:
             ValueError: `messages` isn't in the order `check_messages` requires.
@@ -157,8 +159,10 @@ class OpenAICompatibleLlm:
             temperature=temperature,
             output_schema=output_schema,
         )
+        start = time.perf_counter()
         try:
             response = self._client.post(_CHAT_COMPLETIONS, json=body)
+            seconds = time.perf_counter() - start
         except httpx.TimeoutException as error:
             raise LlmError(f"request timed out: {error}") from error
         except httpx.RequestError as error:
@@ -172,7 +176,7 @@ class OpenAICompatibleLlm:
         except ValueError as error:
             raise LlmError("the server's response isn't JSON") from error
 
-        return _response_from(data)
+        return _response_from(data, seconds=seconds)
 
     def close(self) -> None:
         """Close the client and its connections; later calls raise `RuntimeError`."""
@@ -229,7 +233,7 @@ def _request_body(
     return body
 
 
-def _response_from(data: object) -> LlmResponse:
+def _response_from(data: object, *, seconds: float) -> LlmResponse:
     """Return the reply in a chat completions response, read from its first choice.
 
     Raises:
@@ -263,6 +267,7 @@ def _response_from(data: object) -> LlmResponse:
             return LlmResponse(
                 text=content if content is not None else "",
                 reached_output_limit=reached_output_limit,
+                seconds=seconds,
             )
         case _:
             raise LlmError("the server's response isn't a chat completion")

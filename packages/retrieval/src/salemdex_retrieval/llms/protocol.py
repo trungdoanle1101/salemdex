@@ -11,7 +11,7 @@ backend can do.
 
 import itertools
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from salemdex_retrieval.checks import to_stripped_str
@@ -66,10 +66,15 @@ class LlmResponse:
         reached_output_limit: Whether the model stopped at `max_output_tokens`
             instead of finishing. A cut-off passage may still serve; cut-off JSON
             won't parse, and saying so points at the fix, a higher limit.
+        seconds: How long the caller waited for the reply, measured by the adapter:
+            the model's own work, and any time the server spent loading it or
+            queueing the call. Left out when replies are compared: the same reply
+            never takes exactly the same time twice.
     """
 
     text: str
     reached_output_limit: bool
+    seconds: float = field(compare=False)
 
 
 class Llm(Protocol):
@@ -123,7 +128,8 @@ class Llm(Protocol):
                 a server can ignore the schema, and a cut-off reply doesn't parse.
 
         Returns:
-            The reply: its text, unparsed, and whether it was cut off.
+            The reply: its text, unparsed, whether it was cut off, and how long it
+            took.
 
         Raises:
             ValueError: `messages` isn't in the order above.

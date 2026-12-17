@@ -668,7 +668,7 @@ response = llm.generate(
     system_prompt="Answer briefly.",
     max_output_tokens=100,
 )
-print(response.text, response.reached_output_limit)
+print(response.text, response.reached_output_limit, response.seconds)
 ```
 
 Close the engine before the LLM: `llm.close()` comes last.

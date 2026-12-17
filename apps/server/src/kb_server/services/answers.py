@@ -171,6 +171,8 @@ class AnswerService:
             raise AnswerUnavailable(
                 "the answering model gave no reply; try again later"
             ) from error
+        # Before the reply is checked: an empty one can take just as long
+        logger.info("the answering model replied in %.1f s", response.seconds)
         text = response.text.strip()
         if not text:
             raise AnswerUnavailable("the answering model replied with nothing")

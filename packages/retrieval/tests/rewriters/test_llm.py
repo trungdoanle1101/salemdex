@@ -132,7 +132,9 @@ FAILED_REPLIES = [
     pytest.param(LlmError("timed out"), "no reply", id="no reply"),
     pytest.param("  ", "empty", id="an empty reply"),
     pytest.param(
-        LlmResponse(text='{"queries": ["cấp lại', reached_output_limit=True),
+        LlmResponse(
+            text='{"queries": ["cấp lại', reached_output_limit=True, seconds=0.0
+        ),
         "cut off at 300 tokens",
         id="cut off",
     ),
@@ -176,7 +178,7 @@ def test_a_reply_that_isnt_json_is_chained_as_the_cause() -> None:
 def test_an_empty_reply_cut_off_at_the_token_limit_is_reported_as_cut_off() -> None:
     # A reasoning model can spend the whole limit thinking and write nothing: the
     # fix is a higher limit or an instruct model, so the message must say cut off
-    thought_too_long = LlmResponse(text="", reached_output_limit=True)
+    thought_too_long = LlmResponse(text="", reached_output_limit=True, seconds=0.0)
 
     with pytest.raises(RewriteError, match="cut off at 300 tokens"):
         hyde(FakeLlm([thought_too_long])).rewrite(QUERY)

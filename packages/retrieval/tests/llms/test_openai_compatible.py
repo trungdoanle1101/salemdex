@@ -11,6 +11,7 @@ import json
 import math
 import os
 import threading
+import time
 from collections.abc import Callable
 
 import httpx
@@ -221,13 +222,31 @@ def test_messages_out_of_order_are_refused_before_anything_is_sent() -> None:
 def test_a_finished_reply_is_its_text() -> None:
     reply = ask(llm_on(answering(completion("hạn chót nộp hồ sơ"))))
 
-    assert reply == LlmResponse(text="hạn chót nộp hồ sơ", reached_output_limit=False)
+    assert reply.text == "hạn chót nộp hồ sơ"
+    assert not reply.reached_output_limit
 
 
 def test_a_reply_stopped_at_the_token_limit_says_so() -> None:
     reply = ask(llm_on(answering(completion("hạn ch", finish_reason="length"))))
 
-    assert reply == LlmResponse(text="hạn ch", reached_output_limit=True)
+    assert reply.text == "hạn ch"
+    assert reply.reached_output_limit
+
+
+def test_a_reply_says_how_long_the_server_took(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A clock that moves only while the server works, so the time is exact
+    now = 100.0
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+
+    def slow_server(request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        now += 3.0
+        return httpx.Response(200, json=completion())
+
+    llm = llm_on(slow_server)
+
+    # Each reply has its own time, not the time since the first call
+    assert [ask(llm).seconds, ask(llm).seconds] == [3.0, 3.0]
 
 
 def test_a_reply_without_content_is_empty_text() -> None:

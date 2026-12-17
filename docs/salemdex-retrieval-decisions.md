@@ -2178,7 +2178,7 @@ several, and the reranker reads every chunk too.
     `llms/` imports no role; the roles' adapters live with their roles
     (`rewriters/llm.py`), as `rerankers/huggingface.py` does.
   - **The call:** `generate(messages, *, system_prompt, max_output_tokens, temperature,
-    output_schema) -> LlmResponse(text, reached_output_limit)`.
+    output_schema) -> LlmResponse(text, reached_output_limit, seconds)`.
     - Messages are `user` and `assistant` turns, so few-shot answers and, later,
       conversations are real turns; `check_messages` holds the order every backend
       takes (from a user turn to a user turn, alternating). The system prompt is its own
@@ -2189,6 +2189,9 @@ several, and the reranker reads every chunk too.
       adapter wraps it as its backend expects. The reply comes back as text: the role
       parses and checks it, since only the role knows what a usable reply is, and a
       server may ignore the schema.
+    - `seconds` (2026-12-17) is how long the caller waited, loading and queueing
+      included. Each adapter measures it and it has no default, so none can forget, and
+      callers time nothing themselves. A failed call raises, so it has no time.
     - `reached_output_limit` tells a cut-off reply from a finished one. Refusals and
       content filters raise instead.
     - Left out until a caller needs them: streaming, tools, images, token counts (the

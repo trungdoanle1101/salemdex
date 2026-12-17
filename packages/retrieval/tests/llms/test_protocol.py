@@ -1,9 +1,14 @@
 """The messages sent to an LLM: each message's checks, and the order every backend
-accepts (`check_messages`)."""
+accepts (`check_messages`); and what makes two of its replies equal."""
 
 import pytest
 
-from salemdex_retrieval.llms.protocol import LlmMessage, MessageRole, check_messages
+from salemdex_retrieval.llms.protocol import (
+    LlmMessage,
+    LlmResponse,
+    MessageRole,
+    check_messages,
+)
 
 
 def conversation(*roles: MessageRole) -> list[LlmMessage]:
@@ -98,3 +103,13 @@ def test_a_conversation_with_two_messages_of_one_role_in_a_row_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match="alternate"):
         check_messages(conversation(*roles))
+
+
+# A reply
+
+
+def test_two_replies_that_differ_only_in_their_time_are_equal() -> None:
+    slow = LlmResponse(text="thời hạn", reached_output_limit=False, seconds=9.0)
+    fast = LlmResponse(text="thời hạn", reached_output_limit=False, seconds=1.0)
+
+    assert slow == fast

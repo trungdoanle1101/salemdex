@@ -1,5 +1,6 @@
 """Answering: which passages an answer is written from, and when no answer is written."""
 
+import logging
 import unicodedata
 from collections.abc import Callable
 
@@ -328,7 +329,11 @@ def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_
     service, _ = answer_with_fake_model(
         search_service,
         replies=[
-            LlmResponse(text="Mỗi năm được 12 ngày [1], trừ", reached_output_limit=True)
+            LlmResponse(
+                text="Mỗi năm được 12 ngày [1], trừ",
+                reached_output_limit=True,
+                seconds=0.0,
+            )
         ],
     )
 
@@ -339,12 +344,34 @@ def test_an_answer_the_model_stopped_at_its_output_limit_is_kept_and_marked_cut_
     assert len(answer.passages) == 1
 
 
+def test_how_long_the_model_took_is_logged_once_without_the_answers_text(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))
+    reply = LlmResponse(
+        text="Mỗi năm được 12 ngày [1].", reached_output_limit=False, seconds=37.5
+    )
+    service, _ = answer_with_fake_model(search_service, replies=[reply])
+
+    with caplog.at_level(logging.INFO, logger="kb_server"):
+        service.answer(reader, QUESTION)
+
+    times = [record for record in caplog.records if "37.5" in record.getMessage()]
+    assert len(times) == 1
+    assert "Mỗi năm" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "reply",
     [
         LlmError("the server is down"),
         "   ",
-        LlmResponse(text="", reached_output_limit=True),
+        LlmResponse(text="", reached_output_limit=True, seconds=0.0),
     ],
     ids=["model error", "blank reply", "empty reply"],
 )

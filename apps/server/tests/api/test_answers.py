@@ -219,7 +219,11 @@ def test_a_chat_cut_off_at_the_output_limit_says_so_before_its_sources(
 ) -> None:
     answer_service, _ = answer_with_fake_model(
         search_service,
-        replies=[LlmResponse(text="Mỗi năm được 12 [1]", reached_output_limit=True)],
+        replies=[
+            LlmResponse(
+                text="Mỗi năm được 12 [1]", reached_output_limit=True, seconds=0.0
+            )
+        ],
     )
     app = create_app(
         open_webui_services,

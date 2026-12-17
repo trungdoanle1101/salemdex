@@ -28,13 +28,20 @@ def test_each_call_gets_the_next_reply_in_order() -> None:
 def test_a_text_reply_is_a_finished_reply() -> None:
     reply = ask(FakeLlm(["hạn chót nộp hồ sơ"]))
 
-    assert reply == LlmResponse(text="hạn chót nộp hồ sơ", reached_output_limit=False)
+    assert reply.text == "hạn chót nộp hồ sơ"
+    assert not reply.reached_output_limit
+
+
+def test_a_text_reply_takes_no_time() -> None:
+    assert ask(FakeLlm(["hạn chót nộp hồ sơ"])).seconds == 0.0
 
 
 def test_a_whole_response_is_given_as_it_is_so_a_cut_off_reply_can_be_scripted() -> (
     None
 ):
-    cut_off = LlmResponse(text='{"queries": ["hạn ch', reached_output_limit=True)
+    cut_off = LlmResponse(
+        text='{"queries": ["hạn ch', reached_output_limit=True, seconds=2.5
+    )
 
     assert ask(FakeLlm([cut_off])) is cut_off
 

@@ -677,7 +677,8 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
 
   Nothing found → a fixed answer, no model call. The model failing or replying with
   nothing → 503 `answer_unavailable`, its error type logged, never its message. The log
-  says which path answered (quoted or written) and how many passages it cited.
+  says which path answered (quoted or written), how many passages it cited, and how
+  long the model took.
 - **A document's title is part of every passage the model reads,** on the source line
   ("Quy định quản lý kiến trúc CNTT › … › Điều 2. …"). A title typed without
   diacritics made a 4B model decide a passage wasn't about the document the question

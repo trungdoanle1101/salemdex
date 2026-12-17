@@ -58,13 +58,11 @@ What a production system has and we don't, most important first.
 1. **It never says "nothing relevant".** A search always returns its best, even when nothing
    answers the question. An answer built on that is the worst failure. It needs a score on a
    known scale, and a cut-off set from questions with no answer.
-2. **Model calls outside the stages aren't timed.** A search times its own stages
-   (`stage_timings`), but not:
-   - the LLM writing an answer, the server's only LLM call: a `seconds` on `LlmResponse`,
-     filled in by the adapter, so callers measure nothing themselves;
-   - the rewriters: `rewrite_seconds` on the result, by name. Wait until rewrites are tried.
-
-   The server logs no times yet, the stages' included.
+2. **Some times aren't recorded yet.**
+   - The server logs how long the answering model took, but not a search's
+     `stage_timings`.
+   - The rewriters aren't timed: `rewrite_seconds` on the result, by name. Wait until
+     rewrites are tried.
 3. **A failing model fails the search.** Only rewrites carry on. Decide for the rest; see
    [When a reranker fails](#when-a-reranker-fails).
 4. **`limit` counts passages, not words.** An LLM's context is limited by text.
