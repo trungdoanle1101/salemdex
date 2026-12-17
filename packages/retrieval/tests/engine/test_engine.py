@@ -456,6 +456,7 @@ def test_executing_a_statement_gives_the_one_search_it_ran() -> None:
     assert search_result.query == "leave days"
     assert ids(search_result.passages) == [A.id, B.id]
     assert result.passages == search_result.passages
+    assert result.failed_decompositions == {}
 
 
 def test_a_statement_that_finds_nothing_still_gives_its_search() -> None:

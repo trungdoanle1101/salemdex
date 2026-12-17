@@ -5,14 +5,12 @@ While a statement runs, the engine moves candidates from stage to stage, and eac
 stage that ranks a candidate adds an entry to its trail, never changing an earlier
 one. A candidate that passes the final gate becomes a passage. A `SearchResult` holds
 one search's passages, beside the `Stretch`es their window chunks are arranged into
-(`engine.stretches`). `PreparedStatement.execute` returns an `ExecutionResult`, which
-holds the result of each search that ran.
+(`engine.stretches`). Every `execute` returns an `ExecutionResult`, which holds the
+result of each search that ran: one for a plain statement, one per decomposed query for
+a fanned-out one (`fan_out`).
 
 A trail holds scan names, ranks and scores, never text, so it can always be logged,
 and it answers "why is this passage here?" stage by stage.
-
-A fanned-out statement (`fan_out`) returns a `DecomposedSearchResult` instead: one
-`SearchResult` per decomposed query, grouped, never merged.
 """
 
 from __future__ import annotations
@@ -145,17 +143,25 @@ class StageTiming:
 class ExecutionResult:
     """What executing a statement returns: the result of each search that ran.
 
-    Only the engine builds one. A plain statement runs one search.
+    Only the engine builds one. A plain statement runs one search, a fanned-out one a
+    search per decomposed query.
 
     Attributes:
         searches: One per search, in the order they ran; never empty. A search that
             found nothing is here too, without passages.
+        failed_decompositions: Why each decomposer that failed did, by its name:
+            `"late"`, `"refused"` or `"error"` (`RewriteFailure`). The query as asked
+            was searched instead, so without this it looks like a query that didn't
+            split. Empty when none failed, and always for a plain statement. A
+            search's own failed rewrites are on its result. Safe to log: names and
+            codes, never text.
 
     Raises:
         ValueError: `searches` is empty.
     """
 
     searches: tuple[SearchResult, ...]
+    failed_decompositions: Mapping[str, RewriteFailure]
 
     def __post_init__(self) -> None:
         if not self.searches:
@@ -222,59 +228,6 @@ class SearchResult:
     rewrites: Mapping[str, tuple[str, ...]]
     failed_rewrites: Mapping[str, RewriteFailure]
     stage_timings: tuple[StageTiming, ...] = field(compare=False)
-
-
-@dataclass(frozen=True, kw_only=True)
-class DecomposedQuery:
-    """One query a fanned-out search ran, and what its statement returned.
-
-    Attributes:
-        query: The text the statement ran for: one of the decomposer's texts, or the
-            query as asked when the decomposition failed. Built from the asker's
-            query and may quote it, so log positions, not texts.
-        result: The statement's result for it; its trail labels name this query as
-            `Decomposed(rewriter, position)`, or `AsAsked` after a failure.
-    """
-
-    query: str
-    result: SearchResult
-
-
-@dataclass(frozen=True, kw_only=True)
-class DecomposedSearchResult:
-    """What a fanned-out search returns: one result per decomposed query, grouped.
-
-    Only the engine builds one, when a `DecomposedStatement` runs. Results are never
-    merged: a passage two decomposed queries found is in both.
-
-    Attributes:
-        decomposed_queries: One per query the statement ran for, in the decomposer's
-            order (main text first); never empty. A single one is either a question
-            that didn't split or a failed decomposition: `decomposition_failure`
-            tells them apart.
-        decomposition_failure: Why the decomposer failed (`"late"`, `"refused"` or
-            `"error"`), the statement then running once on the query as asked; None
-            when it gave at least one text. The wrapped statement's own rewrite
-            failures are on each result's `failed_rewrites`.
-    """
-
-    decomposed_queries: tuple[DecomposedQuery, ...]
-    decomposition_failure: RewriteFailure | None
-
-    def __post_init__(self) -> None:
-        """Check that it holds at least one decomposed query, and one after a failure.
-
-        Raises:
-            ValueError: `decomposed_queries` is empty, or holds more than one while
-                `decomposition_failure` is set.
-        """
-        if not self.decomposed_queries:
-            raise ValueError("decomposed_queries must not be empty")
-        if self.decomposition_failure is not None and len(self.decomposed_queries) != 1:
-            raise ValueError(
-                "a failed decomposition runs one query, the query as asked; "
-                f"got {len(self.decomposed_queries)}"
-            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -438,8 +391,7 @@ class Decomposed:
         rewriter: The decomposer's registered name, the statement's
             `query_decomposed_by`.
         position: The query's place among the decomposer's texts, counted from 0:
-            `DecomposedSearchResult.decomposed_queries[position]` holds it and its
-            result.
+            `ExecutionResult.searches[position]` holds it and what it found.
     """
 
     rewriter: str

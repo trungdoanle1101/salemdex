@@ -158,9 +158,14 @@ def a_search(*passages: Passage) -> SearchResult:
     )
 
 
+def an_execution(*searches: SearchResult) -> ExecutionResult:
+    """Return the result of an execution that ran `searches`, in that order."""
+    return ExecutionResult(searches=searches, failed_decompositions={})
+
+
 def test_an_execution_holds_at_least_one_search() -> None:
     with pytest.raises(ValueError, match="searches"):
-        ExecutionResult(searches=())
+        an_execution()
 
 
 def test_an_executions_passages_are_its_searches_in_order_never_sorted_by_score() -> (
@@ -169,7 +174,7 @@ def test_an_executions_passages_are_its_searches_in_order_never_sorted_by_score(
     # Each search scored against its own query, so their scores don't compare
     low, high = a_passage(CHUNK, score=0.1), a_passage(AFTER, score=0.9)
 
-    result = ExecutionResult(searches=(a_search(low), a_search(high)))
+    result = an_execution(a_search(low), a_search(high))
 
     assert result.passages == (low, high)
 
@@ -179,7 +184,7 @@ def test_a_chunk_several_searches_found_is_one_passage_where_it_first_appears() 
     # The same chunk, scored differently by each search: two different passages
     first, again = a_passage(CHUNK, score=0.2), a_passage(CHUNK, score=0.9)
 
-    result = ExecutionResult(searches=(a_search(before, first), a_search(again, after)))
+    result = an_execution(a_search(before, first), a_search(again, after))
 
     assert result.passages == (before, first, after)
     assert result.searches[1].passages == (again, after)
@@ -188,7 +193,7 @@ def test_a_chunk_several_searches_found_is_one_passage_where_it_first_appears() 
 def test_searches_that_found_nothing_stay_and_add_no_passages() -> None:
     found = a_passage(CHUNK)
 
-    result = ExecutionResult(searches=(a_search(), a_search(found)))
+    result = an_execution(a_search(), a_search(found))
 
     assert len(result.searches) == 2
     assert result.passages == (found,)

@@ -248,7 +248,7 @@ def test_each_decomposed_query_has_the_timings_of_its_own_run(clock: Clock) -> N
             fan_out(statement, query_decomposed_by="rewriter")
         ).execute("q", limit=5, where=PUBLIC)
 
-    assert [places(query.result) for query in result.decomposed_queries] == [
+    assert [places(search_result) for search_result in result.searches] == [
         [((), Retrieve(scans=(DENSE,))), ((), Take())],
         [((), Retrieve(scans=(DENSE,))), ((), Take())],
     ]

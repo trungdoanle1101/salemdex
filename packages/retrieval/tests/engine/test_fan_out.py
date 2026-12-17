@@ -11,8 +11,7 @@ from salemdex_retrieval.engine.engine import PreparedDecomposedStatement
 from salemdex_retrieval.engine.results import (
     AsAsked,
     Decomposed,
-    DecomposedQuery,
-    DecomposedSearchResult,
+    ExecutionResult,
     Found,
     QueryLabel,
     Reranked,
@@ -96,9 +95,9 @@ def reranked_labels(result: SearchResult) -> set[QueryLabel]:
     }
 
 
-def queries(result: DecomposedSearchResult) -> list[str]:
-    """Return the text each decomposed query ran for, in order."""
-    return [decomposed.query for decomposed in result.decomposed_queries]
+def queries(result: ExecutionResult) -> list[str]:
+    """Return the text each search ran for, in order."""
+    return [search_result.query for search_result in result.searches]
 
 
 # Building a fan-out
@@ -219,8 +218,7 @@ def test_the_statement_runs_once_for_each_decomposed_query_in_the_decomposers_or
     assert splitter.queries == [QUERY]
     assert embedder.calls == [("queries", [FIRST]), ("queries", [SECOND])]
     assert queries(result) == [FIRST, SECOND]
-    assert [d.result.query for d in result.decomposed_queries] == [FIRST, SECOND]
-    assert result.decomposition_failure is None
+    assert result.failed_decompositions == {}
 
 
 def test_what_each_decomposed_query_found_is_labelled_with_its_place() -> None:
@@ -229,13 +227,9 @@ def test_what_each_decomposed_query_found_is_labelled_with_its_place() -> None:
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    first, second = result.decomposed_queries
-    assert found_labels(first.result) == {
-        Decomposed(rewriter="subquestions", position=0)
-    }
-    assert found_labels(second.result) == {
-        Decomposed(rewriter="subquestions", position=1)
-    }
+    first, second = result.searches
+    assert found_labels(first) == {Decomposed(rewriter="subquestions", position=0)}
+    assert found_labels(second) == {Decomposed(rewriter="subquestions", position=1)}
 
 
 def test_a_rewrite_under_a_fan_out_reads_each_decomposed_query_and_names_it() -> None:
@@ -249,15 +243,15 @@ def test_a_rewrite_under_a_fan_out_reads_each_decomposed_query_and_names_it() ->
 
     # The rewrites run at once, on threads, so they may start in either order
     assert sorted(hyde.queries) == sorted([FIRST, SECOND])
-    for position, decomposed in enumerate(result.decomposed_queries):
-        assert found_labels(decomposed.result) == {
+    for position, search_result in enumerate(result.searches):
+        assert found_labels(search_result) == {
             Rewritten(
                 rewriter="hyde",
                 position=0,
                 original=Decomposed(rewriter="subquestions", position=position),
             )
         }
-        assert decomposed.result.rewrites == {"hyde": (HYDE_TEXT,)}
+        assert search_result.rewrites == {"hyde": (HYDE_TEXT,)}
 
 
 def test_a_rerank_under_a_fan_out_judges_against_each_decomposed_query() -> None:
@@ -272,13 +266,9 @@ def test_a_rerank_under_a_fan_out_judges_against_each_decomposed_query() -> None
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert reranker.queries == [FIRST, SECOND]
-    first, second = result.decomposed_queries
-    assert reranked_labels(first.result) == {
-        Decomposed(rewriter="subquestions", position=0)
-    }
-    assert reranked_labels(second.result) == {
-        Decomposed(rewriter="subquestions", position=1)
-    }
+    first, second = result.searches
+    assert reranked_labels(first) == {Decomposed(rewriter="subquestions", position=0)}
+    assert reranked_labels(second) == {Decomposed(rewriter="subquestions", position=1)}
 
 
 def test_a_rerank_whose_rewrite_failed_judges_against_the_decomposed_query() -> None:
@@ -296,10 +286,8 @@ def test_a_rerank_whose_rewrite_failed_judges_against_the_decomposed_query() -> 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert reranker.queries == [FIRST]
-    [only] = result.decomposed_queries
-    assert reranked_labels(only.result) == {
-        Decomposed(rewriter="subquestions", position=0)
-    }
+    [only] = result.searches
+    assert reranked_labels(only) == {Decomposed(rewriter="subquestions", position=0)}
 
 
 def test_a_decomposed_querys_failed_rewrite_stays_on_its_own_result() -> None:
@@ -314,9 +302,9 @@ def test_a_decomposed_querys_failed_rewrite_stays_on_its_own_result() -> None:
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.decomposition_failure is None
-    for decomposed in result.decomposed_queries:
-        assert decomposed.result.failed_rewrites == {"hyde": "error"}
+    assert result.failed_decompositions == {}
+    for search_result in result.searches:
+        assert search_result.failed_rewrites == {"hyde": "error"}
 
 
 def test_every_decomposed_querys_rewrites_run_at_once() -> None:
@@ -333,8 +321,8 @@ def test_every_decomposed_querys_rewrites_run_at_once() -> None:
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    for decomposed in result.decomposed_queries:
-        assert decomposed.result.rewrites == {"hyde": (HYDE_TEXT,)}
+    for search_result in result.searches:
+        assert search_result.rewrites == {"hyde": (HYDE_TEXT,)}
 
 
 def test_each_decomposed_query_holds_the_rewrites_of_its_own_text() -> None:
@@ -345,7 +333,7 @@ def test_each_decomposed_query_holds_the_rewrites_of_its_own_text() -> None:
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert [d.result.rewrites for d in result.decomposed_queries] == [
+    assert [search_result.rewrites for search_result in result.searches] == [
         {"hyde": (f"{FIRST} (hyde)",)},
         {"hyde": (f"{SECOND} (hyde)",)},
     ]
@@ -371,7 +359,7 @@ def test_a_decomposition_giving_one_text_runs_it_and_reports_no_failure() -> Non
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     assert queries(result) == [FIRST]
-    assert result.decomposition_failure is None
+    assert result.failed_decompositions == {}
 
 
 def test_the_limit_applies_to_each_decomposed_query() -> None:
@@ -380,7 +368,7 @@ def test_the_limit_applies_to_each_decomposed_query() -> None:
 
     result = engine.prepare(statement).execute(QUERY, limit=1, where=PUBLIC)
 
-    assert [len(d.result.passages) for d in result.decomposed_queries] == [1, 1]
+    assert [len(search_result.passages) for search_result in result.searches] == [1, 1]
 
 
 # A decomposition that fails
@@ -404,11 +392,11 @@ def test_a_failed_decomposition_runs_the_statement_once_on_the_query_as_asked(
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.decomposition_failure == "error"
+    assert result.failed_decompositions == {"subquestions": "error"}
     assert queries(result) == [QUERY]
     assert embedder.calls == [("queries", [QUERY])]
-    [only] = result.decomposed_queries
-    assert found_labels(only.result) == {AsAsked()}
+    [only] = result.searches
+    assert found_labels(only) == {AsAsked()}
 
 
 def test_a_decomposition_past_the_deadline_fails_as_late(
@@ -422,7 +410,7 @@ def test_a_decomposition_past_the_deadline_fails_as_late(
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.decomposition_failure == "late"
+    assert result.failed_decompositions == {"subquestions": "late"}
     assert queries(result) == [QUERY]
 
 
@@ -440,11 +428,11 @@ def test_a_late_decomposition_leaves_no_time_for_the_rewrites_after_it(
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
     # The two waits share one deadline: the decomposition used all of it
-    assert result.decomposition_failure == "late"
+    assert result.failed_decompositions == {"subquestions": "late"}
     assert hyde.queries == []
-    [only] = result.decomposed_queries
-    assert only.result.failed_rewrites == {"hyde": "late"}
-    assert found_labels(only.result) == {AsAsked()}
+    [only] = result.searches
+    assert only.failed_rewrites == {"hyde": "late"}
+    assert found_labels(only) == {AsAsked()}
 
 
 def test_a_decomposition_finding_every_slot_taken_is_refused(
@@ -462,7 +450,7 @@ def test_a_decomposition_finding_every_slot_taken_is_refused(
 
     result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-    assert result.decomposition_failure == "refused"
+    assert result.failed_decompositions == {"subquestions": "refused"}
     assert splitter.queries == []
     assert queries(result) == [QUERY]
 
@@ -505,33 +493,32 @@ def test_a_fan_outs_inputs_are_checked_before_the_decomposer_runs(
     assert splitter.queries == []
 
 
-# The result and its label
+# The result and its labels
 
 
-def a_result() -> SearchResult:
-    return SearchResult(
-        query=FIRST,
-        passages=(),
-        stretches=(),
-        rewrites={},
-        failed_rewrites={},
-        stage_timings=(),
-    )
+def test_a_chunk_two_decomposed_queries_found_is_one_passage_of_the_whole_result() -> (
+    None
+):
+    engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
+    statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
+
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+
+    first, second = result.searches
+    found_first = {passage.chunk.id for passage in first.passages}
+    assert found_first
+    assert found_first == {passage.chunk.id for passage in second.passages}
+    assert result.passages == first.passages
 
 
-def test_a_decomposed_result_holds_at_least_one_decomposed_query() -> None:
-    with pytest.raises(ValueError, match="decomposed_queries"):
-        DecomposedSearchResult(decomposed_queries=(), decomposition_failure=None)
+def test_the_failed_decompositions_on_a_result_cannot_be_changed() -> None:
+    engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
+    statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
+    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
 
-def test_a_failed_decomposition_result_holds_exactly_one_query() -> None:
-    two = (
-        DecomposedQuery(query=FIRST, result=a_result()),
-        DecomposedQuery(query=SECOND, result=a_result()),
-    )
-
-    with pytest.raises(ValueError, match="got 2"):
-        DecomposedSearchResult(decomposed_queries=two, decomposition_failure="late")
+    with pytest.raises(TypeError):
+        result.failed_decompositions["subquestions"] = "late"  # type: ignore[index]
 
 
 def test_a_decomposed_label_needs_a_position_of_at_least_0() -> None:

@@ -60,8 +60,6 @@ from salemdex_retrieval.engine.results import (
     AS_ASKED,
     Candidate,
     Decomposed,
-    DecomposedQuery,
-    DecomposedSearchResult,
     ExecutionResult,
     OriginalQuery,
     Rewritten,
@@ -508,7 +506,8 @@ class PreparedStatement:
                     rewritten=rewrites,
                     query_label=AS_ASKED,
                 ),
-            )
+            ),
+            failed_decompositions=MappingProxyType({}),
         )
 
     def _check_inputs(self, query: str, *, limit: int | None, where: Filter) -> str:
@@ -791,7 +790,7 @@ class PreparedDecomposedStatement:
 
     def execute(
         self, query: str, *, limit: int | None, where: Filter
-    ) -> DecomposedSearchResult:
+    ) -> ExecutionResult:
         """Decompose `query`, and run the statement once for each decomposed query.
 
         The inputs are checked before any model is called or any index is read. The
@@ -803,7 +802,7 @@ class PreparedDecomposedStatement:
         `PreparedStatement.execute` does, with its trail labels naming it
         (`Decomposed`). A decomposition that fails (`"late"`, `"refused"` or
         `"error"`, as a rewrite does) runs the statement once on the query as asked,
-        with the failure in `decomposition_failure`.
+        with the failure in `failed_decompositions`.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
@@ -813,8 +812,7 @@ class PreparedDecomposedStatement:
                 in every decomposed query's run.
 
         Returns:
-            One result per decomposed query, in the decomposer's order, grouped,
-            never merged.
+            One search per decomposed query, in `searches`, in the decomposer's order.
 
         Raises:
             TypeError: As `PreparedStatement.execute`; the decomposer's reply is
@@ -843,23 +841,16 @@ class PreparedDecomposedStatement:
             rewriters_used=prepared._rewriters_used,
             deadline=deadline,
         )
-        decomposed_queries = tuple(
-            DecomposedQuery(
-                query=text,
-                result=prepared._execute(
-                    text,
-                    limit=limit,
-                    where=where,
-                    rewritten=rewritten,
-                    query_label=label,
-                ),
+        searches = tuple(
+            prepared._execute(
+                text, limit=limit, where=where, rewritten=rewritten, query_label=label
             )
             for (text, label), rewritten in zip(labeled, rewrites_each, strict=True)
         )
 
-        return DecomposedSearchResult(
-            decomposed_queries=decomposed_queries,
-            decomposition_failure=decomposition.failed_rewrites.get(decomposer),
+        return ExecutionResult(
+            searches=searches,
+            failed_decompositions=decomposition.failed_rewrites,
         )
 
     @classmethod

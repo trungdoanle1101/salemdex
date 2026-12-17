@@ -928,8 +928,8 @@ union(
 
   statement = fan_out(per_query, query_decomposed_by="subquestions")  # DecomposedStatement
   result = engine.prepare(statement).execute(question, limit=3, where=access)
-  for decomposed in result.decomposed_queries:        # DecomposedSearchResult
-      decomposed.query, decomposed.result.passages    # an ordinary SearchResult each
+  for search_result in result.searches:           # an ordinary SearchResult each
+      search_result.query, search_result.passages
   ```
 
   - **One rule: inside `fan_out`, each decomposed query is the query.** The rest follows
@@ -953,8 +953,8 @@ union(
     replacing the step `Query.for_each_query` of 2026-12-04). `fan_out` takes a
     `Statement` and returns a `DecomposedStatement`; `Engine.prepare` is overloaded on
     its argument's type (`Statement` → `PreparedStatement`, `DecomposedStatement` →
-    `PreparedDecomposedStatement`), and the second's `execute` returns a
-    `DecomposedSearchResult`. Why:
+    `PreparedDecomposedStatement`), and both `execute`s return an `ExecutionResult`
+    ("One result for every execution", below). Why:
     - **Any statement can be fanned out,** a union with a branch on the query as asked
       included. As a step, a decomposed chain was a straight line (`union` took
       undecomposed branches only), so it couldn't keep that branch: a failed HyDE
@@ -1004,14 +1004,33 @@ union(
     `queries_rewritten_by=`, which loses "decomposed" and doesn't say the texts are
     kept apart; `across=`, which on its own doesn't say it names a rewriter;
     `decomposer=`, outside the `…_by` family.
+  - **One result for every execution** (decided 2026-12-17, replacing
+    `DecomposedSearchResult` and its `DecomposedQuery`). Every `execute` returns an
+    `ExecutionResult`, whose `searches` holds one `SearchResult` per search that ran: one
+    for a plain statement, one per decomposed query here. Why: several results were
+    treated as another kind of thing than one, so a fan-out had a result type of its own,
+    and neither a fallback nor a route over whole searches could have held one. With one
+    type, they can.
+    - **`passages` joins the searches' passages in order, each chunk once,** worked out
+      from `searches`, so the two can't disagree. It isn't one ranking: each search scored
+      against its own query. Nothing is fused, and `searches` still says which query found
+      what.
+    - **`failed_decompositions` is a mapping, name → code,** like `failed_rewrites`, and
+      not a single code, since an execution may come to hold several decomposers. It isn't
+      called `failed_rewrites`: on the whole result, that would read as covering every
+      search's rewrites, which stay on each `SearchResult`.
+    - **Learnt from other frameworks:** LangChain's and LlamaIndex's retrievers and
+      Elasticsearch's nest because a combination returns the type its parts do. Merging
+      into one list, they lose which query found what; LangGraph's router example keeps it
+      by tagging each result.
   - **The names:**
 
     | Piece | Name |
     |---|---|
     | function | `fan_out(statement, /, *, query_decomposed_by: str) -> DecomposedStatement`, naming a rewriter in `query_rewriters` |
     | statement | `DecomposedStatement`: `statement` (the wrapped `Statement`) and `query_decomposed_by`; frozen, compared by value, not a state (no step follows it) |
-    | prepared | `PreparedDecomposedStatement`, built only by `Engine.prepare`, as `PreparedStatement` is; `execute(query, *, limit, where) -> DecomposedSearchResult` |
-    | result | `DecomposedSearchResult`: `decomposed_queries`, a tuple of `DecomposedQuery(query, result)`, each `result` a `SearchResult`, `Decomposed(rewriter, position)` naming its place; `decomposition_failure`, the decomposer's `RewriteFailure` code, or None when it gave texts |
+    | prepared | `PreparedDecomposedStatement`, built only by `Engine.prepare`, as `PreparedStatement` is; `execute(query, *, limit, where) -> ExecutionResult` |
+    | result | `ExecutionResult`: `searches`, a `SearchResult` per decomposed query, `Decomposed(rewriter, position)` naming its place; `failed_decompositions`, the decomposer's name → its `RewriteFailure` code, empty when it gave texts |
     | trail label | `Decomposed(rewriter, position)`, a query label beside `AsAsked` and `Rewritten`; `Rewritten.original: AsAsked \| Decomposed` |
 
     No protocol, mapping, cap or adapter of its own (decided 2026-12-04, first designed
@@ -1040,9 +1059,9 @@ union(
       group beside the trail: knowledge living outside it.
     - **A trail read alone is complete,** in names and positions only, so still safe to
       log. Texts stay on the result, as for rewrites: `Rewritten(r, p, original=AsAsked())`
-      → `result.rewrites[r][p]`; `Decomposed(r, p)` →
-      `result.decomposed_queries[p].query`; a rewrite of a decomposed query →
-      `result.decomposed_queries[p].result.rewrites[r][…]`.
+      → `result.searches[0].rewrites[r][p]`; `Decomposed(r, p)` →
+      `result.searches[p].query`; a rewrite of a decomposed query →
+      `result.searches[p].rewrites[r][…]`.
     - **One level of nesting, by construction:** `fan_out` can't wrap a decomposed
       statement, so `original` is `AsAsked | Decomposed`, never a chain.
     - **Inside the engine:** each run gets its query's label beside its text, where it
@@ -1076,11 +1095,10 @@ union(
     replaying ends with `take()`, which builds a `Statement`; a `DecomposedStatement`'s
     check builds nothing.
   - **A decomposition that fails gives one decomposed query, the query as asked**, with
-    its code in the grouped result's `decomposition_failure` (a single optional code, not
-    a mapping: there is one decomposer, and the statement names it). Why this doesn't
-    contradict the rule for rewrites: a question that doesn't decompose is one query, so
-    this is a valid decomposition, not another search. Each decomposed query's own
-    rewrite failures stay on its own `SearchResult`.
+    its code in the result's `failed_decompositions`, under the decomposer's name.
+    Why this doesn't contradict the rule for rewrites: a question that doesn't decompose
+    is one query, so this is a valid decomposition, not another search. Each decomposed
+    query's own rewrite failures stay on its own `SearchResult`.
   - **The decomposition is a rewrite:** the rewriter's texts, in its order, are the
     decomposed queries, at most its `max_queries`, each costing a whole statement,
     rerank included. Its order may be shown: the protocol puts the main text first. A

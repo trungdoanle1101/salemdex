@@ -475,9 +475,9 @@ def fan_out(
 
     The fan-out pattern: a question asking several things ("compare A and B") is
     split, and each part runs the whole statement, rewrites and rerank included, so
-    each part's passages are ranked against that part. The results stay grouped by
-    decomposed query, never merged. A decomposition that fails runs the statement
-    once, on the query as asked.
+    each part's passages are ranked against that part. The result holds one search per
+    decomposed query, their rankings never fused. A decomposition that fails runs the
+    statement once, on the query as asked.
 
     Args:
         statement: The complete statement each decomposed query runs.

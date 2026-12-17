@@ -113,7 +113,7 @@ different question.
 split = LlmQueryRewriter(llm=chat, system_prompt=SPLIT, max_output_tokens=300, max_queries=4)
 # unchanged: a reply losing a term the question names exactly is refused, and the search
 # runs on the question as asked, as for any failed rewrite
-result.decomposition_failure      # "lost_terms", beside "late", "refused", "error"
+result.failed_decompositions      # {"split": "lost_terms"}, beside "late", "refused", "error"
 
 LlmQueryRewriter(..., keep_terms=None)        # opt out
 LlmQueryRewriter(..., keep_terms=my_terms)    # or the app's own: question -> terms

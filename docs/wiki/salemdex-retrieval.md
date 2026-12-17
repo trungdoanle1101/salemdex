@@ -533,7 +533,7 @@ Log these codes. Otherwise a broken model only shows up as slightly worse answer
 ### Split the question
 
 "How do I bake bread and how long do I simmer soup?" is two questions. `fan_out` runs the
-whole statement for each, and keeps the results apart.
+whole statement for each. The result has one search per part.
 
 ```python
 from salemdex_retrieval import fan_out
@@ -554,12 +554,16 @@ with Engine(
     result = engine.prepare(fan_out(each, query_decomposed_by="split")).execute(
         "how do I bake bread and how long do I simmer soup", limit=2, where=Everything()
     )
-for part in result.decomposed_queries:
-    print(part.query, len(part.result.passages))
+for part in result.searches:
+    print(part.query, len(part.passages))
 ```
 
-`limit` applies to each part. If the split fails, the search runs once on the original
-question, and `result.decomposition_failure` says why.
+- **`limit` applies to each part.**
+- **`result.passages` joins the parts,** each chunk once. It isn't one ranking: scores from
+  different parts can't be compared, so don't sort it by score.
+- **If the split fails,** the search runs once on the original question, and
+  `result.failed_decompositions` says why, with the same codes as a failed rewrite:
+  `{"split": "late"}`. Log it: otherwise it looks like a question that didn't need splitting.
 
 ## Keep answers safe
 

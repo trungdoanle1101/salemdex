@@ -6,9 +6,9 @@ or implement: the `Statement` a statement ends as, the `PreparedStatement` that
 `Engine.prepare` returns, the `ExecutionResult` it returns, holding a `SearchResult` per
 search, with its `Passage`s, their trail entries, its `Stretch`es and its
 `StageTiming`s, and the `Validity` port with `AlwaysValid`. For a fan-out, the
-`DecomposedStatement` `fan_out` returns, the `PreparedDecomposedStatement` it is
-prepared into, and the `DecomposedSearchResult` that returns, one `DecomposedQuery`
-per decomposed query, each labelled `Decomposed` in the trail.
+`DecomposedStatement` `fan_out` returns, and the `PreparedDecomposedStatement` it is
+prepared into, whose `ExecutionResult` holds a `SearchResult` per decomposed query, each
+labelled `Decomposed` in the trail.
 
 No `execute` function is exported: `PreparedStatement.execute` and
 `PreparedDecomposedStatement.execute` are the ways to run a statement, so none runs
@@ -22,8 +22,6 @@ from salemdex_retrieval.engine.engine import (
 from salemdex_retrieval.engine.results import (
     AsAsked,
     Decomposed,
-    DecomposedQuery,
-    DecomposedSearchResult,
     ExecutionResult,
     Found,
     Fused,
@@ -44,8 +42,6 @@ __all__ = [
     "AlwaysValid",
     "AsAsked",
     "Decomposed",
-    "DecomposedQuery",
-    "DecomposedSearchResult",
     "DecomposedStatement",
     "ExecutionResult",
     "Found",
