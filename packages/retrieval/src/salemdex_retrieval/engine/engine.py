@@ -38,6 +38,7 @@ stops (`close`, or a `with` block).
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field
@@ -64,6 +65,7 @@ from salemdex_retrieval.engine.results import (
     OriginalQuery,
     Rewritten,
     SearchResult,
+    StageTiming,
 )
 from salemdex_retrieval.engine.retrieves import QueryText, retrieve
 from salemdex_retrieval.engine.rewrites import Rewrites, rewrite_each, rewriters_used
@@ -545,15 +547,19 @@ class PreparedStatement:
         """
         index = self._engine._sources[self._statement.index].index
         *stages, last = self.statement.stages
+        stage_timings: list[StageTiming] = []
         [candidates] = self._execute_stages(
             stages,
             query=query,
             rewritten=rewritten,
             where=where,
             query_label=query_label,
+            branch=(),
+            stage_timings=stage_timings,
         )
         match last:
             case Take(window=window):
+                start = time.perf_counter()
                 passages = take(
                     candidates,
                     where=where,
@@ -562,11 +568,17 @@ class PreparedStatement:
                     validity=self._engine._validity,
                     limit=limit,
                 )
+                stage_timings.append(
+                    StageTiming(
+                        stage=last, branch=(), seconds=time.perf_counter() - start
+                    )
+                )
                 return SearchResult(
                     passages=tuple(passages),
                     stretches=arrange_stretches(passages, window=window),
                     rewrites=MappingProxyType(rewritten.rewrites),
                     failed_rewrites=MappingProxyType(rewritten.failed_rewrites),
+                    stage_timings=tuple(stage_timings),
                 )
             case _:
                 raise AssertionError("replay guarantees a Take ends every statement")
@@ -579,6 +591,8 @@ class PreparedStatement:
         rewritten: Rewrites,
         where: Filter,
         query_label: OriginalQuery,
+        branch: tuple[int, ...],
+        stage_timings: list[StageTiming],
     ) -> list[list[Candidate]]:
         """Return the candidate lists `stages` leave, a union's branches' side by side.
 
@@ -596,6 +610,10 @@ class PreparedStatement:
             where: The run's filter, applied inside every read of the index.
             query_label: `query`'s label, for the trail, and the `original` of
                 every rewrite's label.
+            branch: The chain's place among the unions around it, as
+                `StageTiming.branch`; `()` for the statement's own chain.
+            stage_timings: The run's list, which each stage's timing is appended to
+                as it ends, a union's branches' included.
 
         Raises:
             ValueError: An embedder or a reranker returned the wrong number of rows or
@@ -610,6 +628,7 @@ class PreparedStatement:
         # Found; none once its rewrite failed
         searched: tuple[QueryText, ...] = (QueryText(text=query, label=query_label),)
         for stage in stages:
+            start = time.perf_counter()
             match stage:
                 case WithSingleQuery(rewritten_by=rewriter):
                     texts = rewritten.rewrites.get(rewriter)
@@ -658,13 +677,15 @@ class PreparedStatement:
                 case Union(branches=branches):
                     lists = [
                         candidates
-                        for branch in branches
+                        for position, stages_of_branch in enumerate(branches)
                         for candidates in self._execute_stages(
-                            branch,
+                            stages_of_branch,
                             query=query,
                             rewritten=rewritten,
                             where=where,
                             query_label=query_label,
+                            branch=(*branch, position),
+                            stage_timings=stage_timings,
                         )
                     ]
                 case Merge(fusion=fusion):
@@ -696,6 +717,14 @@ class PreparedStatement:
                     raise AssertionError("replay puts Take only at the end")
                 case _:
                     assert_never(stage)
+            # A union's time is its branches', which time themselves; a rewrite ran
+            # before the stages, so its time here would make it look free
+            if not isinstance(stage, Union | WithSingleQuery | WithMultiQuery):
+                stage_timings.append(
+                    StageTiming(
+                        stage=stage, branch=branch, seconds=time.perf_counter() - start
+                    )
+                )
         return lists
 
     @classmethod

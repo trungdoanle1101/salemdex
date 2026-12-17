@@ -45,6 +45,7 @@ Entries keep the words of their day. Older ones say *source* where the code now 
   - [Statements and prepared statements](#statements-and-prepared-statements)
   - [What is checked, and when](#what-is-checked-and-when)
   - [Candidates: what flows between stages](#candidates-what-flows-between-stages)
+  - [Timing each stage](#timing-each-stage)
 - [Rewrites and branches](#rewrites-and-branches)
   - [Why branches](#why-branches)
   - [One rewriter protocol](#one-rewriter-protocol)
@@ -490,7 +491,7 @@ result   = prepared.execute(q, limit=10, where=access)    # each search
 - **The question never enters a statement,** so a logged statement can't reveal what an
   asker is after. Auditing questions is the app's choice: it stores them under its own rules
   (access, retention). The trace (planned: plain data per stage, ranked ids and scores, drop
-  counts, durations), like the trail, holds no text.
+  counts), like the trail and the timings ("Timing each stage"), holds no text.
 - **Composite stages:** a stage can contain stages (a merge over several sources, a union
   holding its branches' chains). That gives a
   tree, which covers fan-out and fan-in. There is no free-form graph of untyped nodes. Why: it
@@ -530,6 +531,40 @@ Candidate
 - The passage's single score is the last trail entry's ("The basic pipeline").
 - Rejected: only chunk + score (each stage overwrites the score, so history is lost); ids only
   with text loaded when needed (more complex loading, not needed at depth 50).
+
+### Timing each stage
+
+**Problem:** choosing a rerank depth needs the rerank's own time, and only the whole
+search could be timed from outside. Built 2026-12-17:
+
+```python
+for timing in result.stage_timings:
+    timing.stage, timing.branch, timing.seconds   # Rerank(…), (0,), 1.98
+```
+
+- **The engine measures, the caller only reads.** Why: timing that needs extra calls is
+  forgotten in the place that turns out slow. Rejected: `step(…)` and `record_steps()`
+  blocks the app wraps around its own code.
+- **A flat list in the order the stages ran, each naming its branch:** `()` outside a union,
+  `(0, 1)` for the second branch of a union inside another's first. Why: totals can be added
+  up from it, and the path says which of two reranks was slow. Rejected: one total per kind
+  of stage, which can't be split again, and a tree, which needs walking to add up anything.
+- **A union isn't timed.** Its time is its branches', which time themselves, so listing both
+  would count every branch twice. Stages run one after another, so the times add up to the
+  search's, rewrites aside. Running branches in parallel would end that.
+- **Choosing a rewrite isn't timed either.** Its rewriter ran before the stages, all of them
+  at once, so a time here would read as "free". The rewriters need times of their own.
+- **On the result, not in the trail.** A trail belongs to one candidate, and a stage's time
+  to the whole run. A search that raises returns no result, so its times are lost: accepted
+  until a failing search needs them.
+- **The run owns the list,** passed down to each chain, never kept on the prepared statement,
+  which requests share: two searches at once would mix their times.
+- **Left out when results are compared** (`compare=False`): the same search never takes the
+  same time twice, and equality is about what was found.
+- **The clock is `time.perf_counter()`:** it never jumps when the system clock is set.
+- **What it showed first** (2026-12-17, bge-m3 and bge-reranker-v2-m3 on a laptop RTX 3060,
+  depth 30, 60 invented chunks of 450 words, an in-memory index): the dense branch's rerank
+  took 2.0 s of a 2.0 s search. It's the rerank that depth has to pay for.
 
 ## Rewrites and branches
 
@@ -2822,7 +2857,7 @@ one before the old was deleted (the old/new gate); that gate was dropped on 2026
 | retrieval | did the key points reach the results, at what rank, at each stage? | questions, a prepared statement, a limit | hit@k, MRR, complete rate@k; per tag; misses. Found by each source and rerank moves aren't built | built |
 | comparison | is statement B better than A, on which questions? | two runs scored on one assessment, a cut-off k | questions improved, worsened, unchanged at k, each with both ranks | built |
 | abstention | can a score tell answerable from unanswerable? | a run | top scores of each | next; a threshold holds for one reranker only |
-| cost | what does each stage cost? | the trace (planned) | duration and candidates read, per stage | with the trace |
+| cost | what does each stage cost? | a run's stage timings, which a run doesn't keep yet; the trace (planned) for candidates read | duration and candidates read, per stage | durations once a run keeps them; the rest with the trace |
 | reasoning, agents | is the answer right, with the real context and with the gold passages? supported claims, citations? | answers, agent runs | a judge or labelled answers | with the answers and agents packages |
 
 ### The question set

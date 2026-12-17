@@ -34,7 +34,7 @@ Compare each with the baseline. Keep it only if it wins.
 
 | Try | Before you can |
 |---|---|
-| Fewer or more candidates for the reranker | record how long each step takes. Pick the smallest depth where quality stops improving |
+| Fewer or more candidates for the reranker | keep each search's `stage_timings` in an evaluation run, which drops them today. Pick the smallest depth where quality stops improving |
 | Hybrid search | add a sparse vector to `KbChunks`, which means a new collection. Deferred until re-indexing is practical |
 | Windows: `limit=3` with one chunk each side, against `limit=9` alone | nothing. A window that stops at the article needs a section field, so a new collection ([Reading a whole section](#reading-a-whole-section)) |
 | Rewrites (HyDE, multi-query) | write the prompts in Vietnamese, and decide where they live |
@@ -48,8 +48,6 @@ Compare each with the baseline. Keep it only if it wins.
 - [ ] **Import check in CI:** only the wiring may build an `Engine`, and the package never
   imports `document_processor`.
 - [ ] **Too many searches at once:** limit them, and answer `503` when full.
-- [ ] **Say which document an article is in:** the lookup reads "Điều 12" but not the document
-  named beside it, so it finds Điều 12 of every document.
 - [ ] **Update groups without re-embedding:** `update_fields(where, values)` on the index, for
   the server's `sync_attributes` job.
 
@@ -60,7 +58,13 @@ What a production system has and we don't, most important first.
 1. **It never says "nothing relevant".** A search always returns its best, even when nothing
    answers the question. An answer built on that is the worst failure. It needs a score on a
    known scale, and a cut-off set from questions with no answer.
-2. **No timings.** Record how long each step takes, as numbers only.
+2. **Model calls outside the stages aren't timed.** A search times its own stages
+   (`stage_timings`), but not:
+   - the LLM writing an answer, the server's only LLM call: a `seconds` on `LlmResponse`,
+     filled in by the adapter, so callers measure nothing themselves;
+   - the rewriters: `rewrite_seconds` on the result, by name. Wait until rewrites are tried.
+
+   The server logs no times yet, the stages' included.
 3. **A failing model fails the search.** Only rewrites carry on. Decide for the rest; see
    [When a reranker fails](#when-a-reranker-fails).
 4. **`limit` counts passages, not words.** An LLM's context is limited by text.
@@ -233,7 +237,7 @@ Build each when something needs it.
 | A limit on `merge` | when several deep lists leave too many to rerank |
 | `expand` | following links to cited articles |
 | Prune | dropping near-duplicates and weak passages. Leaning: `take(distinct=…)`, skipping a candidate already inside a kept passage's window. Worth little until windows are measured |
-| The trace | ranks, counts and durations per step |
+| The trace | ranks and counts per step, beside the times in `stage_timings` |
 | `MultiDense` vectors | many rows per chunk, compared by max-sim. bge-m3's three outputs from one call stay an adapter's job |
 | Optional fields | the first field that only some chunks have |
 | Filtering by chunk id | re-checking earlier candidates |
@@ -388,10 +392,11 @@ questions, and repeat it on the real question set:
 or `Answerer`. If splitting, following up and the article read all fit
 `find(question, where=…)`, the interfaces are right. Build in this order, each kept only if
 it beats the one before on the question set: the evidence with its size limit, the split,
-the follow-up. `numbers_in_evidence` waits for none of them: it can check today's answers,
-first by only logging how often it fails.
+the follow-up.
 
 #### Guardrails on a written answer
+
+**When to build:** once a written answer is seen getting a fact wrong. None has been yet.
 
 **Problem:** a model can cite a real passage and still write "30 ngày" where it says 20. The
 reader sees a source and trusts the number. Only replies a model wrote need checking: a
@@ -604,3 +609,12 @@ Agreed, not done. One rename per commit:
   switch to a neutral profile.
 
 A separate repository waits until the engine needs its own releases.
+
+## Set aside
+
+Known gaps, not scheduled.
+
+- [ ] **Say which document an article is in:** the lookup reads "Điều 12" but not the document
+  named beside it, so it finds Điều 12 of every document. With several matches, the answer
+  falls back to ranked search, which barely reads numbers. People shorten titles, so an
+  unclear name should keep that fallback, never guess a document.

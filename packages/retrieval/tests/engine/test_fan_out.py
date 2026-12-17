@@ -508,7 +508,9 @@ def test_a_fan_outs_inputs_are_checked_before_the_decomposer_runs(
 
 
 def a_result() -> SearchResult:
-    return SearchResult(passages=(), stretches=(), rewrites={}, failed_rewrites={})
+    return SearchResult(
+        passages=(), stretches=(), rewrites={}, failed_rewrites={}, stage_timings=()
+    )
 
 
 def test_a_decomposed_result_holds_at_least_one_decomposed_query() -> None:

@@ -321,6 +321,21 @@ for passage in result.passages:  # best first
 | `stretches` | the same text arranged for reading; useful with [windows](#read-around-each-passage) |
 | `rewrites` | the texts each rewriter wrote; **don't log them**, they may quote the question |
 | `failed_rewrites` | which rewriters failed, and why |
+| `stage_timings` | how long each step took, in the order they ran |
+
+To see where a search spends its time:
+
+```python
+for timing in result.stage_timings:
+    print(timing.branch, type(timing.stage).__name__, f"{timing.seconds:.3f} s")
+```
+
+- **`branch` says which part of a `union` a step ran in:** `(0,)` is its first branch, `(1,)`
+  its second, and `()` is outside any union. A union inside a union adds a number: `(0, 1)`.
+- **A union has no time of its own.** Its branches' steps are listed instead, so the times add
+  up without counting anything twice.
+- **Time spent waiting for rewriters isn't included.**
+- **Timings are safe to log:** they hold no question and no text.
 
 ## Recipes
 
@@ -810,7 +825,7 @@ All are in `salemdex_retrieval.errors`.
 | a search returns nothing | check the filter, then validity, then whether a rewrite failed |
 
 **What it doesn't do yet:** say that nothing relevant was found (you always get the best it
-has), time each step, or carry on when an embedder or reranker fails.
+has), time rewriters, or carry on when an embedder or reranker fails.
 
 ## Where to import from
 

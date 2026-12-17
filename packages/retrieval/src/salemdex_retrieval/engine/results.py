@@ -17,11 +17,12 @@ A fanned-out statement (`fan_out`) returns a `DecomposedSearchResult` instead: o
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from salemdex_retrieval.checks import check_non_negative_int, check_positive_int
 from salemdex_retrieval.chunks import Chunk
+from salemdex_retrieval.engine.stages import Stage
 
 # Every kind of trail entry. A closed union, like `Stage`: a `match` over it ends in
 # `assert_never`, so mypy points at every place that hasn't learned a new kind.
@@ -116,6 +117,29 @@ class Passage:
 
 
 @dataclass(frozen=True, kw_only=True)
+class StageTiming:
+    """How long one stage of a search took, and the union branch it ran in.
+
+    Safe to log: a stage holds settings and registered names, never the query or a
+    chunk's text.
+
+    Attributes:
+        stage: The stage, as the statement holds it. Never a `Union`, whose time is
+            its branches' stages', nor a `WithSingleQuery` or `WithMultiQuery`, whose
+            rewriter ran before the stages.
+        branch: Where the stage ran: the position of its branch in each union around
+            it, the outermost first. `()` outside any union, `(1,)` in a union's
+            second branch, `(0, 1)` in the second branch of a union that is itself in
+            the first branch of another.
+        seconds: How long it took, waiting included.
+    """
+
+    stage: Stage
+    branch: tuple[int, ...]
+    seconds: float
+
+
+@dataclass(frozen=True, kw_only=True)
 class SearchResult:
     """The passages a search returns, and the same chunks arranged for reading.
 
@@ -139,12 +163,17 @@ class SearchResult:
             `"refused"` or `"error"` (`RewriteFailure`). None of them is in
             `rewrites`: the chains searching with their texts found nothing. Safe
             to log: names and codes, never text.
+        stage_timings: How long each stage took, in the order they ran, the final
+            `Take` last. The time spent waiting for rewriters isn't included. Left
+            out when results are compared: the same search never takes exactly the
+            same time twice.
     """
 
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
     rewrites: Mapping[str, tuple[str, ...]]
     failed_rewrites: Mapping[str, RewriteFailure]
+    stage_timings: tuple[StageTiming, ...] = field(compare=False)
 
 
 @dataclass(frozen=True, kw_only=True)
