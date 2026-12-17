@@ -445,6 +445,29 @@ def test_a_prepared_statement_cannot_be_copied_with_another_statement() -> None:
         dataclasses.replace(prepared, statement=search("chunks").retrieve(TITLE).take())  # type: ignore[type-var]
 
 
+def test_executing_a_statement_gives_the_one_search_it_ran() -> None:
+    prepared = build_engine(scripted(dense=[A, B])).prepare(
+        search("chunks").retrieve(DENSE).take()
+    )
+
+    result = prepared.execute("  leave days\n", limit=5, where=PUBLIC)
+
+    [search_result] = result.searches
+    assert search_result.query == "leave days"
+    assert ids(search_result.passages) == [A.id, B.id]
+    assert result.passages == search_result.passages
+
+
+def test_a_statement_that_finds_nothing_still_gives_its_search() -> None:
+    prepared = build_engine(scripted()).prepare(search("chunks").retrieve(DENSE).take())
+
+    result = prepared.execute("q", limit=5, where=PUBLIC)
+
+    [search_result] = result.searches
+    assert search_result.query == "q"
+    assert result.passages == ()
+
+
 def test_one_prepared_statement_runs_for_every_query_limit_and_filter() -> None:
     index = scripted(dense=[A, B, C])
     prepared = build_engine(index).prepare(search("chunks").retrieve(DENSE).take())

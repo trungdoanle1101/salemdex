@@ -108,7 +108,7 @@ def rewriting_engine(
 
 def run(statement: Statement, *, engine: Engine) -> list[Found]:
     """Run `statement` for QUERY and return each passage's `Found` entries, in order."""
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
     return [
         entry
         for passage in result.passages
@@ -153,7 +153,9 @@ def test_with_single_query_searches_with_only_the_main_text_of_several() -> None
     )
     statement = chunks.with_single_query(rewritten_by="rewordings").retrieve(DENSE)
 
-    result = engine.prepare(statement.take()).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = (
+        engine.prepare(statement.take()).execute(QUERY, limit=5, where=PUBLIC).searches
+    )
 
     assert embedder.calls == [("queries", [REWORDINGS[0]])]
     found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
@@ -193,8 +195,10 @@ def test_a_rerank_after_a_rewrite_judges_against_the_query_as_asked() -> None:
         query_rewriters={"hyde": ScriptedRewriter()}, reranker=reranker
     )
 
-    result = engine.prepare(HYDE_BRANCH.rerank("spy").take()).execute(
-        QUERY, limit=5, where=PUBLIC
+    [result] = (
+        engine.prepare(HYDE_BRANCH.rerank("spy").take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
     )
 
     assert reranker.queries == [QUERY]
@@ -211,7 +215,7 @@ def test_a_rerank_judges_against_the_rewrite_it_names() -> None:
     )
     statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert reranker.queries == [CLARIFIED]
     assert {entry.query for entry in reranked_entries(result)} == {
@@ -226,7 +230,7 @@ def test_a_rerank_reading_a_rewriter_giving_several_texts_judges_the_main_one() 
     )
     statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="rewordings").take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert reranker.queries == [REWORDINGS[0]]
     assert {entry.query for entry in reranked_entries(result)} == {
@@ -243,7 +247,7 @@ def test_a_rerank_may_read_a_rewrite_no_branch_searches_with() -> None:
     )
     statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     # The scans searched with the query as asked; the rerank read the rewrite
     assert embedder.calls == [("queries", [QUERY])]
@@ -276,7 +280,7 @@ def test_a_rerank_whose_rewrite_failed_judges_against_the_query_as_asked() -> No
     )
     statement = ASKED_BRANCH.rerank("spy", query_rewritten_by="clarify").take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert reranker.queries == [QUERY]
     # The trail says what was read; failed_rewrites says why
@@ -421,7 +425,7 @@ def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
         query_rewriters={"hyde": ScriptedRewriter(error=RewriteError("timed out"))},
     )
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     # Nothing to search with: an empty result, and no work spent on getting it
     assert result.passages == ()
@@ -446,7 +450,7 @@ def test_a_rewrite_left_with_no_text_fails_as_an_error_and_the_others_still_run(
     engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter(texts)})
     statement = union(ASKED_BRANCH, HYDE_BRANCH).merge(Rrf()).take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert result.failed_rewrites == {"hyde": "error"}
     assert result.rewrites == {}
@@ -471,7 +475,11 @@ def test_the_result_holds_each_rewrite_by_its_rewriters_name_stripped() -> None:
         query_rewriters={"hyde": ScriptedRewriter([f"  {HYDE_TEXT}\n"])}
     )
 
-    result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = (
+        engine.prepare(HYDE_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
+    )
 
     assert result.rewrites == {"hyde": (HYDE_TEXT,)}
     assert result.failed_rewrites == {}
@@ -487,7 +495,7 @@ def test_the_result_names_each_failed_rewrite_and_holds_no_text_for_it() -> None
     clarified = chunks.with_single_query(rewritten_by="clarify").retrieve(TITLE)
     statement = union(HYDE_BRANCH, clarified).merge(Rrf()).take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert result.rewrites == {"hyde": (HYDE_TEXT,)}
     assert result.failed_rewrites == {"clarify": "error"}
@@ -496,7 +504,11 @@ def test_the_result_names_each_failed_rewrite_and_holds_no_text_for_it() -> None
 def test_a_statement_without_rewrites_gives_a_result_without_any() -> None:
     engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter()})
 
-    result = engine.prepare(ASKED_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = (
+        engine.prepare(ASKED_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
+    )
 
     assert result.rewrites == {}
     assert result.failed_rewrites == {}
@@ -504,7 +516,11 @@ def test_a_statement_without_rewrites_gives_a_result_without_any() -> None:
 
 def test_the_rewrites_on_a_result_cannot_be_changed() -> None:
     engine = rewriting_engine(query_rewriters={"hyde": ScriptedRewriter()})
-    result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = (
+        engine.prepare(HYDE_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
+    )
 
     with pytest.raises(TypeError):
         result.rewrites["hyde"] = ("something else",)  # type: ignore[index]
@@ -636,7 +652,9 @@ def test_each_text_labels_what_it_found_with_its_position() -> None:
 def test_a_multi_query_retrieve_gives_one_list_per_text_and_scan_text_by_text() -> None:
     statement = REWORDED.retrieve(DENSE, TITLE).merge(Rrf()).take()
 
-    result = multi_engine().prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = (
+        multi_engine().prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
+    )
 
     # B is in every list ("dense" finds A, B; "title" finds B): its trail shows them all
     first = Rewritten(rewriter="rewordings", position=0)
@@ -679,10 +697,11 @@ def test_a_multi_query_rewriter_runs_once_per_search_however_many_branches_name_
 
 
 def test_the_result_holds_every_text_by_the_rewriters_name() -> None:
-    result = (
+    [result] = (
         multi_engine()
         .prepare(REWORDED_BRANCH.take())
         .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
     )
 
     assert result.rewrites == {"rewordings": REWORDINGS}
@@ -713,7 +732,7 @@ def test_a_failed_multi_query_rewrite_is_named_with_the_other_failures() -> None
     )
     statement = union(ASKED_BRANCH, HYDE_BRANCH, REWORDED_BRANCH).merge(Rrf()).take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert result.failed_rewrites == {"hyde": "error", "rewordings": "error"}
     assert result.rewrites == {}
@@ -736,7 +755,7 @@ def test_a_chain_whose_multi_query_rewrite_failed_finds_nothing(
         ScriptedRewriter(error=RewriteError("timed out")), embedder=embedder
     )
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert result.passages == ()
     assert result.failed_rewrites == {"rewordings": "error"}
@@ -806,8 +825,10 @@ def test_the_engine_normalizes_a_rewriters_reply_instead_of_refusing_it(
 ) -> None:
     engine = multi_engine(ScriptedRewriter(texts, max_queries=max_queries))
 
-    result = engine.prepare(REWORDED_BRANCH.take()).execute(
-        QUERY, limit=5, where=PUBLIC
+    [result] = (
+        engine.prepare(REWORDED_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
     )
 
     assert result.rewrites == {"rewordings": kept}
@@ -915,7 +936,7 @@ def test_one_rewriter_serves_every_step_reading_a_rewrite_and_runs_once() -> Non
         .take()
     )
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert rewriter.queries == [QUERY]
     assert reranker.queries == [REWORDINGS[0]]

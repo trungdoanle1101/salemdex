@@ -1,5 +1,5 @@
 """`Take(window=…)`: returning the chunks around each passage's chunk, read once,
-after the gate, and `result.stretches`, the same chunks arranged for reading.
+after the gate, and a search's `stretches`, the same chunks arranged for reading.
 
 Runs on an in-memory index of numbered chunks, each named `<document>.<version>.
 <position>`, with a lookup that finds the chunks a query names and a reranker
@@ -193,11 +193,12 @@ def run(
         .rerank("query_order")
         .take(window=window)
     )
-    return prepared.execute(
+    [search_result] = prepared.execute(
         query,
         limit=limit,
         where=where if where is not None else Everything(),
-    )
+    ).searches
+    return search_result
 
 
 def windows(passages: Sequence[Passage]) -> dict[str, list[str]]:
@@ -391,7 +392,7 @@ def test_a_window_naming_a_field_its_index_doesnt_declare_is_refused_when_prepar
     assert index.finds == []
 
 
-# Reading the windows: `result.stretches`
+# Reading the windows: a search's `stretches`
 
 
 def test_a_lone_passage_reads_as_its_window() -> None:

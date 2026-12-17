@@ -538,7 +538,7 @@ Candidate
 search could be timed from outside. Built 2026-12-17:
 
 ```python
-for timing in result.stage_timings:
+for timing in result.searches[0].stage_timings:
     timing.stage, timing.branch, timing.seconds   # Rerank(…), (0,), 1.98
 ```
 

@@ -88,8 +88,11 @@ def slow_engine(clock: Clock, *, rewriter: ScriptedRewriter | None = None) -> En
 
 
 def run(statement: Statement, *, engine: Engine) -> SearchResult:
-    """Prepare `statement` on `engine` and run it once."""
-    return engine.prepare(statement).execute("q", limit=5, where=PUBLIC)
+    """Prepare `statement` on `engine`, run it once, and return its one search."""
+    [search_result] = (
+        engine.prepare(statement).execute("q", limit=5, where=PUBLIC).searches
+    )
+    return search_result
 
 
 def places(result: SearchResult) -> list[tuple[tuple[int, ...], Stage]]:
@@ -192,8 +195,8 @@ def test_each_run_of_a_prepared_statement_has_its_own_timings(clock: Clock) -> N
     # The server shares one prepared statement between requests
     prepared = slow_engine(clock).prepare(chunks.retrieve(DENSE).take())
 
-    first = prepared.execute("q", limit=5, where=PUBLIC)
-    second = prepared.execute("q", limit=5, where=PUBLIC)
+    [first] = prepared.execute("q", limit=5, where=PUBLIC).searches
+    [second] = prepared.execute("q", limit=5, where=PUBLIC).searches
 
     assert len(first.stage_timings) == len(second.stage_timings) == 2
 

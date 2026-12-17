@@ -195,7 +195,11 @@ def test_an_error_other_than_the_models_is_a_bug_and_passes_through() -> None:
 def test_a_search_reads_the_one_text_of_a_reply_as_the_rewrite() -> None:
     engine = rewriting_engine(query_rewriters={"hyde": hyde(FakeLlm([reply(PASSAGE)]))})
 
-    result = engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = (
+        engine.prepare(HYDE_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
+    )
 
     assert result.rewrites == {"hyde": (PASSAGE,)}
     assert result.failed_rewrites == {}
@@ -205,8 +209,10 @@ def test_a_search_searches_with_the_replys_queries() -> None:
     llm = FakeLlm([reply(*REWORDINGS)])
     engine = rewriting_engine(query_rewriters={"rewordings": rewordings(llm)})
 
-    result = engine.prepare(REWORDED_BRANCH.take()).execute(
-        QUERY, limit=5, where=PUBLIC
+    [result] = (
+        engine.prepare(REWORDED_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
     )
 
     assert result.rewrites == {"rewordings": REWORDINGS}
@@ -221,8 +227,10 @@ def test_a_search_keeps_max_queries_texts_after_dropping_blanks_and_repeats() ->
         query_rewriters={"rewordings": rewordings(llm, max_queries=3)}
     )
 
-    result = engine.prepare(REWORDED_BRANCH.take()).execute(
-        QUERY, limit=5, where=PUBLIC
+    [result] = (
+        engine.prepare(REWORDED_BRANCH.take())
+        .execute(QUERY, limit=5, where=PUBLIC)
+        .searches
     )
 
     assert result.rewrites == {"rewordings": ("a", "b", "c")}
@@ -244,7 +252,7 @@ def test_a_search_goes_on_without_a_rewrite_the_model_failed(
     )
     statement = union(ASKED_BRANCH, REWORDED_BRANCH).merge(Rrf()).take()
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    [result] = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC).searches
 
     assert result.failed_rewrites == {"rewordings": "error"}
     assert result.rewrites == {}

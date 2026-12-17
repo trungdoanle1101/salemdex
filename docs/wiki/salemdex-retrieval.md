@@ -315,8 +315,12 @@ for passage in result.passages:  # best first
 - **The trail answers "why is this here?"** It lists each step's rank and score. It holds no
   text, so it's safe to log.
 
-| On the result | What it holds |
+`result.passages` is all most callers need. The details are on the search that ran,
+`result.searches[0]`:
+
+| On the search | What it holds |
 |---|---|
+| `query` | the question it searched for; **don't log it** |
 | `passages` | the chunks found, best first |
 | `stretches` | the same text arranged for reading; useful with [windows](#read-around-each-passage) |
 | `rewrites` | the texts each rewriter wrote; **don't log them**, they may quote the question |
@@ -326,7 +330,7 @@ for passage in result.passages:  # best first
 To see where a search spends its time:
 
 ```python
-for timing in result.stage_timings:
+for timing in result.searches[0].stage_timings:
     print(timing.branch, type(timing.stage).__name__, f"{timing.seconds:.3f} s")
 ```
 
@@ -466,7 +470,8 @@ statement = (
 engine = Engine(validity=AlwaysValid(), indexes={"recipes": index})
 result = engine.prepare(statement).execute("resting dough", limit=2, where=Everything())
 
-for stretch in result.stretches:  # overlapping windows joined, in reading order
+# Overlapping windows joined, in reading order
+for stretch in result.searches[0].stretches:
     print(" ".join(chunk.text for chunk in stretch.chunks))
 ```
 
@@ -503,7 +508,7 @@ with Engine(
     result = engine.prepare(statement).execute(
         "when can I bake it", limit=3, where=Everything()
     )
-print(result.rewrites["hyde"])
+print(result.searches[0].rewrites["hyde"])
 ```
 
 | To | Use |
@@ -515,7 +520,7 @@ print(result.rewrites["hyde"])
 A reranker reads the original question unless you name a rewrite.
 
 **When a rewrite fails,** the search goes on without it and says why in
-`result.failed_rewrites`:
+`result.searches[0].failed_rewrites`:
 
 | Code | Why | Fix |
 |---|---|---|
@@ -832,7 +837,7 @@ has), time rewriters, or carry on when an embedder or reranker fails.
 | From | Import |
 |---|---|
 | `salemdex_retrieval` | `Schema`, `One`, `Many`, `Dense`, `Sparse`, `Chunk`, `Engine`, `search`, `scan`, `union`, `fan_out`, `Rrf`, `Window`, `and_`, `or_`, `not_`, `Everything` |
-| `.engine` | `AlwaysValid`, `Validity`, `Statement`, `PreparedStatement`, `SearchResult`, `Passage` |
+| `.engine` | `AlwaysValid`, `Validity`, `Statement`, `PreparedStatement`, `ExecutionResult`, `SearchResult`, `Passage` |
 | `.index` | `InMemoryIndex`, `Index` |
 | `.index.qdrant` | `QdrantIndex` |
 | `.embedders` | `BM25Embedder`, `DenseEmbedder`, `SparseEmbedder` |

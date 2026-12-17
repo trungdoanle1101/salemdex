@@ -3,9 +3,10 @@ stretches, the same chunks arranged for reading.
 
 While a statement runs, the engine moves candidates from stage to stage, and each
 stage that ranks a candidate adds an entry to its trail, never changing an earlier
-one. A candidate that passes the final gate becomes a passage. `PreparedStatement.
-execute` returns the passages in a `SearchResult`, beside the `Stretch`es their window
-chunks are arranged into (`engine.stretches`).
+one. A candidate that passes the final gate becomes a passage. A `SearchResult` holds
+one search's passages, beside the `Stretch`es their window chunks are arranged into
+(`engine.stretches`). `PreparedStatement.execute` returns an `ExecutionResult`, which
+holds the result of each search that ran.
 
 A trail holds scan names, ranks and scores, never text, so it can always be logged,
 and it answers "why is this passage here?" stage by stage.
@@ -16,6 +17,7 @@ A fanned-out statement (`fan_out`) returns a `DecomposedSearchResult` instead: o
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -140,13 +142,58 @@ class StageTiming:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ExecutionResult:
+    """What executing a statement returns: the result of each search that ran.
+
+    Only the engine builds one. A plain statement runs one search.
+
+    Attributes:
+        searches: One per search, in the order they ran; never empty. A search that
+            found nothing is here too, without passages.
+
+    Raises:
+        ValueError: `searches` is empty.
+    """
+
+    searches: tuple[SearchResult, ...]
+
+    def __post_init__(self) -> None:
+        if not self.searches:
+            raise ValueError("searches must not be empty")
+
+    @property
+    def passages(self) -> tuple[Passage, ...]:
+        """Every search's passages, in the order of `searches`, each chunk once.
+
+        A chunk several searches found is the passage of the first; the others' are on
+        their own results. For one search, these are its passages, best first. For
+        several, they aren't one ranking: each search scored against its own query, so
+        sorting them by score would mean nothing. The run's `limit` applies to each
+        search, so together they may hold more.
+        """
+        seen_ids: set[uuid.UUID] = set()
+        passages: list[Passage] = []
+        for search in self.searches:
+            for passage in search.passages:
+                if passage.chunk.id in seen_ids:
+                    continue
+                seen_ids.add(passage.chunk.id)
+                passages.append(passage)
+        return tuple(passages)
+
+
+@dataclass(frozen=True, kw_only=True)
 class SearchResult:
-    """The passages a search returns, and the same chunks arranged for reading.
+    """The passages one search found, and the same chunks arranged for reading.
 
     Only the engine builds one, when a statement runs: it arranges the stretches from
     the passages with the statement's own `Window`, so the two views always agree.
 
     Attributes:
+        query: The text the search ran for, stripped of whitespace at either end: the
+            query as asked, or one of a decomposer's texts. It is the asker's question
+            or built from it, so don't log it. This result's `repr` shows it, so don't
+            log that either.
         passages: One per chunk ranked, best first; at most the run's `limit`. Read
             them to cite, score or explain what was found.
         stretches: The passages' window chunks arranged for reading, each chunk once;
@@ -169,6 +216,7 @@ class SearchResult:
             same time twice.
     """
 
+    query: str
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
     rewrites: Mapping[str, tuple[str, ...]]

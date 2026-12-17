@@ -7,11 +7,13 @@ from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.engine.results import (
     AsAsked,
     Candidate,
+    ExecutionResult,
     Found,
     Fused,
     Passage,
     Reranked,
     Rewritten,
+    SearchResult,
 )
 
 TEXT = "Hồ sơ nộp trong thời hạn 15 ngày."
@@ -133,6 +135,63 @@ def test_a_passage_refuses_a_window_holding_a_chunk_twice() -> None:
     # twice
     with pytest.raises(ValueError, match="each chunk only once"):
         Passage(chunk=CHUNK, window_chunks=(BEFORE, CHUNK, BEFORE), trail=(FOUND,))
+
+
+# The result of an execution
+
+
+def a_passage(chunk: Chunk, *, score: float = 0.5) -> Passage:
+    """Return a passage of `chunk` alone, scored `score` by its scan."""
+    found = Found(scan="dense", query=AsAsked(), rank=1, score=score)
+    return Passage(chunk=chunk, window_chunks=(chunk,), trail=(found,))
+
+
+def a_search(*passages: Passage) -> SearchResult:
+    """Return the result of a search that found `passages`, best first."""
+    return SearchResult(
+        query="thời hạn nộp hồ sơ",
+        passages=passages,
+        stretches=(),
+        rewrites={},
+        failed_rewrites={},
+        stage_timings=(),
+    )
+
+
+def test_an_execution_holds_at_least_one_search() -> None:
+    with pytest.raises(ValueError, match="searches"):
+        ExecutionResult(searches=())
+
+
+def test_an_executions_passages_are_its_searches_in_order_never_sorted_by_score() -> (
+    None
+):
+    # Each search scored against its own query, so their scores don't compare
+    low, high = a_passage(CHUNK, score=0.1), a_passage(AFTER, score=0.9)
+
+    result = ExecutionResult(searches=(a_search(low), a_search(high)))
+
+    assert result.passages == (low, high)
+
+
+def test_a_chunk_several_searches_found_is_one_passage_where_it_first_appears() -> None:
+    before, after = a_passage(BEFORE), a_passage(AFTER)
+    # The same chunk, scored differently by each search: two different passages
+    first, again = a_passage(CHUNK, score=0.2), a_passage(CHUNK, score=0.9)
+
+    result = ExecutionResult(searches=(a_search(before, first), a_search(again, after)))
+
+    assert result.passages == (before, first, after)
+    assert result.searches[1].passages == (again, after)
+
+
+def test_searches_that_found_nothing_stay_and_add_no_passages() -> None:
+    found = a_passage(CHUNK)
+
+    result = ExecutionResult(searches=(a_search(), a_search(found)))
+
+    assert len(result.searches) == 2
+    assert result.passages == (found,)
 
 
 # Logging

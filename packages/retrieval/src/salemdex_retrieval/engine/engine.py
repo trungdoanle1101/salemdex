@@ -62,6 +62,7 @@ from salemdex_retrieval.engine.results import (
     Decomposed,
     DecomposedQuery,
     DecomposedSearchResult,
+    ExecutionResult,
     OriginalQuery,
     Rewritten,
     SearchResult,
@@ -447,7 +448,7 @@ class PreparedStatement:
         *,
         limit: int | None,
         where: Filter,
-    ) -> SearchResult:
+    ) -> ExecutionResult:
         """Run the statement for `query`, and return its best passages, arranged too.
 
         The inputs are checked before any model is called or any index is read. Each
@@ -460,7 +461,8 @@ class PreparedStatement:
         chains searching with its texts find nothing, and the rest of the statement
         runs, so a statement with a chain on the query as asked never
         does worse than without the rewrite. A statement whose every chain reads a
-        failed rewrite returns no passages, with the rewrite in `failed_rewrites`.
+        failed rewrite returns no passages, with the rewrite in its search's
+        `failed_rewrites`.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
@@ -472,9 +474,10 @@ class PreparedStatement:
                 must fit the schema of the statement's index.
 
         Returns:
-            At most `limit` passages (every candidate kept, for None), best first,
-            each with its window chunks and trail, and the same chunks arranged into
-            stretches for reading.
+            The one search it ran, in `searches`: at most `limit` passages (every
+            candidate kept, for None), best first, each with its window chunks and
+            trail, and the same chunks arranged into stretches for reading. Its
+            passages are also the result's own `passages`.
 
         Raises:
             TypeError: `query` isn't a `str`, `where` isn't a filter, a score or
@@ -496,12 +499,16 @@ class PreparedStatement:
         [rewrites] = self._engine._rewrite_each(
             [query], rewriters_used=self._rewriters_used, deadline=deadline
         )
-        return self._execute(
-            query,
-            limit=limit,
-            where=where,
-            rewritten=rewrites,
-            query_label=AS_ASKED,
+        return ExecutionResult(
+            searches=(
+                self._execute(
+                    query,
+                    limit=limit,
+                    where=where,
+                    rewritten=rewrites,
+                    query_label=AS_ASKED,
+                ),
+            )
         )
 
     def _check_inputs(self, query: str, *, limit: int | None, where: Filter) -> str:
@@ -574,6 +581,7 @@ class PreparedStatement:
                     )
                 )
                 return SearchResult(
+                    query=query,
                     passages=tuple(passages),
                     stretches=arrange_stretches(passages, window=window),
                     rewrites=MappingProxyType(rewritten.rewrites),

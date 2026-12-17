@@ -219,6 +219,7 @@ def test_the_statement_runs_once_for_each_decomposed_query_in_the_decomposers_or
     assert splitter.queries == [QUERY]
     assert embedder.calls == [("queries", [FIRST]), ("queries", [SECOND])]
     assert queries(result) == [FIRST, SECOND]
+    assert [d.result.query for d in result.decomposed_queries] == [FIRST, SECOND]
     assert result.decomposition_failure is None
 
 
@@ -509,7 +510,12 @@ def test_a_fan_outs_inputs_are_checked_before_the_decomposer_runs(
 
 def a_result() -> SearchResult:
     return SearchResult(
-        passages=(), stretches=(), rewrites={}, failed_rewrites={}, stage_timings=()
+        query=FIRST,
+        passages=(),
+        stretches=(),
+        rewrites={},
+        failed_rewrites={},
+        stage_timings=(),
     )
 
 
