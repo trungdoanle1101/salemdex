@@ -15,17 +15,18 @@ from kb_server.search.references import find_outline_reference
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
-    NAMED_ARTICLE_DEPTH,
     OUTLINE_REFERENCE,
     SearchStatements,
     meaning_and_reference,
-    named_articles,
+    named_article_or_ranked,
 )
+from kb_server.search.validity import ServedVersionsOnly
 from kb_server.services.answers import AnswerService
 from kb_server.services.auth import AuthService
 from kb_server.services.search import SearchService
 from kb_server.storage.files import FileStore
 from kb_server.storage.models import StoredFileRow, UserRow
+from kb_server.wiring import Services, build_search_service
 from salemdex_retrieval import Chunk, Engine
 from salemdex_retrieval.embedders.fake import FakeDenseEmbedder
 from salemdex_retrieval.engine import Validity
@@ -54,11 +55,12 @@ def search_index() -> InMemoryIndex:
 
 
 def prepare_search_statements(
-    index: Index, *, max_limit: int, validity: Validity
+    index: Index, *, max_limit: int, validity: Validity, answer_passages: int = 5
 ) -> SearchStatements:
     """Return the API's statements prepared on `index`, with the fake models.
 
-    The ranked one returns `max_limit` passages, as `KB_SEARCH_MAX_LIMIT` sets it.
+    The ranked one returns `max_limit` passages, as `KB_SEARCH_MAX_LIMIT` sets it, and
+    the one for answers ranks `answer_passages`, as `KB_ANSWER_PASSAGES` does.
     """
     engine = Engine(
         validity=validity,
@@ -67,24 +69,36 @@ def prepare_search_statements(
     )
     return SearchStatements(
         ranked=engine.prepare(meaning_and_reference(depth=10, limit=max_limit)),
-        named_articles=engine.prepare(named_articles(depth=NAMED_ARTICLE_DEPTH)),
+        named_article_or_ranked=engine.prepare(
+            named_article_or_ranked(depth=10, limit=answer_passages)
+        ),
+    )
+
+
+def search_service_on(
+    index: Index, *, services: Services, answer_passages: int = 5
+) -> SearchService:
+    """Return the API's search service on `index`, with the fake models.
+
+    Answers not from a named article are written from `answer_passages` passages.
+    """
+    return build_search_service(
+        services,
+        search_statements=prepare_search_statements(
+            index,
+            max_limit=services.settings.search_max_limit,
+            validity=ServedVersionsOnly(services.session_factory),
+            answer_passages=answer_passages,
+        ),
     )
 
 
 def answer_with_fake_model(
-    search_service: SearchService,
-    *,
-    replies: list[ScriptedReply],
-    passage_count: int = 5,
+    search_service: SearchService, *, replies: list[ScriptedReply]
 ) -> tuple[AnswerService, FakeLlm]:
     """Return an answer service whose model gives `replies`, and that model."""
     llm = FakeLlm(replies)
-    service = AnswerService(
-        search=search_service,
-        llm=llm,
-        passage_count=passage_count,
-        max_output_tokens=256,
-    )
+    service = AnswerService(search=search_service, llm=llm, max_output_tokens=256)
     return service, llm
 
 

@@ -46,8 +46,8 @@ apps/server/
     manage.py               kb-server create-admin | serve | worker (built); migrate | reprepare | gc
     api/                    routers + request/response schemas; HTTP only
     services/               use cases and permission checks; no HTTP, no SQL
-    search/                 the search statements (meaning_and_reference, named_articles, and the
-                            names they use), the article lookup (find_outline_reference) and
+    search/                 the search statements (meaning_and_reference, named_articles,
+                            named_article_or_ranked, and the names they use), the article lookup (find_outline_reference) and
                             the validity adapter (ServedVersionsOnly), plugged into
                             salemdex_retrieval; prepared once at startup (built)
     domain/                 frozen dataclasses and errors: User, Principal, Document, StoredFile, …;
@@ -69,7 +69,7 @@ apps/server/
 - Only the wiring builds the retrieval `Engine`: `open_search_tools` registers the index
   (whose `dense` scan comes from its vector, `KbChunks.dense`) and the reranker under
   the names in `search/statements.py`, and prepares the statements at startup
-  (`SearchStatements`: `ranked` and `named_articles`); the API logs each, written as its
+  (`SearchStatements`: `ranked` for search, `named_article_or_ranked` for answers); the API logs each, written as its
   steps (`union(search('chunks').retrieve(scan('dense', depth=…)).rerank(…), …)…`), so
   the log says how it searches. Services receive the prepared statements, never the engine or an index. Why: a
   service can then run only those checked statements, with the filter it passes (least
@@ -122,7 +122,7 @@ search     KB_RERANKER_MAX_LENGTH  KB_RERANKER_DEVICE  KB_RERANKER_BATCH_SIZE  K
            KB_SEARCH_MAX_LIMIT
            (≤ KB_RERANK_DEPTH, checked when Settings load)
 built,     KB_CHAT_URL  KB_CHAT_MODEL (both unset: answering is off)  KB_CHAT_TIMEOUT_SECONDS
-answers    KB_CHAT_MAX_OUTPUT_TOKENS  KB_ANSWER_PASSAGES (≤ KB_SEARCH_MAX_LIMIT)
+answers    KB_CHAT_MAX_OUTPUT_TOKENS  KB_ANSWER_PASSAGES (≤ KB_RERANK_DEPTH)
 later      KB_S3_ENDPOINT  KB_S3_BUCKET  KB_S3_ACCESS_KEY  KB_S3_SECRET_KEY
            KB_CHAT_CONTEXT_SIZE  KB_MIN_SCORE  KB_MIN_PASSAGE_SCORE  KB_SECTION_CHARS  KB_HISTORY_TURNS
 ```
@@ -652,14 +652,24 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
                                     (Markdown); "stream": true sends it as one chunk
 ```
 
-- `AnswerService.answer(principal, question)`, with the asker's filter throughout:
-  1. **A question naming an article ("Điều 9") that one readable document holds** is
-     answered from the whole article, read by the lookup alone (`named_articles`) and put
-     back in reading order. Nothing is ranked. Why: the reranker and the embedder barely
-     read numbers, so ranking dropped the very article asked for, or kept a few of its
-     chunks out of order. A read reaching `NAMED_ARTICLE_DEPTH` chunks may hold part of
-     an article, so it's refused and the question goes to step 2, as does an article
-     named in several documents, since nothing yet tells which one is meant.
+- `AnswerService.answer(principal, question)`, with the asker's filter throughout, reads
+  once, with `named_article_or_ranked`: `coalesce(named_articles, ranked)`, which runs
+  the ranked search only when the named read finds nothing. The search that ran last
+  says which answered.
+  1. **A question naming an article ("Điều 9") the asker may read** is answered from the
+     whole article, read by the lookup alone (`named_articles`) and put back in reading
+     order. Nothing is ranked. Why: the reranker and the embedder barely read numbers,
+     so ranking dropped the very article asked for, or kept a few of its chunks out of
+     order. The read takes every chunk up to `NAMED_ARTICLE_DEPTH` (50, over 20,000
+     words); one that reaches it may hold part of an article, and is logged as a
+     warning, not refused: it has never been seen, and the log says if it ever is.
+     - **An article several documents hold is written from each,** each passage's
+       source line naming its document, and never quoted. Nothing yet tells which
+       document is meant; before `coalesce` (2026-12-18) it fell back to ranked search,
+       which barely reads numbers. Fine with few regulations (one today); with many,
+       their articles outgrow the model's prompt, and the lookup should then also
+       match the document named (retrieval plan, "Say which document an article is
+       in").
      - **It's quoted when the question asks for the whole content** ("có nội dung gì",
        "liệt kê", …, in `_WHOLE_ARTICLE_PHRASES`), and not for a summary ("tóm tắt", …,
        which wins): each chunk word for word, cited `[n]`, with no model call. Why: written
@@ -671,19 +681,21 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
        asking more ("liệt kê Điều 9 và cho biết …") is quoted, and its second half goes
        unanswered (retrieval plan, "Showing a source behind its citation").
      - Otherwise a local model writes the answer from the whole article.
-  2. **Any other question:** search (`KB_ANSWER_PASSAGES` passages), then a local model
+  2. **Any other question:** search (`KB_ANSWER_PASSAGES` passages, the limit of the
+     ranked statement answers read with), then a local model
      (`KB_CHAT_URL`, `KB_CHAT_MODEL`, any OpenAI-compatible server such as Ollama) writes
      the answer from the numbered passages, in reading order, citing them as [1].
 
   Nothing found → a fixed answer, no model call. The model failing or replying with
   nothing → 503 `answer_unavailable`, its error type logged, never its message. The log
-  says the question's route, whether a named article or ranked search answered it, how
+  says the question's route, whether named articles or ranked search answered it, how
   many passages were given and cited, and how long the model took. A question on the
-  `whole_article` route answered from ranked search is one that couldn't be quoted.
+  `whole_article` route answered from ranked search names no article the asker may
+  read; one answered from named articles but written was held by several documents.
 - **`choose_route(question)` names the kind of question, and nothing more:**
   `whole_article` or `general`. `answer` decides what each leads to. Why apart: the route
   reads only the question's words, so it's tested without a database or a model, while
-  falling back to ranked search depends on what was found. A wrong route gives a worse
+  whether a named article was found, and in how many documents, depends on the read. A wrong route gives a worse
   answer, never a leak: every read gets the asker's filter.
 - **A document's title is part of every passage the model reads,** on the source line
   ("Quy định quản lý kiến trúc CNTT › … › Điều 2. …"). A title typed without

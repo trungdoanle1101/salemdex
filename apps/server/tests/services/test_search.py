@@ -1,5 +1,6 @@
 """Searching: which passages each asker is shown."""
 
+import logging
 import uuid
 from collections.abc import Callable
 
@@ -28,6 +29,7 @@ from tests.support import (
     QUESTION,
     answering_chunk,
     prepare_search_statements,
+    search_service_on,
     sign_in,
 )
 
@@ -409,16 +411,17 @@ def test_the_articles_a_question_names_are_read_whole_from_every_readable_docume
         ]
     )
 
-    passages = search_service.read_named_articles(hr_reader, "Điều 2 có nội dung gì")
+    found = search_service.find_answer_passages(hr_reader, "Điều 2 có nội dung gì")
 
-    assert {(passage.document.id, passage.position) for passage in passages} == {
+    assert found.are_named_articles
+    assert {(passage.document.id, passage.position) for passage in found.passages} == {
         (first.id, 1),
         (first.id, 2),
         (second.id, 1),
     }
 
 
-def test_a_question_naming_no_article_reads_nothing(
+def test_a_question_naming_no_article_gets_the_ranked_passages(
     search_service: SearchService,
     search_index: InMemoryIndex,
     publish: Callable[..., Document],
@@ -429,31 +432,62 @@ def test_a_question_naming_no_article_reads_nothing(
     document = publish(hr_docs, group_ids=(hr.id,))
     search_index.put([_article_chunk(document, group=hr, article=2, position=1)])
 
-    assert search_service.read_named_articles(hr_reader, "điều kiện nghỉ phép") == []
+    found = search_service.find_answer_passages(hr_reader, QUESTION)
+
+    assert not found.are_named_articles
+    # Ranked, best first: the chunk answering the question, then the article's
+    assert [passage.position for passage in found.passages] == [0, 1]
 
 
-def test_an_article_in_a_document_the_asker_may_not_read_is_not_read(
-    search_service: SearchService,
-    search_index: InMemoryIndex,
-    publish: Callable[..., Document],
-    hr_reader: Principal,
-    it: Group,
-    it_docs: Collection,
-) -> None:
-    hidden = publish(it_docs, group_ids=(it.id,))
-    search_index.put([_article_chunk(hidden, group=it, article=2, position=1)])
-
-    assert search_service.read_named_articles(hr_reader, "Điều 2") == []
-
-
-def test_articles_reaching_the_read_depth_are_not_read_since_one_may_be_cut_short(
+def test_an_article_in_a_document_the_asker_may_not_read_gives_the_ranked_passages(
     search_service: SearchService,
     search_index: InMemoryIndex,
     publish: Callable[..., Document],
     hr_reader: Principal,
     hr: Group,
     hr_docs: Collection,
+    it: Group,
+    it_docs: Collection,
 ) -> None:
+    readable = publish(hr_docs, group_ids=(hr.id,))
+    hidden = publish(it_docs, group_ids=(it.id,))
+    search_index.put([_article_chunk(hidden, group=it, article=2, position=1)])
+
+    found = search_service.find_answer_passages(hr_reader, f"Điều 2 {QUESTION}")
+
+    assert not found.are_named_articles
+    assert {passage.document.id for passage in found.passages} == {readable.id}
+
+
+def test_ranked_passages_for_an_answer_are_at_most_the_configured_count(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    for _ in range(3):
+        publish(hr_docs, group_ids=(hr.id,))
+    search_service = search_service_on(
+        search_index, services=services, answer_passages=2
+    )
+
+    found = search_service.find_answer_passages(hr_reader, QUESTION)
+
+    assert len(found.passages) == 2
+
+
+def test_articles_reaching_the_read_depth_are_kept_and_logged(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Over 20,000 words of articles, never seen: logged so it's known if it happens
     document = publish(hr_docs, group_ids=(hr.id,))
     search_index.put(
         [
@@ -462,7 +496,36 @@ def test_articles_reaching_the_read_depth_are_not_read_since_one_may_be_cut_shor
         ]
     )
 
-    assert search_service.read_named_articles(hr_reader, "Điều 2") == []
+    with caplog.at_level(logging.WARNING, logger="kb_server.services.search"):
+        found = search_service.find_answer_passages(hr_reader, "Điều 2")
+
+    assert found.are_named_articles
+    assert len(found.passages) == NAMED_ARTICLE_DEPTH
+    assert f"reached its depth of {NAMED_ARTICLE_DEPTH} chunks" in caplog.text
+    assert "Khoản" not in caplog.text
+
+
+def test_articles_below_the_read_depth_log_nothing(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=position)
+            for position in range(1, NAMED_ARTICLE_DEPTH)
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="kb_server.services.search"):
+        search_service.find_answer_passages(hr_reader, "Điều 2")
+
+    assert caplog.records == []
 
 
 def _article_chunk(

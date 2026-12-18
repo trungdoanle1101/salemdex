@@ -22,7 +22,6 @@ from kb_server.app import create_app
 from kb_server.domain.collections import Collection
 from kb_server.domain.documents import Document
 from kb_server.domain.users import User, UserRole
-from kb_server.search.validity import ServedVersionsOnly
 from kb_server.services.auth import AuthService
 from kb_server.services.collections import CollectionService
 from kb_server.services.documents import DocumentService
@@ -39,7 +38,7 @@ from kb_server.storage.repositories.files import StoredFileRepository
 from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.storage.repositories.jobs import JobRepository
 from kb_server.storage.repositories.users import UserRepository
-from kb_server.wiring import Services, build_search_service
+from kb_server.wiring import Services
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from tests.support import (
     MAX_UPLOAD_MB,
@@ -47,7 +46,7 @@ from tests.support import (
     FakeClock,
     add_stored_file,
     answering_chunk,
-    prepare_search_statements,
+    search_service_on,
 )
 from tests.support import (
     search_index as empty_search_index,
@@ -279,14 +278,7 @@ def search_index() -> InMemoryIndex:
 @pytest.fixture
 def search_service(services: Services, search_index: InMemoryIndex) -> SearchService:
     """The search service, on the in-memory index with the fake models."""
-    return build_search_service(
-        services,
-        search_statements=prepare_search_statements(
-            search_index,
-            max_limit=services.settings.search_max_limit,
-            validity=ServedVersionsOnly(services.session_factory),
-        ),
-    )
+    return search_service_on(search_index, services=services)
 
 
 @pytest.fixture

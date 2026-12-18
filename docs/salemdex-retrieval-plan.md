@@ -6,8 +6,9 @@ What's left to do, and nothing else. Delete an item when it's built: how to use 
 ## Where things stand (2026-12-15)
 
 The engine is built. The server runs on it with two statements: a ranked search, by
-meaning and by article number, each reranked on its own and then merged; and a read of
-the whole articles a question names. A first version of written answers sits on top: a
+meaning and by article number, each reranked on its own and then merged; and, for
+answers, a read of the whole articles a question names, falling back to that ranked
+search (`coalesce`). A first version of written answers sits on top: a
 named article is quoted when the question asks for its whole content, and a local model
 writes every other answer.
 
@@ -71,9 +72,11 @@ Decided:
   has found nothing, and falls back. Each statement that runs waits for its own rewrites
   up to `rewrite_timeout_seconds`, so the wait is per statement, not per run.
 
-Next: **the server switches to `coalesce`** once item 2's bug is fixed: `named_articles`
-and `ranked` become one statement, and `answered.statement == named` replaces the
-service's own fallback.
+- **The server answers with `coalesce`** (built 2026-12-18):
+  `named_article_or_ranked = coalesce(named_articles, ranked)`, its ranked statement
+  limited to `KB_ANSWER_PASSAGES`, and `answer` reads once. The depth refusal is gone,
+  a warning in its place (Set aside, "A named-article read cut short"), and an article
+  several documents hold is written from each, no longer answered by ranked search.
 
 To settle, in this order:
 
@@ -86,26 +89,7 @@ Then `route`, which picks one statement from the question before any search runs
 work, revisit the finders in [Composing an answer](#composing-an-answer): `first_of` and
 `each_part` there do the same jobs.
 
-### 2. Bug: a named-article read cut short can pass as whole
-
-The lookup stops at `NAMED_ARTICLE_DEPTH` chunks, chosen by chunk id, not position, so a
-read that reaches it may hold part of an article. The server refuses one by counting
-passages (`services/search.py`), but the engine applies validity right after each
-retrieve, so it counts after old versions are dropped. While a document is re-indexed
-and the index holds both versions, a read of 50 chunks less 12 old ones gives 38, and
-part of an article passes for the whole.
-
-Only the engine sees how many chunks a scan read, so the fix goes there:
-
-- [ ] **A lookup scan that gives nothing when its read reaches its depth,** counted before
-  validity (`scan(OUTLINE_REFERENCE, depth=50, whole=True)`, name to pick). Only lookups
-  read everything that matches; a vector scan always fills its depth, so `prepare`
-  refuses the flag there (`Index.lookups` says which scans are lookups).
-- [ ] **Then remove the server's count** in `read_named_articles`.
-
-Independent of `coalesce`, and needed with or without it.
-
-### 3. Measure what we have
+### 2. Measure what we have
 
 Every item after this one waits for it: without a score, there's no telling whether a change helps.
 
@@ -117,7 +101,7 @@ Every item after this one waits for it: without a score, there's no telling whet
   moved (`found_by_source_rate`, `count_rerank_moves`). These need chunks the rerank pushed
   below the cut, so each run must also judge the top of each of its own stages.
 
-### 4. Try what's already built
+### 3. Try what's already built
 
 Compare each with the baseline. Keep it only if it wins.
 
@@ -130,7 +114,7 @@ Compare each with the baseline. Keep it only if it wins.
 | Fan-out | decide how to score it: `run_statement` only takes a plain prepared statement |
 | A SPLADE model | run its real-model test on `naver/splade-v3`. A bge-m3 adapter only if this shows it wins |
 
-### 5. Loose ends
+### 4. Loose ends
 
 - [ ] **Model check:** at startup, compare the configured model with the one recorded for the
   indexed versions. `serve` refuses a mismatch. *To decide: what the worker does.*
@@ -167,7 +151,7 @@ in the app.
 ### Reading a whole section
 
 **Problem:** a window reads a fixed number of neighbours, but a named article is wanted
-whole. The server works around it: the named-article read refuses a result reaching its
+whole. The server works around it: the named-article read takes every match up to its
 depth (`NAMED_ARTICLE_DEPTH`), and the answer sorts passages back into reading order.
 
 ```python
@@ -702,10 +686,21 @@ A separate repository waits until the engine needs its own releases.
 Known gaps, not scheduled.
 
 - [ ] **Say which document an article is in:** the lookup reads "Điều 12" but not the document
-  named beside it, so it finds Điều 12 of every document. Today the server then falls back
-  to ranked search, which barely reads numbers: the wrong answer, and not one to carry
-  into `coalesce` (2026-12-18). The read should know which document is meant, from the
-  statement, the data or the metadata. People shorten titles, so an unclear name must
-  still never guess a document; what it gets instead (asking which one, or each
-  document's article) is decided when this is built. Not expected soon: only one kind of
-  document in the app has articles.
+  named beside it, so it finds Điều 12 of every document. Since the server moved to
+  `coalesce`, the answer is written from each document's article, their titles on the
+  source lines; before, it fell back to ranked search, which barely reads numbers. That
+  holds while there are few regulations: with many, the articles outgrow the model's
+  prompt. The read should then know which document is meant, from the statement, the
+  data or the metadata (a document code the lookup also matches, so an unclear name
+  finds nothing and `coalesce` falls back). People shorten titles, so an unclear name
+  must still never guess a document. Trigger: a second regulation, or the depth warning
+  in the logs. The knowledge base holds one today (2026-12-18).
+- [ ] **A named-article read cut short at its depth:** the lookup stops at
+  `NAMED_ARTICLE_DEPTH` chunks, chosen by chunk id, not position, so a read reaching it
+  may hold part of an article. The server refused one by counting passages, until
+  2026-12-18: never seen, and an article would need over 20,000 words, so it now logs a
+  warning instead. If the warning shows up, the fix is in the engine: a lookup scan that
+  gives nothing when its read reaches its depth, counted before validity (which drops
+  old versions' chunks while a document is re-indexed, and leftovers until `gc`), so
+  `coalesce` falls back on its own. `prepare` would refuse it on vector scans, which
+  always fill their depth. Trigger: the warning.

@@ -21,11 +21,10 @@ from kb_server.search.references import find_outline_reference
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
-    NAMED_ARTICLE_DEPTH,
     OUTLINE_REFERENCE,
     SearchStatements,
     meaning_and_reference,
-    named_articles,
+    named_article_or_ranked,
 )
 from kb_server.search.validity import ServedVersionsOnly
 from kb_server.services.answers import AnswerService
@@ -224,7 +223,6 @@ def build_answer_service(
     return AnswerService(
         search=search_service,
         llm=llm,
-        passage_count=settings.answer_passages,
         max_output_tokens=settings.chat_max_output_tokens,
     )
 
@@ -297,7 +295,8 @@ def open_search_tools(
 
     Yields:
         The prepared statements: the ranked search (dense retrieval and the lookup,
-        then reranking) and the read of named articles (the lookup alone).
+        then reranking), and the one answers read with: the named articles (the
+        lookup alone), or else the ranked search, limited to `KB_ANSWER_PASSAGES`.
 
     Raises:
         ToolSetupError: A setting is missing or wrong, a model can't be loaded, or
@@ -327,8 +326,10 @@ def open_search_tools(
                         depth=settings.rerank_depth, limit=settings.search_max_limit
                     )
                 ),
-                named_articles=engine.prepare(
-                    named_articles(depth=NAMED_ARTICLE_DEPTH)
+                named_article_or_ranked=engine.prepare(
+                    named_article_or_ranked(
+                        depth=settings.rerank_depth, limit=settings.answer_passages
+                    )
                 ),
             )
     finally:

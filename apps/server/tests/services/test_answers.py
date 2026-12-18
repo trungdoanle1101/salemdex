@@ -22,11 +22,18 @@ from kb_server.services.auth import AuthService
 from kb_server.services.search import SearchService
 from kb_server.storage.repositories.collections import CollectionRepository
 from kb_server.storage.repositories.groups import GroupRepository
+from kb_server.wiring import Services
 from salemdex_retrieval import Chunk
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.index import InMemoryIndex
 from salemdex_retrieval.llms import LlmResponse
-from tests.support import QUESTION, answer_with_fake_model, answering_chunk, sign_in
+from tests.support import (
+    QUESTION,
+    answer_with_fake_model,
+    answering_chunk,
+    search_service_on,
+    sign_in,
+)
 
 
 @pytest.fixture
@@ -104,7 +111,8 @@ def test_when_nothing_readable_is_found_the_answer_says_so_without_the_model(
 
 
 def test_an_answer_is_written_from_at_most_the_configured_number_of_passages(
-    search_service: SearchService,
+    services: Services,
+    search_index: InMemoryIndex,
     publish: Callable[..., Document],
     reader: Principal,
     hr: Group,
@@ -112,9 +120,10 @@ def test_an_answer_is_written_from_at_most_the_configured_number_of_passages(
 ) -> None:
     for number in range(3):
         publish(hr_docs, group_ids=(hr.id,), title=f"Quy chế {number}")
-    service, llm = answer_with_fake_model(
-        search_service, replies=["… [1][2]"], passage_count=2
+    search_service = search_service_on(
+        search_index, services=services, answer_passages=2
     )
+    service, llm = answer_with_fake_model(search_service, replies=["… [1][2]"])
 
     answer = service.answer(reader, QUESTION)
 
@@ -125,7 +134,7 @@ def test_an_answer_is_written_from_at_most_the_configured_number_of_passages(
 
 
 def test_passages_are_given_in_reading_order_and_numbered_as_the_sources_list_them(
-    search_service: SearchService,
+    services: Services,
     search_index: InMemoryIndex,
     publish: Callable[..., Document],
     reader: Principal,
@@ -147,9 +156,10 @@ def test_passages_are_given_in_reading_order_and_numbered_as_the_sources_list_th
             _chunk(first, group=hr, position=1, text="Khoản a1: hồ sơ lưu"),
         ]
     )
-    service, llm = answer_with_fake_model(
-        search_service, replies=["… [1][2][3][4]"], passage_count=4
+    search_service = search_service_on(
+        search_index, services=services, answer_passages=4
     )
+    service, llm = answer_with_fake_model(search_service, replies=["… [1][2][3][4]"])
 
     answer = service.answer(reader, question)
 
@@ -277,14 +287,17 @@ def test_a_summary_of_a_named_article_is_written_by_the_model(
     assert len(llm.calls) == 1
 
 
-def test_an_article_named_in_several_documents_is_answered_from_the_best_passages(
+def test_an_article_several_documents_hold_is_written_from_each_not_quoted(
     search_service: SearchService,
     search_index: InMemoryIndex,
     publish: Callable[..., Document],
     reader: Principal,
     hr: Group,
     hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # Nothing tells which document is meant, so the model reads each one's article,
+    # its source line naming the document; quoting both would read as one article
     first = publish(hr_docs, group_ids=(hr.id,), title="Quy chế A")
     second = publish(hr_docs, group_ids=(hr.id,), title="Quy chế B")
     search_index.put(
@@ -294,16 +307,22 @@ def test_an_article_named_in_several_documents_is_answered_from_the_best_passage
             _chunk(first, group=hr, position=5, text=OTHER_ARTICLE_TEXT, article=22),
         ]
     )
-    service, llm = answer_with_fake_model(search_service, replies=["…"])
+    service, llm = answer_with_fake_model(search_service, replies=["… [1][2]"])
 
-    service.answer(reader, NAMED_ARTICLE_QUESTION)
+    with caplog.at_level(logging.INFO, logger="kb_server.services.answers"):
+        service.answer(reader, NAMED_ARTICLE_QUESTION)
 
     [call] = llm.calls
-    assert OTHER_ARTICLE_TEXT in call.messages[0].text
+    prompt = call.messages[0].text
+    assert "Quy chế A\nKhoản a: định nghĩa" in prompt
+    assert "Quy chế B\nKhoản b: thuật ngữ" in prompt
+    assert OTHER_ARTICLE_TEXT not in prompt
+    assert "route whole_article from named articles" in caplog.text
 
 
 def test_an_answer_lists_only_the_passages_it_cites_renumbered_as_it_first_cites_them(
-    search_service: SearchService,
+    services: Services,
+    search_index: InMemoryIndex,
     publish: Callable[..., Document],
     reader: Principal,
     hr: Group,
@@ -311,9 +330,10 @@ def test_an_answer_lists_only_the_passages_it_cites_renumbered_as_it_first_cites
 ) -> None:
     for number in range(3):
         publish(hr_docs, group_ids=(hr.id,), title=f"Quy chế {number}")
-    service, llm = answer_with_fake_model(
-        search_service, replies=["B [3], A [1][3]."], passage_count=3
+    search_service = search_service_on(
+        search_index, services=services, answer_passages=3
     )
+    service, llm = answer_with_fake_model(search_service, replies=["B [3], A [1][3]."])
 
     answer = service.answer(reader, QUESTION)
 

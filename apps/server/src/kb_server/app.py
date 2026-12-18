@@ -108,9 +108,7 @@ def _open_search_tools_or_log(
             # Each written as its steps: names, depths and field names only, never
             # document text, so the log says exactly how this server searches
             logger.info("search runs %s", statements.ranked.statement)
-            logger.info(
-                "named articles are read by %s", statements.named_articles.statement
-            )
+            logger.info("answers read %s", statements.named_article_or_ranked.statement)
             yield statements
     except ToolSetupError as error:
         # Uvicorn prints the traceback after this; the line says what to fix

@@ -76,7 +76,8 @@ class Settings(BaseSettings):
     # the whole generation waits on one read: a local model can take a minute
     chat_timeout_seconds: Annotated[float, Field(gt=0)] = 300.0
     chat_max_output_tokens: Positive = 1024
-    # the passages each answer is written from (at most KB_SEARCH_MAX_LIMIT)
+    # the passages an answer not from a named article is written from (at most
+    # KB_RERANK_DEPTH)
     answer_passages: Positive = 5
 
     # worker, index
@@ -107,16 +108,19 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _check_answer_passages_within_search_max_limit(self) -> Self:
-        """Refuse answers written from more passages than search may return.
+    def _check_rerank_depth_covers_answer_passages(self) -> Self:
+        """Refuse answers written from more passages than the reranker reads.
 
         Raises:
-            ValueError: `answer_passages` is above `search_max_limit`.
+            ValueError: `answer_passages` is above `rerank_depth`.
         """
-        if self.answer_passages > self.search_max_limit:
+        # The answers' ranked search is a statement of its own, limited to
+        # KB_ANSWER_PASSAGES, so it's bounded by the depth, as search is
+        if self.answer_passages > self.rerank_depth:
             raise ValueError(
                 f"KB_ANSWER_PASSAGES ({self.answer_passages}) is above "
-                f"KB_SEARCH_MAX_LIMIT ({self.search_max_limit}): an answer can't be "
-                "written from more passages than one search returns."
+                f"KB_RERANK_DEPTH ({self.rerank_depth}): an answer can't be written "
+                "from more passages than search reranks. Lower the count or raise "
+                "the depth."
             )
         return self

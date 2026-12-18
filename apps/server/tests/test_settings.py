@@ -38,11 +38,14 @@ def test_answers_are_off_by_default() -> None:
     assert (defaults.chat_url, defaults.chat_model) == (None, None)
 
 
-def test_answer_passages_above_the_search_limit_are_refused() -> None:
-    with pytest.raises(
-        ValidationError, match="KB_ANSWER_PASSAGES.*KB_SEARCH_MAX_LIMIT"
-    ):
-        settings(answer_passages=6, search_max_limit=5)
+def test_answer_passages_above_the_rerank_depth_are_refused() -> None:
+    with pytest.raises(ValidationError, match="KB_ANSWER_PASSAGES.*KB_RERANK_DEPTH"):
+        settings(answer_passages=11, rerank_depth=10)
+
+
+def test_answer_passages_may_be_above_the_search_limit() -> None:
+    # Answers rank with a statement of their own, limited to KB_ANSWER_PASSAGES
+    assert settings(answer_passages=8, search_max_limit=5).answer_passages == 8
 
 
 def test_a_refused_setting_never_prints_the_inputs_which_hold_the_password() -> None:

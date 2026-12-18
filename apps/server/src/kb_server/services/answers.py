@@ -80,36 +80,35 @@ class AnswerService:
         *,
         search: SearchService,
         llm: Llm,
-        passage_count: int,
         max_output_tokens: int,
     ) -> None:
         """Build the service.
 
         Args:
-            search: Finds the passages, showing each asker only what they may read.
-            llm: Writes the answer from them.
-            passage_count: How many passages an answer not from a named article is
+            search: Finds the passages, showing each asker only what they may read;
+                its statement for answers sets how many ranked passages an answer is
                 written from (`KB_ANSWER_PASSAGES`).
+            llm: Writes the answer from them.
             max_output_tokens: The longest answer, in the model's tokens
                 (`KB_CHAT_MAX_OUTPUT_TOKENS`).
         """
         self._search = search
         self._llm = llm
-        self._passage_count = passage_count
         self._max_output_tokens = max_output_tokens
 
     def answer(self, principal: Principal, question: str) -> Answer:
         """Return an answer to `question` from the passages `principal` may read.
 
-        A question naming an article that one document holds is answered from the
-        whole article, and nothing is ranked: the reranker barely reads a number, so
-        it could drop the very article asked for. When it asks for the article's whole
-        content, not a summary or one point in it, the article is quoted, with no model
-        call: it then reads the same however the question is worded, can't be
-        misquoted, and is never cut off at the output limit. Any other question is
-        answered from the best `passage_count` passages search finds. An article named
-        in several documents falls back to them too, since nothing yet tells which
-        document is meant.
+        A question naming an article the asker may read is answered from the whole
+        article, and nothing is ranked: the reranker barely reads a number, so it
+        could drop the very article asked for. When it asks for the article's whole
+        content, not a summary or one point in it, and one document holds the
+        article, the article is quoted, with no model call: it then reads the same
+        however the question is worded, can't be misquoted, and is never cut off at
+        the output limit. An article several documents hold is written by the model
+        from each, every passage's source line naming its document, since nothing
+        yet tells which document is meant. Any other question is answered from the
+        best `KB_ANSWER_PASSAGES` passages search finds.
 
         Args:
             principal: Who asks; the answer draws only on documents they may read.
@@ -127,14 +126,16 @@ class AnswerService:
             AnswerUnavailable: The model gave no usable reply.
         """
         route = choose_route(question)
-        article = self._read_named_article(principal, question)
-        passages = article or self._search_ranked(principal, question)
+        found = self._search.find_answer_passages(principal, question)
+        passages = _in_reading_order(found.passages)
         if not passages:
             return Answer(text=NOTHING_FOUND, passages=(), was_cut_off=False)
 
         match route:
-            case "whole_article" if article:
-                answer = _quote(article)
+            case "whole_article" if found.are_named_articles and _from_one_document(
+                passages
+            ):
+                answer = _quote(passages)
             # Without one article to quote, it's answered as any other question
             case "whole_article" | "general":
                 answer = self._write_answer(question, passages)
@@ -144,30 +145,11 @@ class AnswerService:
         logger.info(
             "answered on route %s from %s: %d passages, %d cited",
             route,
-            "a named article" if article else "ranked search",
+            "named articles" if found.are_named_articles else "ranked search",
             len(passages),
             len(answer.passages),
         )
         return answer
-
-    def _read_named_article(self, principal: Principal, question: str) -> list[Passage]:
-        """Return the article `question` names, whole and in reading order.
-
-        Empty when it names none the asker may read, or one that several documents
-        hold: nothing yet tells which document is meant.
-        """
-        articles = self._search.read_named_articles(principal, question)
-        return _in_reading_order(articles) if _from_one_document(articles) else []
-
-    def _search_ranked(self, principal: Principal, question: str) -> list[Passage]:
-        """Return the best `passage_count` passages for `question`, in reading order.
-
-        Raises:
-            InvalidRequest: The search refuses the request.
-        """
-        return _in_reading_order(
-            self._search.search(principal, question, limit=self._passage_count)
-        )
 
     def _write_answer(self, question: str, passages: Sequence[Passage]) -> Answer:
         """Return the answer the model writes to `question` from `passages`.
@@ -238,12 +220,11 @@ def source_line(passage: Passage) -> str:
     return " › ".join((passage.document.title, *passage.headings))
 
 
-def _from_one_document(articles: Sequence[Passage]) -> bool:
-    """Return whether there are `articles`, and all come from one document."""
-    if not articles:
-        return False
-    document_id = articles[0].document.id
-    return all(article.document.id == document_id for article in articles)
+def _from_one_document(passages: Sequence[Passage]) -> bool:
+    """Return whether all `passages`, of which there is at least one, come from one
+    document."""
+    document_id = passages[0].document.id
+    return all(passage.document.id == document_id for passage in passages)
 
 
 def _in_reading_order(passages: Sequence[Passage]) -> list[Passage]:

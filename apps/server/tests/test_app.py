@@ -43,11 +43,13 @@ def test_starting_the_api_logs_the_statements_search_runs(
         ".rerank('cross_encoder'))"
         ".merge(Rrf(k=60)).take(limit=5)"
     )
-    named_articles = (
-        "named articles are read by search('chunks')"
-        ".retrieve(scan('outline_reference', depth=50)).take()"
+    answers = (
+        "answers read coalesce("
+        "search('chunks').retrieve(scan('outline_reference', depth=50)).take(), "
+        "union("
+        "search('chunks').retrieve(scan('dense', depth=10)).rerank('cross_encoder'), "
+        "search('chunks').retrieve(scan('outline_reference', depth=10))"
+        ".rerank('cross_encoder'))"
+        ".merge(Rrf(k=60)).take(limit=5))"
     )
-    assert [record.getMessage() for record in caplog.records] == [
-        ranked,
-        named_articles,
-    ]
+    assert [record.getMessage() for record in caplog.records] == [ranked, answers]

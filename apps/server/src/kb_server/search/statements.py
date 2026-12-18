@@ -8,8 +8,13 @@ run the statements the API runs, not copies of them.
 from dataclasses import dataclass
 
 from kb_server.domain.chunks import KbChunks
-from salemdex_retrieval import Rrf, scan, search, union
-from salemdex_retrieval.engine import PreparedStatement, Statement
+from salemdex_retrieval import Rrf, coalesce, scan, search, union
+from salemdex_retrieval.engine import (
+    CoalescedStatement,
+    PreparedCoalescedStatement,
+    PreparedStatement,
+    Statement,
+)
 
 # Named after what they do, not which model or collection does it, so changing the
 # model (`KB_EMBEDDER_MODEL`, `KB_RERANKER_MODEL`) or the collection
@@ -20,8 +25,9 @@ CROSS_ENCODER = "cross_encoder"
 OUTLINE_REFERENCE = "outline_reference"
 
 # The most chunks the articles a question names are read with, from every document
-# together. The lookup cuts its matches at its depth by chunk id, not position, so a
-# read that reaches it may hold part of an article, and is refused
+# together: far above any one article (50 chunks are over 20,000 words). The lookup
+# cuts its matches at its depth by chunk id, not position, so a read that reaches it
+# may hold part of an article; that's logged, not refused, since it's never been seen
 NAMED_ARTICLE_DEPTH = 50
 
 
@@ -29,17 +35,19 @@ NAMED_ARTICLE_DEPTH = 50
 class SearchStatements:
     """The statements the API searches with, prepared at startup.
 
-    Two of the same type, held by name so they can't be swapped unnoticed.
+    Held by name, so the one for search and the one for answers can't be swapped
+    unnoticed.
 
     Attributes:
-        ranked: Finds the passages that best answer a question
-            (`meaning_and_reference`).
-        named_articles: Reads every chunk of the articles a question names
-            (`named_articles`).
+        ranked: Finds the passages that best answer a question, for search
+            (`meaning_and_reference`, limited to `KB_SEARCH_MAX_LIMIT`).
+        named_article_or_ranked: Reads the articles a question names, or else finds
+            the passages that best answer it, for answers
+            (`named_article_or_ranked`).
     """
 
     ranked: PreparedStatement
-    named_articles: PreparedStatement
+    named_article_or_ranked: PreparedCoalescedStatement
 
 
 def meaning_and_reference(*, depth: int, limit: int) -> Statement:
@@ -54,9 +62,9 @@ def meaning_and_reference(*, depth: int, limit: int) -> Statement:
     Args:
         depth: How many candidates each branch finds, all of which the reranker
             reads (`KB_RERANK_DEPTH`).
-        limit: The most passages it returns (`KB_SEARCH_MAX_LIMIT`); a search asking
-            for fewer cuts them from these, since the rerank reads every candidate
-            whatever the limit.
+        limit: The most passages it returns: `KB_SEARCH_MAX_LIMIT` for search, which
+            cuts fewer from these when asked for fewer, since the rerank reads every
+            candidate whatever the limit; `KB_ANSWER_PASSAGES` for answers.
 
     Returns:
         The statement, to be prepared on an engine registering `CHUNKS`, with
@@ -79,10 +87,37 @@ def named_articles(*, depth: int) -> Statement:
 
     Args:
         depth: The most chunks read (`NAMED_ARTICLE_DEPTH`); past it, matches are
-            dropped by chunk id, not position.
+            dropped by chunk id, not position, so a read that reaches it may hold
+            part of an article.
 
     Returns:
         The statement, to be prepared on an engine registering `CHUNKS`, with the
         lookup `OUTLINE_REFERENCE` on it.
     """
     return search(CHUNKS).retrieve(scan(OUTLINE_REFERENCE, depth=depth)).take()
+
+
+def named_article_or_ranked(*, depth: int, limit: int) -> CoalescedStatement:
+    """Return the statement reading the articles a query names, or else ranking passages.
+
+    `named_articles` first, reading every chunk up to `NAMED_ARTICLE_DEPTH`; only when
+    it finds nothing (the query names no article, or none the asker may read) does
+    `meaning_and_reference` run. A named article is read whole and unranked, since the
+    reranker barely reads a number and would drop the very article asked for. The
+    search that ran last says which of the two answered:
+    `answered.statement == coalesced.statements[0]` for the named read.
+
+    Args:
+        depth: How many candidates each branch of the ranked search finds
+            (`KB_RERANK_DEPTH`).
+        limit: The most passages the ranked search returns (`KB_ANSWER_PASSAGES`);
+            the named read keeps every chunk it reads.
+
+    Returns:
+        The statement, to be prepared on an engine registering what
+        `meaning_and_reference` needs.
+    """
+    return coalesce(
+        named_articles(depth=NAMED_ARTICLE_DEPTH),
+        meaning_and_reference(depth=depth, limit=limit),
+    )
