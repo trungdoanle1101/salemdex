@@ -323,7 +323,9 @@ def open_search_tools(
         with engine:
             yield SearchStatements(
                 ranked=engine.prepare(
-                    meaning_and_reference(depth=settings.rerank_depth)
+                    meaning_and_reference(
+                        depth=settings.rerank_depth, limit=settings.search_max_limit
+                    )
                 ),
                 named_articles=engine.prepare(
                     named_articles(depth=NAMED_ARTICLE_DEPTH)

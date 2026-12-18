@@ -174,8 +174,8 @@ class ExecutionResult:
         A chunk several searches found is the passage of the first; the others' are on
         their own results. For one search, these are its passages, best first. For
         several, they aren't one ranking: each search scored against its own query, so
-        sorting them by score would mean nothing. The run's `limit` applies to each
-        search, so together they may hold more.
+        sorting them by score would mean nothing. The statement's limit applies to
+        each search, so together they may hold more.
         """
         seen_ids: set[uuid.UUID] = set()
         passages: list[Passage] = []
@@ -200,7 +200,7 @@ class SearchResult:
             query as asked, or one of a decomposer's texts. It is the asker's question
             or built from it, so don't log it. This result's `repr` shows it, so don't
             log that either.
-        passages: One per chunk ranked, best first; at most the run's `limit`. Read
+        passages: One per chunk ranked, best first; at most the statement's limit. Read
             them to cite, score or explain what was found.
         stretches: The passages' window chunks arranged for reading, each chunk once;
             each passage's chunk sits in exactly one stretch. Without a window, one

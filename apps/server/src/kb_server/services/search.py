@@ -38,9 +38,9 @@ class SearchService:
             max_limit: The most passages one search may ask for (`KB_SEARCH_MAX_LIMIT`).
             session_factory: Opens the short transactions for the asker's groups and
                 the titles.
-            search_statements: The statements searches run, given the question, the
-                limit and the asker's access filter; they check validity at every
-                gate.
+            search_statements: The statements searches run, given the question and
+                the asker's access filter; they check validity at every gate. The
+                ranked one returns `max_limit` passages.
         """
         self._max_limit = max_limit
         self._session_factory = session_factory
@@ -70,9 +70,11 @@ class SearchService:
 
         access_filter = self._read_access_filter(principal)
         search_result = self._search_statements.ranked.execute(
-            question, limit=limit, where=access_filter
+            question, where=access_filter
         )
-        return self._to_passages(search_result.passages)
+        # The statement takes the most any search may ask for. Its rerank reads every
+        # candidate whatever the limit, so cutting here keeps the same best passages
+        return self._to_passages(search_result.passages[:limit])
 
     def read_named_articles(self, principal: Principal, question: str) -> list[Passage]:
         """Return every chunk of the articles `question` names, as passages, unranked.
@@ -93,7 +95,7 @@ class SearchService:
         """
         access_filter = self._read_access_filter(principal)
         search_result = self._search_statements.named_articles.execute(
-            question, limit=None, where=access_filter
+            question, where=access_filter
         )
         if len(search_result.passages) >= NAMED_ARTICLE_DEPTH:
             return []

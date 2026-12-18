@@ -13,9 +13,9 @@ for any query:
         rerankers={"bge": bge},
     )
     prepared = engine.prepare(
-        search("chunks").retrieve(scan("dense", depth=50)).rerank("bge").take()
+        search("chunks").retrieve(scan("dense", depth=50)).rerank("bge").take(limit=10)
     )
-    result = prepared.execute(query, limit=10, where=where)
+    result = prepared.execute(query, where=where)
     result.passages     # best first, each with its window chunks and trail
     result.stretches    # the same chunks arranged for reading
 
@@ -27,8 +27,8 @@ after each retrieve, and again before `Take`; a window's chunks pass both too.
 
 What's registered is private and read-only, and only `prepare` builds a prepared
 statement, so a statement runs only with what the app registered, and never
-unchecked. Like a prepared statement in SQL, with the slots fixed: the query, the
-limit and the filter.
+unchecked. Like a prepared statement in SQL, with the slots fixed: the query and
+the filter.
 
 A search's rewrites run at once, in threads the engine keeps for its whole life, and
 the search waits for them until one deadline; a rewrite that is late, finds no free
@@ -444,7 +444,6 @@ class PreparedStatement:
         self,
         query: str,
         *,
-        limit: int | None,
         where: Filter,
     ) -> ExecutionResult:
         """Run the statement for `query`, and return its best passages, arranged too.
@@ -464,18 +463,15 @@ class PreparedStatement:
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
-            limit: The most passages to return; a window adds chunks to each passage,
-                never more passages. None for every candidate that passes the final
-                gate, uncut, as an evaluation run asks for.
             where: Which chunks may be found, applied inside every read of the index,
                 windows included, before ranking; `Everything()` for every chunk. It
                 must fit the schema of the statement's index.
 
         Returns:
-            The one search it ran, in `searches`: at most `limit` passages (every
-            candidate kept, for None), best first, each with its window chunks and
-            trail, and the same chunks arranged into stretches for reading. Its
-            passages are also the result's own `passages`.
+            The one search it ran, in `searches`: at most the statement's limit of
+            passages (every candidate kept, without one), best first, each with its
+            window chunks and trail, and the same chunks arranged into stretches for
+            reading. Its passages are also the result's own `passages`.
 
         Raises:
             TypeError: `query` isn't a `str`, `where` isn't a filter, a score or
@@ -483,16 +479,16 @@ class PreparedStatement:
                 something other than a filter or `None`, or a rewriter returned a
                 single `str`, something other than a sequence, or a text that isn't
                 a `str`.
-            ValueError: `query` is empty or only whitespace, or `limit` isn't
-                None or a positive `int`; or an embedder or a reranker returned the
-                wrong number of rows or scores, or a number that doesn't fit. A
-                rewriter's errors other than `RewriteError` pass through.
+            ValueError: `query` is empty or only whitespace, or an embedder or a
+                reranker returned the wrong number of rows or scores, or a number that
+                doesn't fit. A rewriter's errors other than `RewriteError` pass
+                through.
             SchemaMismatchError: `where` uses a field that isn't in the schema of the
                 statement's index, or a lookup's parsed filter does. An error from a
                 lookup's parser passes through.
             RuntimeError: The statement names a rewriter and the engine is closed.
         """
-        query = self._check_inputs(query, limit=limit, where=where)
+        query = self._check_inputs(query, where=where)
         deadline = self._engine._rewrite_deadline()
         [rewrites] = self._engine._rewrite_each(
             [query], rewriters_used=self._rewriters_used, deadline=deadline
@@ -501,7 +497,6 @@ class PreparedStatement:
             searches=(
                 self._execute(
                     query,
-                    limit=limit,
                     where=where,
                     rewritten=rewrites,
                     query_label=AS_ASKED,
@@ -510,19 +505,16 @@ class PreparedStatement:
             failed_decompositions=MappingProxyType({}),
         )
 
-    def _check_inputs(self, query: str, *, limit: int | None, where: Filter) -> str:
+    def _check_inputs(self, query: str, *, where: Filter) -> str:
         """Return `query` stripped, once the run's inputs are checked.
 
         Raises:
             TypeError: `query` isn't a `str`, or `where` isn't a filter.
-            ValueError: `query` is empty or only whitespace, or `limit` isn't None or
-                a positive `int`.
+            ValueError: `query` is empty or only whitespace.
             SchemaMismatchError: `where` uses a field outside the schema of the
                 statement's index.
         """
         query = to_stripped_str(query, name="query")
-        if limit is not None:
-            check_positive_int(limit, name="limit")
         check_is_filter(where, owner="execute")
         schema = self._engine._sources[self.statement.index].index.schema
         check_filter_matches_schema(where, schema=schema)
@@ -532,7 +524,6 @@ class PreparedStatement:
         self,
         query: str,
         *,
-        limit: int | None,
         where: Filter,
         rewritten: Rewrites,
         query_label: OriginalQuery,
@@ -564,7 +555,7 @@ class PreparedStatement:
             stage_timings=stage_timings,
         )
         match last:
-            case Take(window=window):
+            case Take(window=window, limit=limit):
                 start = time.perf_counter()
                 passages = take(
                     candidates,
@@ -788,9 +779,7 @@ class PreparedDecomposedStatement:
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
-    def execute(
-        self, query: str, *, limit: int | None, where: Filter
-    ) -> ExecutionResult:
+    def execute(self, query: str, *, where: Filter) -> ExecutionResult:
         """Decompose `query`, and run the statement once for each decomposed query.
 
         The inputs are checked before any model is called or any index is read. The
@@ -806,8 +795,6 @@ class PreparedDecomposedStatement:
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
-            limit: The most passages for each decomposed query, not for all of
-                them; None for every candidate past the final gate.
             where: Which chunks may be found, applied inside every read of the index
                 in every decomposed query's run.
 
@@ -822,7 +809,7 @@ class PreparedDecomposedStatement:
             RuntimeError: The engine is closed: the decomposer always runs.
         """
         prepared = self._per_query_statement
-        query = prepared._check_inputs(query, limit=limit, where=where)
+        query = prepared._check_inputs(query, where=where)
         engine = prepared._engine
         decomposer = self._statement.query_decomposed_by
         deadline = engine._rewrite_deadline()
@@ -842,9 +829,7 @@ class PreparedDecomposedStatement:
             deadline=deadline,
         )
         searches = tuple(
-            prepared._execute(
-                text, limit=limit, where=where, rewritten=rewritten, query_label=label
-            )
+            prepared._execute(text, where=where, rewritten=rewritten, query_label=label)
             for (text, label), rewritten in zip(labeled, rewrites_each, strict=True)
         )
 

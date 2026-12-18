@@ -42,7 +42,7 @@ class SearchStatements:
     named_articles: PreparedStatement
 
 
-def meaning_and_reference(*, depth: int) -> Statement:
+def meaning_and_reference(*, depth: int, limit: int) -> Statement:
     """Return the statement finding passages by meaning and by the articles a query names.
 
     Two branches, each reranked on its own, then merged by rank: the dense search, and
@@ -54,6 +54,9 @@ def meaning_and_reference(*, depth: int) -> Statement:
     Args:
         depth: How many candidates each branch finds, all of which the reranker
             reads (`KB_RERANK_DEPTH`).
+        limit: The most passages it returns (`KB_SEARCH_MAX_LIMIT`); a search asking
+            for fewer cuts them from these, since the rerank reads every candidate
+            whatever the limit.
 
     Returns:
         The statement, to be prepared on an engine registering `CHUNKS`, with
@@ -64,7 +67,7 @@ def meaning_and_reference(*, depth: int) -> Statement:
     by_reference = chunks.retrieve(scan(OUTLINE_REFERENCE, depth=depth)).rerank(
         CROSS_ENCODER
     )
-    return union(by_meaning, by_reference).merge(Rrf()).take()
+    return union(by_meaning, by_reference).merge(Rrf()).take(limit=limit)
 
 
 def named_articles(*, depth: int) -> Statement:

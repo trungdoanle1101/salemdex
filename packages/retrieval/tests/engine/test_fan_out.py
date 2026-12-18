@@ -213,7 +213,7 @@ def test_the_statement_runs_once_for_each_decomposed_query_in_the_decomposers_or
     )
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert splitter.queries == [QUERY]
     assert embedder.calls == [("queries", [FIRST]), ("queries", [SECOND])]
@@ -225,7 +225,7 @@ def test_what_each_decomposed_query_found_is_labelled_with_its_place() -> None:
     engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     first, second = result.searches
     assert found_labels(first) == {Decomposed(rewriter="subquestions", position=0)}
@@ -239,7 +239,7 @@ def test_a_rewrite_under_a_fan_out_reads_each_decomposed_query_and_names_it() ->
     )
     statement = fan_out(HYDE_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     # The rewrites run at once, on threads, so they may start in either order
     assert sorted(hyde.queries) == sorted([FIRST, SECOND])
@@ -263,7 +263,7 @@ def test_a_rerank_under_a_fan_out_judges_against_each_decomposed_query() -> None
         ASKED_BRANCH.rerank("spy").take(), query_decomposed_by="subquestions"
     )
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert reranker.queries == [FIRST, SECOND]
     first, second = result.searches
@@ -283,7 +283,7 @@ def test_a_rerank_whose_rewrite_failed_judges_against_the_decomposed_query() -> 
     per_query = ASKED_BRANCH.rerank("spy", query_rewritten_by="hyde").take()
     statement = fan_out(per_query, query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert reranker.queries == [FIRST]
     [only] = result.searches
@@ -300,7 +300,7 @@ def test_a_decomposed_querys_failed_rewrite_stays_on_its_own_result() -> None:
     per_query = union(ASKED_BRANCH, HYDE_BRANCH).merge(Rrf()).take()
     statement = fan_out(per_query, query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert result.failed_decompositions == {}
     for search_result in result.searches:
@@ -319,7 +319,7 @@ def test_every_decomposed_querys_rewrites_run_at_once() -> None:
     )
     statement = fan_out(HYDE_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     for search_result in result.searches:
         assert search_result.rewrites == {"hyde": (HYDE_TEXT,)}
@@ -331,7 +331,7 @@ def test_each_decomposed_query_holds_the_rewrites_of_its_own_text() -> None:
     )
     statement = fan_out(HYDE_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert [search_result.rewrites for search_result in result.searches] == [
         {"hyde": (f"{FIRST} (hyde)",)},
@@ -347,7 +347,7 @@ def test_the_decomposers_texts_are_cut_to_its_max_queries() -> None:
     )
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert queries(result) == [FIRST, SECOND]
 
@@ -356,7 +356,7 @@ def test_a_decomposition_giving_one_text_runs_it_and_reports_no_failure() -> Non
     engine = rewriting_engine(query_rewriters={"subquestions": decomposer((FIRST,))})
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert queries(result) == [FIRST]
     assert result.failed_decompositions == {}
@@ -364,9 +364,9 @@ def test_a_decomposition_giving_one_text_runs_it_and_reports_no_failure() -> Non
 
 def test_the_limit_applies_to_each_decomposed_query() -> None:
     engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
-    statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
+    statement = fan_out(ASKED_BRANCH.take(limit=1), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=1, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert [len(search_result.passages) for search_result in result.searches] == [1, 1]
 
@@ -390,7 +390,7 @@ def test_a_failed_decomposition_runs_the_statement_once_on_the_query_as_asked(
     )
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert result.failed_decompositions == {"subquestions": "error"}
     assert queries(result) == [QUERY]
@@ -408,7 +408,7 @@ def test_a_decomposition_past_the_deadline_fails_as_late(
     )
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert result.failed_decompositions == {"subquestions": "late"}
     assert queries(result) == [QUERY]
@@ -425,7 +425,7 @@ def test_a_late_decomposition_leaves_no_time_for_the_rewrites_after_it(
     per_query = union(ASKED_BRANCH, HYDE_BRANCH).merge(Rrf()).take()
     statement = fan_out(per_query, query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     # The two waits share one deadline: the decomposition used all of it
     assert result.failed_decompositions == {"subquestions": "late"}
@@ -445,10 +445,10 @@ def test_a_decomposition_finding_every_slot_taken_is_refused(
         max_concurrent_rewrites=1,
     )
     # The first search's late rewrite keeps the only slot until it ends
-    engine.prepare(HYDE_BRANCH.take()).execute(QUERY, limit=5, where=PUBLIC)
+    engine.prepare(HYDE_BRANCH.take()).execute(QUERY, where=PUBLIC)
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     assert result.failed_decompositions == {"subquestions": "refused"}
     assert splitter.queries == []
@@ -462,24 +462,23 @@ def test_a_decomposer_error_other_than_a_rewrite_error_passes_through() -> None:
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
     with pytest.raises(KeyError, match="bug"):
-        engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+        engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
 
 # Checking a run's inputs
 
 
 @pytest.mark.parametrize(
-    ("query", "limit", "where", "error"),
+    ("query", "where", "error"),
     [
-        pytest.param("   ", 5, PUBLIC, ValueError, id="empty query"),
-        pytest.param(QUERY, 0, PUBLIC, ValueError, id="limit below 1"),
+        pytest.param("   ", PUBLIC, ValueError, id="empty query"),
         pytest.param(
-            QUERY, 5, Other.group.eq("public"), SchemaMismatchError, id="wrong schema"
+            QUERY, Other.group.eq("public"), SchemaMismatchError, id="wrong schema"
         ),
     ],
 )
 def test_a_fan_outs_inputs_are_checked_before_the_decomposer_runs(
-    query: str, limit: int, where: object, error: type[Exception]
+    query: str, where: object, error: type[Exception]
 ) -> None:
     splitter = decomposer()
     engine = rewriting_engine(query_rewriters={"subquestions": splitter})
@@ -488,7 +487,7 @@ def test_a_fan_outs_inputs_are_checked_before_the_decomposer_runs(
     )
 
     with pytest.raises(error):
-        prepared.execute(query, limit=limit, where=where)  # type: ignore[arg-type]
+        prepared.execute(query, where=where)  # type: ignore[arg-type]
 
     assert splitter.queries == []
 
@@ -502,7 +501,7 @@ def test_a_chunk_two_decomposed_queries_found_is_one_passage_of_the_whole_result
     engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     first, second = result.searches
     found_first = {passage.chunk.id for passage in first.passages}
@@ -515,7 +514,7 @@ def test_the_failed_decompositions_on_a_result_cannot_be_changed() -> None:
     engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
     statement = fan_out(ASKED_BRANCH.take(), query_decomposed_by="subquestions")
 
-    result = engine.prepare(statement).execute(QUERY, limit=5, where=PUBLIC)
+    result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     with pytest.raises(TypeError):
         result.failed_decompositions["subquestions"] = "late"  # type: ignore[index]

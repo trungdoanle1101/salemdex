@@ -352,6 +352,25 @@ def test_replaying_a_statement_built_by_the_steps_gives_an_equal_one(
     assert replay(statement) == statement
 
 
+def test_replaying_a_statement_keeps_its_limit_and_window() -> None:
+    # `prepare` runs the replayed statement, so a lost limit would return every
+    # candidate without a word
+    statement = search("chunks").retrieve(DENSE).take(limit=5, window=WINDOW)
+
+    [*_, take] = replay(statement).stages
+
+    assert take == Take(limit=5, window=WINDOW)
+
+
+def test_replaying_refuses_a_take_whose_limit_was_changed_after_it_was_built() -> None:
+    # Replaying builds each stage again, so its checks run again
+    take = Take()
+    object.__setattr__(take, "limit", 0)
+
+    with pytest.raises(ValueError, match="limit"):
+        replay(Statement(index="chunks", stages=(Retrieve(scans=(DENSE,)), take)))
+
+
 def test_replaying_a_statement_built_by_hand_gives_it_as_the_steps_would() -> None:
     # As config might give it: a list, not a tuple
     by_hand = Statement(
@@ -536,6 +555,22 @@ def test_a_statement_is_written_as_the_steps_that_build_it() -> None:
         ".merge(Rrf(k=30))"
         ".rerank('cross_encoder')"
         ".take()"
+    )
+
+
+def test_a_limit_is_written_only_when_the_take_has_one() -> None:
+    chunks = search("chunks").retrieve(DENSE)
+
+    assert str(chunks.take(limit=5)).endswith(".take(limit=5)")
+    assert str(chunks.take()).endswith(".take()")
+
+
+def test_a_take_with_a_limit_and_a_window_is_written_with_both_in_order() -> None:
+    statement = search("chunks").retrieve(DENSE).take(limit=5, window=WINDOW)
+
+    assert str(statement).endswith(
+        ".take(limit=5, window=Window(partition_by=(document,), order_by=position, "
+        "chunks_each_side=1))"
     )
 
 

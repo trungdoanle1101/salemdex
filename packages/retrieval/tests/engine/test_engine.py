@@ -194,11 +194,10 @@ def run(
     *,
     engine: Engine,
     query: str = "q",
-    limit: int | None = 5,
     where: Filter = PUBLIC,
 ) -> list[Passage]:
     """Prepare `statement` on `engine`, run it once, and return its passages."""
-    result = engine.prepare(statement).execute(query, limit=limit, where=where)
+    result = engine.prepare(statement).execute(query, where=where)
     return list(result.passages)
 
 
@@ -404,7 +403,7 @@ def test_a_filter_is_checked_against_the_schema_of_the_index_named() -> None:
     prepared = engine.prepare(search("other").retrieve(DENSE).take())
 
     with pytest.raises(SchemaMismatchError, match="not in schema Other"):
-        prepared.execute("q", limit=5, where=PUBLIC)
+        prepared.execute("q", where=PUBLIC)
 
 
 def test_a_refused_statement_calls_no_model_and_reads_no_index() -> None:
@@ -450,7 +449,7 @@ def test_executing_a_statement_gives_the_one_search_it_ran() -> None:
         search("chunks").retrieve(DENSE).take()
     )
 
-    result = prepared.execute("  leave days\n", limit=5, where=PUBLIC)
+    result = prepared.execute("  leave days\n", where=PUBLIC)
 
     [search_result] = result.searches
     assert search_result.query == "leave days"
@@ -462,22 +461,21 @@ def test_executing_a_statement_gives_the_one_search_it_ran() -> None:
 def test_a_statement_that_finds_nothing_still_gives_its_search() -> None:
     prepared = build_engine(scripted()).prepare(search("chunks").retrieve(DENSE).take())
 
-    result = prepared.execute("q", limit=5, where=PUBLIC)
+    result = prepared.execute("q", where=PUBLIC)
 
     [search_result] = result.searches
     assert search_result.query == "q"
     assert result.passages == ()
 
 
-def test_one_prepared_statement_runs_for_every_query_limit_and_filter() -> None:
+def test_one_prepared_statement_runs_for_every_query_and_filter() -> None:
     index = scripted(dense=[A, B, C])
     prepared = build_engine(index).prepare(search("chunks").retrieve(DENSE).take())
 
-    first = prepared.execute("first", limit=1, where=PUBLIC).passages
-    second = prepared.execute("second", limit=3, where=Everything()).passages
+    first = prepared.execute("first", where=PUBLIC).passages
+    second = prepared.execute("second", where=Everything()).passages
 
-    assert ids(first) == [A.id]
-    assert ids(second) == [A.id, B.id, C.id]
+    assert ids(first) == ids(second) == [A.id, B.id, C.id]
     assert index.queries == ["first", "second"]
     assert [where for _, where, _ in index.searches] == [PUBLIC, Everything()]
 
@@ -492,8 +490,6 @@ def test_one_prepared_statement_runs_for_every_query_limit_and_filter() -> None:
         pytest.param(
             {"query": None}, TypeError, "query", id="a query that isn't a str"
         ),
-        pytest.param({"limit": 0}, ValueError, "limit", id="a zero limit"),
-        pytest.param({"limit": True}, ValueError, "limit", id="a bool limit"),
         pytest.param(
             # What comparing a field with == gives, since fields don't define __eq__
             {"where": Chunks.group == "public"},  # type: ignore[comparison-overlap]
@@ -526,7 +522,7 @@ def test_wrong_inputs_are_refused_before_any_model_or_index_is_used(
 ) -> None:
     index = scripted(dense=[A])
     prepared = build_engine(index).prepare(search("chunks").retrieve(DENSE).take())
-    given: dict[str, Any] = {"query": "q", "limit": 5, "where": PUBLIC, **inputs}
+    given: dict[str, Any] = {"query": "q", "where": PUBLIC, **inputs}
 
     with pytest.raises(error, match=re.escape(message)):
         prepared.execute(**given)
@@ -759,7 +755,7 @@ def test_a_rerank_scores_every_candidate_by_its_embedded_text() -> None:
     reranker = SpyReranker()
     engine = build_engine(scripted(dense=[A, B, C]), rerankers={"spy": reranker})
 
-    run(search("chunks").retrieve(DENSE).rerank("spy").take(), engine=engine, limit=1)
+    run(search("chunks").retrieve(DENSE).rerank("spy").take(limit=1), engine=engine)
 
     assert reranker.texts == [[A.embedded_text, B.embedded_text, C.embedded_text]]
 
@@ -816,9 +812,8 @@ def test_a_reranker_giving_a_score_that_isnt_finite_is_refused() -> None:
 
 def test_take_keeps_the_best_limit() -> None:
     passages = run(
-        search("chunks").retrieve(DENSE).take(),
+        search("chunks").retrieve(DENSE).take(limit=2),
         engine=build_engine(scripted(dense=[A, B, C, D])),
-        limit=2,
     )
 
     assert ids(passages) == [A.id, B.id]
@@ -826,11 +821,10 @@ def test_take_keeps_the_best_limit() -> None:
 
 def test_take_fills_its_limit_past_a_chunk_the_final_gate_drops() -> None:
     passages = run(
-        search("chunks").retrieve(DENSE).take(),
+        search("chunks").retrieve(DENSE).take(limit=2),
         engine=build_engine(
             scripted(dense=[A, B, C]), validity=SpyValidity(A, from_call=2)
         ),
-        limit=2,
     )
 
     assert ids(passages) == [B.id, C.id]
@@ -845,7 +839,6 @@ def test_take_without_a_limit_keeps_every_candidate_past_the_final_gate() -> Non
         engine=build_engine(
             scripted(dense=found), validity=SpyValidity(dropped, from_call=2)
         ),
-        limit=None,
     )
 
     assert ids(passages) == [chunk.id for chunk in found if chunk is not dropped]

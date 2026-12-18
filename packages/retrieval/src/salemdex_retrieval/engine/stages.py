@@ -365,23 +365,30 @@ class Window:
 class Take:
     """The last stage: keep the best candidates and return them as passages.
 
-    It holds no limit: how many passages to return is given with the query, each
-    time the statement runs. The limit counts passages: a window adds chunks to each
-    passage, never more passages.
+    A limit cuts a ranking, as SQL's `LIMIT` goes with `ORDER BY`. A statement that
+    only looks chunks up gives a set in no useful order, so it takes no limit, and
+    its scans' depths bound it. The limit counts passages: a window adds chunks to
+    each passage, never more passages.
 
     Attributes:
+        limit: The most passages to return; `None` for every candidate that passes the
+            final gate, uncut.
         window: The chunks to return around each passage's chunk (see `Window`);
             `None` returns each passage's chunk alone.
     """
 
+    limit: int | None = None
     window: Window | None = None
 
     def __post_init__(self) -> None:
-        """Check the window.
+        """Check the limit and the window.
 
         Raises:
+            ValueError: `limit` is neither `None` nor a positive `int`.
             TypeError: `window` is neither a `Window` nor `None`.
         """
+        if self.limit is not None:
+            check_positive_int(self.limit, name="limit")
         if not (self.window is None or type(self.window) is Window):
             raise TypeError("window must be of type Window or None")
 

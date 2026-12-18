@@ -53,15 +53,20 @@ def search_index() -> InMemoryIndex:
     )
 
 
-def prepare_search_statements(index: Index, *, validity: Validity) -> SearchStatements:
-    """Return the API's statements prepared on `index`, with the fake models."""
+def prepare_search_statements(
+    index: Index, *, max_limit: int, validity: Validity
+) -> SearchStatements:
+    """Return the API's statements prepared on `index`, with the fake models.
+
+    The ranked one returns `max_limit` passages, as `KB_SEARCH_MAX_LIMIT` sets it.
+    """
     engine = Engine(
         validity=validity,
         indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
     return SearchStatements(
-        ranked=engine.prepare(meaning_and_reference(depth=10)),
+        ranked=engine.prepare(meaning_and_reference(depth=10, limit=max_limit)),
         named_articles=engine.prepare(named_articles(depth=NAMED_ARTICLE_DEPTH)),
     )
 

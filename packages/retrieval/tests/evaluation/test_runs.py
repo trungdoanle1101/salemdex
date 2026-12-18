@@ -204,7 +204,7 @@ def test_a_run_keeps_every_candidate_the_statement_finds(
 
 def test_a_run_keeps_every_candidate_each_text_of_a_multi_query_finds() -> None:
     result, prepared = run(BODY_REWORDED, question("q-01"))
-    passages = prepared.execute("rain sun", limit=None, where=Everything()).passages
+    passages = prepared.execute("rain sun", where=Everything()).passages
 
     # More than the scan's depth of 2: every text's list counts
     assert len(passages) > 2
@@ -227,7 +227,7 @@ def test_a_run_keeps_the_order_windows_and_trails_the_statement_returned(
     statement: Statement,
 ) -> None:
     result, prepared = run(statement, question("q-01"))
-    passages = prepared.execute("rain sun", limit=None, where=Everything()).passages
+    passages = prepared.execute("rain sun", where=Everything()).passages
 
     assert result.passages_by_question["q-01"] == tuple(
         ReturnedPassage(

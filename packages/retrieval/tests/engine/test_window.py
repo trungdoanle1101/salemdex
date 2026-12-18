@@ -191,11 +191,10 @@ def run(
         search("docs")
         .retrieve(scan("lookup", depth=10))
         .rerank("query_order")
-        .take(window=window)
+        .take(limit=limit, window=window)
     )
     [search_result] = prepared.execute(
         query,
-        limit=limit,
         where=where if where is not None else Everything(),
     ).searches
     return search_result

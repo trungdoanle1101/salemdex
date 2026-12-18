@@ -90,11 +90,13 @@ def run_statement(
 ) -> Run:
     """Return what `prepared` returns for each of `questions`, ungraded.
 
-    Each question is asked once, with no limit, so every candidate the statement found
-    and the final gate kept comes back. Unanswerable questions are asked like the
-    others; their top scores serve abstention. It trusts the evaluator: question ids are unique (a second
-    question with an id would replace the first's chunks), and the engine keeps every
-    chunk (`AlwaysValid`), so no gate hides one.
+    Each question is asked once, and the statement's own bounds, its scans' depths and
+    its limit, decide how many passages come back: a run measures the statement as it
+    is, and records it. To score deeper than a limit, give it the statement with none.
+    Unanswerable questions are asked like the others; their top scores serve
+    abstention. It trusts the evaluator: question ids are unique (a second question
+    with an id would replace the first's chunks), and the engine keeps every chunk
+    (`AlwaysValid`), so no gate hides one.
 
     Args:
         prepared: The statement to run, prepared by the engine.
@@ -120,7 +122,7 @@ def run_statement(
     """
     record: dict[str, tuple[ReturnedPassage, ...]] = {}
     for question in questions:
-        search_result = prepared.execute(question.text, limit=None, where=where)
+        search_result = prepared.execute(question.text, where=where)
         record[question.id] = tuple(
             ReturnedPassage(
                 chunk_id=passage.chunk.id,

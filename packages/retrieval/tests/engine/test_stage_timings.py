@@ -89,9 +89,7 @@ def slow_engine(clock: Clock, *, rewriter: ScriptedRewriter | None = None) -> En
 
 def run(statement: Statement, *, engine: Engine) -> SearchResult:
     """Prepare `statement` on `engine`, run it once, and return its one search."""
-    [search_result] = (
-        engine.prepare(statement).execute("q", limit=5, where=PUBLIC).searches
-    )
+    [search_result] = engine.prepare(statement).execute("q", where=PUBLIC).searches
     return search_result
 
 
@@ -195,8 +193,8 @@ def test_each_run_of_a_prepared_statement_has_its_own_timings(clock: Clock) -> N
     # The server shares one prepared statement between requests
     prepared = slow_engine(clock).prepare(chunks.retrieve(DENSE).take())
 
-    [first] = prepared.execute("q", limit=5, where=PUBLIC).searches
-    [second] = prepared.execute("q", limit=5, where=PUBLIC).searches
+    [first] = prepared.execute("q", where=PUBLIC).searches
+    [second] = prepared.execute("q", where=PUBLIC).searches
 
     assert len(first.stage_timings) == len(second.stage_timings) == 2
 
@@ -246,7 +244,7 @@ def test_each_decomposed_query_has_the_timings_of_its_own_run(clock: Clock) -> N
     with slow_engine(clock, rewriter=splitter) as engine:
         result = engine.prepare(
             fan_out(statement, query_decomposed_by="rewriter")
-        ).execute("q", limit=5, where=PUBLIC)
+        ).execute("q", where=PUBLIC)
 
     assert [places(search_result) for search_result in result.searches] == [
         [((), Retrieve(scans=(DENSE,))), ((), Take())],

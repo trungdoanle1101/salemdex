@@ -174,9 +174,22 @@ def test_a_rerank_refuses_a_rerankers_name_that_isnt_a_str() -> None:
 # Take
 
 
-def test_every_take_is_equal_since_it_holds_no_limit() -> None:
-    # The limit is given each time the statement runs, not in the statement
+def test_takes_are_equal_when_their_limits_are() -> None:
     assert Take() == Take()
+    assert Take(limit=5) == Take(limit=5)
+    assert Take(limit=5) != Take(limit=3)
+    assert Take(limit=5) != Take()
+
+
+def test_a_take_has_no_limit_unless_given_one() -> None:
+    assert Take().limit is None
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 2.0, "5"])
+def test_a_take_refuses_a_limit_that_isnt_a_positive_int(limit: object) -> None:
+    # Found here, when the statement is built, not each time it runs
+    with pytest.raises(ValueError, match="limit must be a positive integer"):
+        Take(limit=limit)  # type: ignore[arg-type]
 
 
 def test_a_take_has_no_window_unless_given_one() -> None:

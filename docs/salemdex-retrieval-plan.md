@@ -24,8 +24,11 @@ choice. Since 2026-12-17 every `execute` returns an `ExecutionResult`; this is t
 step, on the side of what goes in.
 
 ```python
-look_up = coalesce(named_articles, ranked)
-result = engine.prepare(look_up).execute(question, limit=5, where=access)
+named = search(CHUNKS).retrieve(scan(OUTLINE_REFERENCE, depth=50)).take()
+ranked = union(...).merge(Rrf()).take(limit=5)
+
+look_up = coalesce(named, ranked)
+result = engine.prepare(look_up).execute(question, where=access)
 
 result.passages                  # from the first statement that found anything
 [*_, answered] = result.searches
@@ -36,12 +39,21 @@ Decided:
 
 - **The name,** after SQL's `COALESCE`: left to right, stop at the first that has something,
   and don't run the rest. It replaces `first_of`.
+- **It falls back only when a search finds nothing,** with no condition of the caller's, and
+  no stage for a statement to turn down its own result. Then `searches` can list every
+  search that ran, the empty ones too, and `passages` never holds results that were turned
+  down. Why (2026-12-18): each piece stays simple and composes; a hard case is met by
+  composing pieces and by building the statements, data and metadata so it doesn't arise,
+  not by a piece growing a rule for it.
+- **An article several documents hold isn't `coalesce`'s case.** Falling back to ranked
+  search there isn't the right answer anyway; the read should be built so the case
+  doesn't arise ([Say which document an article is in](#set-aside)).
+- **The limit is the statement's: `take(limit=…)`, no longer `execute`'s.** Built
+  2026-12-18: a lookup's `take()` keeps its whole set, so `coalesce` and `fan_out` need no
+  limit rule (decisions, "A statement holds its limit").
 
 Proposed:
 
-- **It falls back only when a search finds nothing,** with no condition of the caller's. Then
-  `searches` can list every search that ran, the empty ones too, and `passages` never
-  holds results that were turned down.
 - **`SearchResult.statement`:** which statement the search ran. The server needs it: it
   quotes a named article, never ranked passages. Under a `fan_out`, `query` says which part
   a search belongs to and `statement` which option, so a `path` field may never be needed.
@@ -50,11 +62,6 @@ Proposed:
 
 To settle, in this order:
 
-- [ ] **How the named-article search gives nothing when it can't give one whole article.**
-  The server also falls back when several documents hold the article, and when the read
-  reaches `NAMED_ARTICLE_DEPTH`. Both find something, so `coalesce` alone wouldn't. If a
-  statement can't say this, `coalesce` can't replace the server's code: stop there.
-- [ ] **A limit per statement:** a named article is read whole, the ranked search stops at 5.
 - [ ] **Nesting in `fan_out`:**
   - it accepts only a plain `Statement` today;
   - every part's rewrites must still run at once, under one deadline;
@@ -64,7 +71,26 @@ Then `route`, which picks one statement from the question before any search runs
 work, revisit the finders in [Composing an answer](#composing-an-answer): `first_of` and
 `each_part` there do the same jobs.
 
-### 2. Measure what we have
+### 2. Bug: a named-article read cut short can pass as whole
+
+The lookup stops at `NAMED_ARTICLE_DEPTH` chunks, chosen by chunk id, not position, so a
+read that reaches it may hold part of an article. The server refuses one by counting
+passages (`services/search.py`), but the engine applies validity right after each
+retrieve, so it counts after old versions are dropped. While a document is re-indexed
+and the index holds both versions, a read of 50 chunks less 12 old ones gives 38, and
+part of an article passes for the whole.
+
+Only the engine sees how many chunks a scan read, so the fix goes there:
+
+- [ ] **A lookup scan that gives nothing when its read reaches its depth,** counted before
+  validity (`scan(OUTLINE_REFERENCE, depth=50, whole=True)`, name to pick). Only lookups
+  read everything that matches; a vector scan always fills its depth, so `prepare`
+  refuses the flag there (`Index.lookups` says which scans are lookups).
+- [ ] **Then remove the server's count** in `read_named_articles`.
+
+Independent of `coalesce`, and needed with or without it.
+
+### 3. Measure what we have
 
 Every item after this one waits for it: without a score, there's no telling whether a change helps.
 
@@ -76,7 +102,7 @@ Every item after this one waits for it: without a score, there's no telling whet
   moved (`found_by_source_rate`, `count_rerank_moves`). These need chunks the rerank pushed
   below the cut, so each run must also judge the top of each of its own stages.
 
-### 3. Try what's already built
+### 4. Try what's already built
 
 Compare each with the baseline. Keep it only if it wins.
 
@@ -89,7 +115,7 @@ Compare each with the baseline. Keep it only if it wins.
 | Fan-out | decide how to score it: `run_statement` only takes a plain prepared statement |
 | A SPLADE model | run its real-model test on `naver/splade-v3`. A bge-m3 adapter only if this shows it wins |
 
-### 4. Loose ends
+### 5. Loose ends
 
 - [ ] **Model check:** at startup, compare the configured model with the one recorded for the
   indexed versions. `serve` refuses a mismatch. *To decide: what the worker does.*
@@ -661,6 +687,10 @@ A separate repository waits until the engine needs its own releases.
 Known gaps, not scheduled.
 
 - [ ] **Say which document an article is in:** the lookup reads "Điều 12" but not the document
-  named beside it, so it finds Điều 12 of every document. With several matches, the answer
-  falls back to ranked search, which barely reads numbers. People shorten titles, so an
-  unclear name should keep that fallback, never guess a document.
+  named beside it, so it finds Điều 12 of every document. Today the server then falls back
+  to ranked search, which barely reads numbers: the wrong answer, and not one to carry
+  into `coalesce` (2026-12-18). The read should know which document is meant, from the
+  statement, the data or the metadata. People shorten titles, so an unclear name must
+  still never guess a document; what it gets instead (asking which one, or each
+  document's article) is decided when this is built. Not expected soon: only one kind of
+  document in the app has articles.

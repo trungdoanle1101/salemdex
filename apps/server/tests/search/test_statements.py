@@ -39,12 +39,11 @@ def test_a_question_naming_an_article_finds_its_chunks_the_dense_scan_misses() -
         indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
-    # Depth 1: the dense scan keeps only the chunk sharing the question's words
-    prepared = engine.prepare(meaning_and_reference(depth=1))
+    # Depth 1: the dense scan keeps only the chunk sharing the question's words. Two
+    # branches of depth 1 find at most 2, so a limit of 2 cuts nothing
+    prepared = engine.prepare(meaning_and_reference(depth=1, limit=2))
 
-    result = prepared.execute(
-        "Điều 15 về nghỉ phép năm", limit=None, where=Everything()
-    )
+    result = prepared.execute("Điều 15 về nghỉ phép năm", where=Everything())
 
     found = {p.chunk.field_values[KbChunks.outline_numbers] for p in result.passages}
     assert ("dieu:15",) in found
@@ -65,9 +64,9 @@ def test_a_question_naming_no_article_finds_only_what_the_dense_scan_finds() -> 
         indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
     )
-    prepared = engine.prepare(meaning_and_reference(depth=1))
+    prepared = engine.prepare(meaning_and_reference(depth=1, limit=2))
 
-    result = prepared.execute("nghỉ phép năm", limit=None, where=Everything())
+    result = prepared.execute("nghỉ phép năm", where=Everything())
 
     assert [
         p.chunk.field_values[KbChunks.outline_numbers] for p in result.passages

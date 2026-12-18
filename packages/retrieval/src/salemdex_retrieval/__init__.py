@@ -11,8 +11,10 @@ vector, and one per entry of its `lookups`:
         indexes={"chunks": index},
         rerankers={},
     )
-    prepared = engine.prepare(search("chunks").retrieve(scan("dense", depth=20)).take())
-    result = prepared.execute(query, limit=10, where=Everything())
+    prepared = engine.prepare(
+        search("chunks").retrieve(scan("dense", depth=20)).take(limit=10)
+    )
+    result = prepared.execute(query, where=Everything())
     result.passages  # best first
 
 Each public name has one import path:

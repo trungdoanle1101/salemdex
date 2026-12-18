@@ -282,7 +282,9 @@ def search_service(services: Services, search_index: InMemoryIndex) -> SearchSer
     return build_search_service(
         services,
         search_statements=prepare_search_statements(
-            search_index, validity=ServedVersionsOnly(services.session_factory)
+            search_index,
+            max_limit=services.settings.search_max_limit,
+            validity=ServedVersionsOnly(services.session_factory),
         ),
     )
 

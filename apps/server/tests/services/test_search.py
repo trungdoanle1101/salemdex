@@ -340,7 +340,9 @@ def test_a_passage_whose_document_stops_being_served_after_the_last_gate_is_drop
         max_limit=services.settings.search_max_limit,
         session_factory=services.session_factory,
         search_statements=prepare_search_statements(
-            search_index, validity=AlwaysValid()
+            search_index,
+            max_limit=services.settings.search_max_limit,
+            validity=AlwaysValid(),
         ),
     )
 

@@ -311,8 +311,8 @@ question isn't what's public, but which path is the one to use:
 ### Statements and prepared statements
 
 **A statement describes a search; the engine prepares it once; the prepared statement runs
-it for each question.** Like a prepared statement in SQL, with three fixed slots: the
-question, the limit and the filter.
+it for each question.** Like a prepared statement in SQL, with two fixed slots: the
+question and the filter.
 
 ```text
 engine   = Engine(validity=validity,
@@ -320,15 +320,31 @@ engine   = Engine(validity=validity,
                   rerankers={"cross_encoder": cross_encoder})
 stmt     = (search("chunks")
             .retrieve(scan("dense", depth=50), scan("sparse", depth=50))
-            .merge(Rrf()).rerank("cross_encoder").take())
+            .merge(Rrf()).rerank("cross_encoder").take(limit=10))
 prepared = engine.prepare(stmt)                                     # once, at startup
-result   = prepared.execute(q, limit=10, where=access)    # each search
+result   = prepared.execute(q, where=access)              # each search
 ```
 
-- **A statement holds no question and no limit.** They change with every search, while how
+- **A statement holds no question and no filter.** They change with every search, while how
   to search doesn't. Why: one statement then serves every question, can be named, logged and
   compared, and isn't rebuilt per request. Anything else that must vary per search is
   another statement, not another slot.
+- **A statement holds its limit: `take(limit=…)`** (decided 2026-12-18, replacing
+  `execute(query, *, limit, where)`). A limit cuts a ranking, as SQL's `LIMIT` goes with
+  `ORDER BY`. A statement that only looks chunks up gives a set in no useful order, and
+  cutting it keeps arbitrary chunks, so its `take()` has none. Why it moved: once whole
+  statements combine (`fan_out`, then `coalesce`), one limit given at the run can't suit
+  them all: a named article is read whole, a ranked search stops at 5. Carried by each
+  statement, it needs no rule in the pieces that combine them, and it shows in the
+  statement's log line.
+  - What it costs: an evaluation runs statements with no limit, to score at any k; `Take`
+    only cuts, so an uncut run's first 5 are the 5 `take(limit=5)` returns. A server whose
+    requests choose a limit prepares the statement at the most it allows and cuts below
+    that: the stages before `Take` do the same work whatever the limit.
+  - Rejected: a flag on `take` marking a statement uncut, with the limit left on
+    `execute` (one more name, for what a missing limit already says); the engine treating
+    a statement with only lookups and nothing ranked as uncut (no new name, but
+    `execute(limit=5)` returning 30 chunks would surprise its reader).
 - **A statement names what it uses; the engine holds it.** The app registers its indexes
   and its rerankers on the engine under names; each index gives its scans, one per
   vector and per lookup, named after them ("One set of embedders for writing
@@ -456,7 +472,7 @@ result   = prepared.execute(q, limit=10, where=access)    # each search
   - Why not in `Statement.__post_init__`: replaying ends with `take()`, which builds a
     `Statement`, which would replay again.
   - **Every bound limits what a stage keeps, never what it reads:** a source's `depth`, a
-    run's `limit` (later a merge's). Each is "at most" (a source can return fewer hits, the
+    take's `limit` (later a merge's). Each is "at most" (a source can return fewer hits, the
     filter and validity remove more), and none is compared with another: a loose statement
     isn't a wrong one.
   - **A rerank scores every candidate it receives,** so its cost is set by the stages before
@@ -467,13 +483,13 @@ result   = prepared.execute(q, limit=10, where=access)    # each search
     (Elasticsearch's `window_size`, Vespa's `rerank-count`), returns as an output bound on
     `merge` when fusing deep lists leaves too many to rerank.
 - **Each run checks its inputs where they enter:** the question is stripped and refused when
-  empty, the limit must be a positive `int` or `None`, and the filter must be a `Filter`
-  fitting every searched schema; all before any model is called or any index is read.
-- **`limit=None` keeps every candidate past the final gate, uncut** (decided
-  2026-12-07): `execute(query, *, limit: int | None, where)`, the parameter still
-  required, so a server chooses its number and mypy holds it to that. As in
-  SQLAlchemy, where `Select.limit(None)` removes the limit. Evaluation's runs ask for
-  it. Replacing `PreparedStatement.max_candidates` (built 2026-12-02), a number worked
+  empty, and the filter must be a `Filter` fitting every searched schema; all before any
+  model is called or any index is read. A take's limit must be a positive `int` or `None`,
+  checked when the statement is built, and again when it's replayed.
+- **No limit keeps every candidate past the final gate, uncut** (decided 2026-12-07, on
+  `execute`; on `take` since 2026-12-18, where it's the default: a forgotten limit is
+  still bounded by the scans' depths). As in SQLAlchemy, where `Select.limit(None)`
+  removes the limit. Evaluation's runs ask for it. Replacing `PreparedStatement.max_candidates` (built 2026-12-02), a number worked
   out from the statement only to be at least the candidates a run could find: its one
   reader wanted no cut, every technique widening the search (multi-query,
   decomposition, later following links and generated entries) needed its own counting
@@ -502,7 +518,7 @@ result   = prepared.execute(q, limit=10, where=access)    # each search
 | When | What | Why |
 |---|---|---|
 | Preparing (once, at startup) | stage order, by replaying the stages through the steps; every scan, reranker and rewriter registered; a window's fields in the schema | a wrong statement stops the app before it serves anyone |
-| Each run, before any work | the question has text; the limit is a positive `int` or `None`; the filter is a `Filter` fitting every searched schema | nothing is spent on a run that would fail |
+| Each run, before any work | the question has text; the filter is a `Filter` fitting every searched schema | nothing is spent on a run that would fail |
 | During the run | empty results, wrong score counts, a tool failing | only known as it runs |
 
 mypy covers statements written in code. Statements built at run time (from config, or by an
@@ -924,18 +940,18 @@ union(
   chunks = search("chunks")
   asked = chunks.retrieve(scan("dense", depth=30))
   hyde = chunks.with_single_query(rewritten_by="hyde").retrieve(scan("dense", depth=30))
-  per_query = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
+  per_query = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take(limit=3)
 
   statement = fan_out(per_query, query_decomposed_by="subquestions")  # DecomposedStatement
-  result = engine.prepare(statement).execute(question, limit=3, where=access)
+  result = engine.prepare(statement).execute(question, where=access)
   for search_result in result.searches:           # an ordinary SearchResult each
       search_result.query, search_result.passages
   ```
 
   - **One rule: inside `fan_out`, each decomposed query is the query.** The rest follows
     from what the steps already do: `rerank` and `with_single_query` read the query as
-    asked, now the decomposed query; `limit`, `None` included, applies to each one's
-    own `SearchResult`. The trail names the decomposed query absolutely
+    asked, now the decomposed query; the statement's limit, or none, applies to each
+    one's own `SearchResult`. The trail names the decomposed query absolutely
     (`Decomposed`, below), never as `AsAsked`.
   - **Why not `with_multi_query`:** decomposed queries ask different things. RRF rewards
     chunks several lists found, which for them is overlap, not agreement, and one fused
@@ -1029,7 +1045,7 @@ union(
     |---|---|
     | function | `fan_out(statement, /, *, query_decomposed_by: str) -> DecomposedStatement`, naming a rewriter in `query_rewriters` |
     | statement | `DecomposedStatement`: `statement` (the wrapped `Statement`) and `query_decomposed_by`; frozen, compared by value, not a state (no step follows it) |
-    | prepared | `PreparedDecomposedStatement`, built only by `Engine.prepare`, as `PreparedStatement` is; `execute(query, *, limit, where) -> ExecutionResult` |
+    | prepared | `PreparedDecomposedStatement`, built only by `Engine.prepare`, as `PreparedStatement` is; `execute(query, *, where) -> ExecutionResult` |
     | result | `ExecutionResult`: `searches`, a `SearchResult` per decomposed query, `Decomposed(rewriter, position)` naming its place; `failed_decompositions`, the decomposer's name → its `RewriteFailure` code, empty when it gave texts |
     | trail label | `Decomposed(rewriter, position)`, a query label beside `AsAsked` and `Rewritten`; `Rewritten.original: AsAsked \| Decomposed` |
 
@@ -2395,6 +2411,7 @@ statement = (
     .retrieve(scan("dense", depth=50))
     .rerank("cross_encoder")
     .take(
+        limit=5,
         window=Window(
             partition_by=(KbChunks.document_id, KbChunks.document_version),
             order_by=KbChunks.position,
@@ -2402,7 +2419,7 @@ statement = (
         )
     )
 )
-passages = prepared.execute(query, limit=5, where=access).passages
+passages = prepared.execute(query, where=access).passages
 
 passages[0].chunk    # the passage's chunk: what was ranked, what is cited
 passages[0].window_chunks   # tuple[Chunk, ...]: the chunks around it in position order, passages[0].chunk once
@@ -2521,7 +2538,7 @@ of its window are its *neighbours*.
   with two views of the same passages (decided 2026-11-29; names may still change):
 
   ```python
-  result = prepared.execute(query, limit=5, where=access)
+  result = prepared.execute(query, where=access)
   result.passages    # one per ranked chunk, best first: citing, scoring, explaining
   result.stretches   # the same chunks arranged for reading
   for stretch in result.stretches:
@@ -2753,7 +2770,7 @@ engine = Engine(validity=ServedVersionsOnly(session_factory), indexes=…, reran
 
 ```text
 access = self._read_access_filter(principal)   # server service, with its own DB session
-result = prepared.execute(query, limit=limit, where=access)
+result = prepared.execute(query, where=access)
 ```
 
 - Why each run, over a policy the engine holds (asker → filter): it is simpler. The framework
@@ -3241,11 +3258,14 @@ scores both on the one assessment. Built in `evaluation/comparison.py` and
   in-memory index and the quote judge, so a filter means the same in search and grading.
   Each quote's `where` is checked against the index's schema once, when the evaluator is
   built: a chunk doesn't know its schema, so the matcher can't check it.
-- **A run asks for every candidate:** it runs with `limit=None`, so every candidate the
-  statement found and the final gate kept comes back ("`limit=None`"; until
-  2026-12-07 a limit counted from the statement, `max_candidates`). A metric takes its
-  own cut-off, so no caller needs fewer, and a limit would hide a chunk a source found
-  but the rerank left low. The engine runs with `AlwaysValid` on a
+- **A run measures the statement as it is given** (decided 2026-12-18): its scans'
+  depths and its limit decide how many passages come back, and the run records the
+  statement, limit included. Run a statement with no limit to get every candidate the
+  final gate kept ("No limit keeps every candidate"; until 2026-12-07 a limit counted
+  from the statement, `max_candidates`). A metric takes its own cut-off, so no caller
+  needs fewer, and a limit would hide a chunk a source found but the rerank left low.
+  `run_statement` doesn't refuse a statement with a limit: the depths bound a run just
+  as quietly, and refusing one bound among several wouldn't make the scores safe. The engine runs with `AlwaysValid` on a
   fixed corpus, so no gate hides a chunk; `where` is `Everything()` unless the caller
   evaluates under one asker's access.
 - **A question's rank** is the best rank of any passage supplying a key point (hit@k,

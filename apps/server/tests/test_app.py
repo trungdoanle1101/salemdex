@@ -18,6 +18,7 @@ def test_starting_the_api_logs_the_statements_search_runs(
 ) -> None:
     statements = prepare_search_statements(
         search_index(),
+        max_limit=5,
         validity=ServedVersionsOnly(services.session_factory),
     )
 
@@ -40,7 +41,7 @@ def test_starting_the_api_logs_the_statements_search_runs(
         "search('chunks').retrieve(scan('dense', depth=10)).rerank('cross_encoder'), "
         "search('chunks').retrieve(scan('outline_reference', depth=10))"
         ".rerank('cross_encoder'))"
-        ".merge(Rrf(k=60)).take()"
+        ".merge(Rrf(k=60)).take(limit=5)"
     )
     named_articles = (
         "named articles are read by search('chunks')"

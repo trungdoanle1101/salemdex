@@ -133,7 +133,6 @@ def look_up(
     )
     result = prepared.execute(
         query,
-        limit=10,
         where=where if where is not None else Everything(),
     )
     return list(result.passages)
@@ -231,9 +230,7 @@ def test_a_filter_the_lookups_index_cannot_read_is_refused_before_parsing() -> N
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(SchemaMismatchError):
-        prepared.execute(
-            "article 12 of book staff", limit=5, where=Other.article.eq(12)
-        )
+        prepared.execute("article 12 of book staff", where=Other.article.eq(12))
     assert asked == []
 
 
@@ -251,7 +248,6 @@ def test_an_exact_match_joins_the_fusion_with_the_vector_scans_hits() -> None:
 
     passages = prepared.execute(
         "what does article 12 of book finance say?",
-        limit=10,
         where=Everything(),
     ).passages
 
@@ -276,8 +272,8 @@ def test_a_query_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
         .take()
     )
 
-    alone = dense_only.execute(query, limit=10, where=Everything()).passages
-    fused = with_lookup.execute(query, limit=10, where=Everything()).passages
+    alone = dense_only.execute(query, where=Everything()).passages
+    fused = with_lookup.execute(query, where=Everything()).passages
 
     assert [p.chunk.id for p in fused] == [p.chunk.id for p in alone]
 
@@ -326,7 +322,7 @@ def test_a_parser_returning_something_other_than_a_filter_is_refused() -> None:
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(TypeError):
-        prepared.execute("article 12", limit=5, where=Everything())
+        prepared.execute("article 12", where=Everything())
 
 
 def test_a_parser_filtering_by_another_schemas_field_is_refused() -> None:
@@ -336,7 +332,7 @@ def test_a_parser_filtering_by_another_schemas_field_is_refused() -> None:
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(SchemaMismatchError):
-        prepared.execute("article 12", limit=5, where=Everything())
+        prepared.execute("article 12", where=Everything())
 
 
 def test_an_error_in_the_parser_passes_through() -> None:
@@ -347,7 +343,7 @@ def test_an_error_in_the_parser_passes_through() -> None:
     prepared = engine.prepare(search("chunks").retrieve(LOOKUP).take())
 
     with pytest.raises(RuntimeError, match="parser broke"):
-        prepared.execute("article 12", limit=5, where=Everything())
+        prepared.execute("article 12", where=Everything())
 
 
 # Several texts
@@ -388,7 +384,7 @@ def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None
         .take()
     )
 
-    result = engine.prepare(statement).execute("leave", limit=10, where=Everything())
+    result = engine.prepare(statement).execute("leave", where=Everything())
 
     assert index.find_calls == 2
     assert ids(result.passages) == {LEAVE.id, LEAVE_MORE.id}

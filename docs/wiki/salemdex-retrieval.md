@@ -104,12 +104,13 @@ index.put(
 
 # 4. Say how to search, once
 engine = Engine(validity=AlwaysValid(), indexes={"recipes": index})
-prepared = engine.prepare(search("recipes").retrieve(scan("dense", depth=20)).take())
+prepared = engine.prepare(
+    search("recipes").retrieve(scan("dense", depth=20)).take(limit=3)
+)
 
 # 5. Search, as often as you like
 result = prepared.execute(
     "how long should the dough rest",
-    limit=3,
     where=RecipeChunks.groups.any_of(["everyone"]),
 )
 for passage in result.passages:
@@ -270,7 +271,7 @@ A statement is a chain of steps. Your editor offers only the steps allowed next.
 | `.retrieve(scan(…), scan(…))` | finds candidates several ways | merge |
 | `.merge(Rrf())` | joins several lists into one | rerank or take |
 | `.rerank("cross_encoder")` | reorders every candidate with a slower, better model | rerank or take |
-| `.take()` | ends the statement | – |
+| `.take(limit=5)` | ends the statement, keeping the best 5 | – |
 
 Two functions combine chains: `union(a, b)` puts their lists side by side, and
 `fan_out(statement, …)` runs a whole statement once per part of a question.
@@ -278,24 +279,28 @@ Two functions combine chains: `union(a, b)` puts their lists side by side, and
 **Choosing `depth`:** it's how many candidates each scan finds. A reranker reads every one,
 so more depth finds more but takes longer.
 
+**Choosing `limit`:** it cuts a ranking, so give one to a statement that ranks.
+`.take()` with no limit returns every candidate, bounded by the scans' depths: what you
+want from a statement that only looks chunks up, since a lookup's matches come in no
+useful order and cutting them keeps any few.
+
 ## 6. Prepare it and run it
 
 Build one engine when the app starts, and close it when the app stops.
 
 ```python
-statement = search("recipes").retrieve(scan("dense", depth=20)).take()
+statement = search("recipes").retrieve(scan("dense", depth=20)).take(limit=5)
 
 with Engine(validity=AlwaysValid(), indexes={"recipes": index}) as engine:
     prepared = engine.prepare(statement)  # once; a wrong statement fails here
-    result = prepared.execute("how hot is the oven", limit=5, where=Everything())
+    result = prepared.execute("how hot is the oven", where=Everything())
 ```
 
-`execute` needs three things every time:
+`execute` needs two things every time:
 
 | Argument | What it is |
 |---|---|
 | the question | any text that isn't empty |
-| `limit` | the most passages to return; `None` for all of them |
 | `where` | which chunks may be found; `Everything()` if there's nothing to filter |
 
 `where` has no default, so a search can't go unfiltered by accident.
@@ -368,9 +373,12 @@ engine = Engine(
     rerankers={"cross_encoder": FakeReranker()},  # HuggingFaceReranker(…) for real
 )
 statement = (
-    search("recipes").retrieve(scan("dense", depth=50)).rerank("cross_encoder").take()
+    search("recipes")
+    .retrieve(scan("dense", depth=50))
+    .rerank("cross_encoder")
+    .take(limit=3)
 )
-result = engine.prepare(statement).execute("baking bread", limit=3, where=Everything())
+result = engine.prepare(statement).execute("baking bread", where=Everything())
 ```
 
 Name a reranker by its job (`"cross_encoder"`), not its model. You can then change the model
@@ -460,6 +468,7 @@ statement = (
     search("recipes")
     .retrieve(scan("dense", depth=20))
     .take(
+        limit=2,
         window=Window(
             partition_by=(RecipeChunks.recipe_id,),  # never cross into another recipe
             order_by=RecipeChunks.position,  # numbered 0, 1, 2, … within each recipe
@@ -468,7 +477,7 @@ statement = (
     )
 )
 engine = Engine(validity=AlwaysValid(), indexes={"recipes": index})
-result = engine.prepare(statement).execute("resting dough", limit=2, where=Everything())
+result = engine.prepare(statement).execute("resting dough", where=Everything())
 
 # Overlapping windows joined, in reading order
 for stretch in result.searches[0].stretches:
@@ -498,16 +507,14 @@ hyde = LlmQueryRewriter(
 recipes = search("recipes")
 as_asked = recipes.retrieve(scan("dense", depth=50))
 rewritten = recipes.with_single_query(rewritten_by="hyde").retrieve(scan("dense", depth=50))
-statement = union(as_asked, rewritten).merge(Rrf()).take()
+statement = union(as_asked, rewritten).merge(Rrf()).take(limit=3)
 
 with Engine(
     validity=AlwaysValid(),
     indexes={"recipes": index},
     query_rewriters={"hyde": hyde},
 ) as engine:
-    result = engine.prepare(statement).execute(
-        "when can I bake it", limit=3, where=Everything()
-    )
+    result = engine.prepare(statement).execute("when can I bake it", where=Everything())
 print(result.searches[0].rewrites["hyde"])
 ```
 
@@ -544,7 +551,7 @@ split = LlmQueryRewriter(
     max_output_tokens=300,
     max_queries=4,
 )
-each = search("recipes").retrieve(scan("dense", depth=20)).take()
+each = search("recipes").retrieve(scan("dense", depth=20)).take(limit=2)
 
 with Engine(
     validity=AlwaysValid(),
@@ -552,13 +559,13 @@ with Engine(
     query_rewriters={"split": split},
 ) as engine:
     result = engine.prepare(fan_out(each, query_decomposed_by="split")).execute(
-        "how do I bake bread and how long do I simmer soup", limit=2, where=Everything()
+        "how do I bake bread and how long do I simmer soup", where=Everything()
     )
 for part in result.searches:
     print(part.query, len(part.passages))
 ```
 
-- **`limit` applies to each part.**
+- **The statement's limit applies to each part.**
 - **`result.passages` joins the parts,** each chunk once. It isn't one ranking: scores from
   different parts can't be compared, so don't sort it by score.
 - **If the split fails,** the search runs once on the original question, and
@@ -577,7 +584,7 @@ def readable_by(groups: list[str]) -> Filter:
     return RecipeChunks.groups.any_of(groups)
 
 
-result = prepared.execute("soup", limit=3, where=readable_by(["everyone"]))
+result = prepared.execute("soup", where=readable_by(["everyone"]))
 ```
 
 > **The engine can't tell whether your filter is right.** Build it in one place, and test it
@@ -770,6 +777,11 @@ print(card.hit_rate_at(5, graded_unit="chunk"))
 comparison = evaluator.compare(reranked_run, baseline=dense_run, assessment=assessment)
 print(comparison.questions_worsened_at(5, graded_unit="chunk"))
 ```
+
+A run measures the statement as it is: a statement with `take(limit=5)` returns 5, and
+scores at k above 5 count only those. Run statements with no limit, as here, to score at any
+k; the scans' depths still bound them. `Take` only cuts, so the first 5 of an uncut run are
+the 5 that `take(limit=5)` returns.
 
 The `documents` names are yours: a file name, a title, anything people know a document by.
 Map them to ids when you load, so the file survives a document being uploaded again. To

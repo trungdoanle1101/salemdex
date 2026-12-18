@@ -1,8 +1,9 @@
 """Search statements, built step by step: `search(index)`, then the stages in order.
 
 A statement describes how to search, for any query: it holds no query and no
-limit, which are given each time it runs, so one statement serves every search, and
-can be named, logged and compared. It names the one index its candidates come from,
+filter, which are given each time it runs, so one statement serves every search, and
+can be named, logged and compared. How many passages it returns is its own, set by
+`take(limit=…)`. It names the one index its candidates come from,
 like SQL's FROM, and every scan it runs is one of that index's. Each step
 returns a new statement in a new state, and each state offers only the steps allowed
 next, so mypy checks the order:
@@ -335,19 +336,22 @@ class Candidates(_State):
             becomes=Candidates,
         )
 
-    def take(self, *, window: Window | None = None) -> Statement:
+    def take(
+        self, *, limit: int | None = None, window: Window | None = None
+    ) -> Statement:
         """Return the complete statement, ending in a stage keeping the best candidates.
 
-        How many it keeps is given each time the statement runs.
-
         Args:
+            limit: The most passages to return; `None`, the default, for every
+                candidate that passes the final gate, uncut, as a lookup's set is
+                read. A window adds chunks to each passage, never more passages.
             window: The chunks to return around each passage's chunk (see
                 `Window`); `None`, the default, returns each passage's chunk alone.
 
         Returns:
             The complete statement, ready to be prepared.
         """
-        return self._add_stage(Take(window=window), becomes=Statement)
+        return self._add_stage(Take(limit=limit, window=window), becomes=Statement)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -559,8 +563,8 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
                 state = state.merge(fusion)
             case Candidates(), Rerank(reranker=reranker, query_rewritten_by=rewriter):
                 state = state.rerank(reranker, query_rewritten_by=rewriter)
-            case Candidates(), Take(window=window):
-                state = state.take(window=window)
+            case Candidates(), Take(limit=limit, window=window):
+                state = state.take(limit=limit, window=window)
             case _:
                 raise StatementError(
                     f"{at}[{position}] is a {type(stage).__name__}, "
@@ -640,10 +644,13 @@ def _written_as_step(stage: object) -> str:
                 f", query_rewritten_by={rewriter!r}" if rewriter is not None else ""
             )
             return f".rerank({reranker!r}{rewriter_arg})"
-        case Take(window=None):
-            return ".take()"
-        case Take(window=Window() as window):
-            return f".take(window={_written_window(window)})"
+        case Take(limit=limit, window=window):
+            arguments: list[str] = []
+            if limit is not None:
+                arguments.append(f"limit={limit}")
+            if window is not None:
+                arguments.append(f"window={_written_window(window)}")
+            return f".take({', '.join(arguments)})"
         case _:
             return f".<{stage!r}>"
 
