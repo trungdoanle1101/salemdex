@@ -458,6 +458,27 @@ def test_executing_a_statement_gives_the_one_search_it_ran() -> None:
     assert result.failed_decompositions == {}
 
 
+def test_a_search_names_the_statement_it_ran_equal_to_the_one_built() -> None:
+    # `prepare` runs the statement replayed; a caller compares with the one it built
+    built = search("chunks").retrieve(DENSE).take(limit=1)
+    prepared = build_engine(scripted(dense=[A])).prepare(built)
+
+    [search_result] = prepared.execute("q", where=PUBLIC).searches
+
+    assert search_result.statement == built
+    assert str(search_result.statement) == str(built)
+
+
+def test_a_search_that_found_nothing_still_names_its_statement() -> None:
+    built = search("chunks").retrieve(DENSE).take()
+    prepared = build_engine(scripted()).prepare(built)
+
+    [search_result] = prepared.execute("q", where=PUBLIC).searches
+
+    assert search_result.passages == ()
+    assert search_result.statement == built
+
+
 def test_a_statement_that_finds_nothing_still_gives_its_search() -> None:
     prepared = build_engine(scripted()).prepare(search("chunks").retrieve(DENSE).take())
 

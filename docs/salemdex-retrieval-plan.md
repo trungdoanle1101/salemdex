@@ -51,12 +51,15 @@ Decided:
 - **The limit is the statement's: `take(limit=…)`, no longer `execute`'s.** Built
   2026-12-18: a lookup's `take()` keeps its whole set, so `coalesce` and `fan_out` need no
   limit rule (decisions, "A statement holds its limit").
+- **`SearchResult.statement: Statement`** (built 2026-12-18), the statement the search ran,
+  not a name the caller gives it: no new name to learn, it prints as its steps, and it
+  compares by value (`answered.statement == named`, the replayed statement `prepare`
+  runs being equal to the one built). The server needs it: it quotes a named article,
+  never ranked passages. Under a `fan_out`, `query` says which part a search belongs to
+  and `statement` which option, so a `path` field may never be needed.
 
 Proposed:
 
-- **`SearchResult.statement`:** which statement the search ran. The server needs it: it
-  quotes a named article, never ranked passages. Under a `fan_out`, `query` says which part
-  a search belongs to and `statement` which option, so a `path` field may never be needed.
 - **`coalesce(…)` returns a small frozen type,** as `fan_out` does (`CoalescedStatement`),
   which `prepare` accepts.
 

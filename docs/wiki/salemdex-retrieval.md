@@ -326,6 +326,7 @@ for passage in result.passages:  # best first
 | On the search | What it holds |
 |---|---|
 | `query` | the question it searched for; **don't log it** |
+| `statement` | the statement it ran, equal to the one you built: tells which statement gave these passages |
 | `passages` | the chunks found, best first |
 | `stretches` | the same text arranged for reading; useful with [windows](#read-around-each-passage) |
 | `rewrites` | the texts each rewriter wrote; **don't log them**, they may quote the question |

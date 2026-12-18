@@ -15,6 +15,8 @@ from salemdex_retrieval.engine.results import (
     Rewritten,
     SearchResult,
 )
+from salemdex_retrieval.engine.stages import scan
+from salemdex_retrieval.engine.statements import search
 
 TEXT = "Hồ sơ nộp trong thời hạn 15 ngày."
 CHUNK = Chunk(id=uuid.uuid4(), text=TEXT, field_values=[])
@@ -150,6 +152,7 @@ def a_search(*passages: Passage) -> SearchResult:
     """Return the result of a search that found `passages`, best first."""
     return SearchResult(
         query="thời hạn nộp hồ sơ",
+        statement=search("chunks").retrieve(scan("dense", depth=10)).take(),
         passages=passages,
         stretches=(),
         rewrites={},

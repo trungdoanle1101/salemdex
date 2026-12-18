@@ -23,6 +23,7 @@ from typing import Literal
 from salemdex_retrieval.checks import check_non_negative_int, check_positive_int
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.engine.stages import Stage
+from salemdex_retrieval.engine.statements import Statement
 
 # Every kind of trail entry. A closed union, like `Stage`: a `match` over it ends in
 # `assert_never`, so mypy points at every place that hasn't learned a new kind.
@@ -200,6 +201,10 @@ class SearchResult:
             query as asked, or one of a decomposer's texts. It is the asker's question
             or built from it, so don't log it. This result's `repr` shows it, so don't
             log that either.
+        statement: The statement the search ran; under a `fan_out`, the one it wraps,
+            never the fan-out. Equal to the statement built, since `prepare` runs one
+            replayed to an equal statement, so a caller can tell which of its
+            statements gave these passages (`search_result.statement == named`).
         passages: One per chunk ranked, best first; at most the statement's limit. Read
             them to cite, score or explain what was found.
         stretches: The passages' window chunks arranged for reading, each chunk once;
@@ -223,6 +228,7 @@ class SearchResult:
     """
 
     query: str
+    statement: Statement
     passages: tuple[Passage, ...]
     stretches: tuple[Stretch, ...]
     rewrites: Mapping[str, tuple[str, ...]]

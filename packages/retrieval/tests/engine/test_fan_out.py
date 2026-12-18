@@ -203,6 +203,21 @@ def test_a_prepared_fan_out_cannot_be_changed() -> None:
 # Running a fan-out
 
 
+def test_each_decomposed_querys_search_names_the_statement_fan_out_wraps() -> None:
+    engine = rewriting_engine(query_rewriters={"subquestions": decomposer()})
+    each = ASKED_BRANCH.take()
+
+    result = engine.prepare(fan_out(each, query_decomposed_by="subquestions")).execute(
+        QUERY, where=PUBLIC
+    )
+
+    # The option each ran, never the fan-out around it: `query` says which part
+    assert [search_result.statement for search_result in result.searches] == [
+        each,
+        each,
+    ]
+
+
 def test_the_statement_runs_once_for_each_decomposed_query_in_the_decomposers_order() -> (
     None
 ):

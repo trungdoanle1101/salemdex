@@ -572,6 +572,7 @@ class PreparedStatement:
                 )
                 return SearchResult(
                     query=query,
+                    statement=self.statement,
                     passages=tuple(passages),
                     stretches=arrange_stretches(passages, window=window),
                     rewrites=MappingProxyType(rewritten.rewrites),
