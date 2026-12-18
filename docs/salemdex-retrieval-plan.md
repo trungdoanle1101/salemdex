@@ -32,7 +32,7 @@ result = engine.prepare(look_up).execute(question, where=access)
 
 result.passages                  # from the first statement that found anything
 [*_, answered] = result.searches
-answered.statement               # proposed: which statement it ran
+answered.statement               # which statement it ran
 ```
 
 Decided:
@@ -57,11 +57,23 @@ Decided:
   runs being equal to the one built). The server needs it: it quotes a named article,
   never ranked passages. Under a `fan_out`, `query` says which part a search belongs to
   and `statement` which option, so a `path` field may never be needed.
+- **`coalesce(first, second, /, *more)` returns `CoalescedStatement`** (built 2026-12-18):
+  two or more plain `Statement`s, no two identical, on any indexes. A coalesce inside a
+  coalesce is refused, since `coalesce(a, b, c)` finds the same.
 
-Proposed:
+- **`prepare` gives a `PreparedCoalescedStatement`** (built 2026-12-18), each statement
+  prepared as any statement, so a wrong fallback stops startup. Its `execute` checks
+  `where` and the query against every statement before any search, runs them in order,
+  and stops at the first that finds a passage (after validity); the rest don't run, nor
+  do their rewriters. `searches` lists every search that ran, so when none finds
+  anything it holds one empty search per statement and `passages` is `()`: the same
+  "nothing" a plain statement gives, not an error. A statement whose rewrites all failed
+  has found nothing, and falls back. Each statement that runs waits for its own rewrites
+  up to `rewrite_timeout_seconds`, so the wait is per statement, not per run.
 
-- **`coalesce(…)` returns a small frozen type,** as `fan_out` does (`CoalescedStatement`),
-  which `prepare` accepts.
+Next: **the server switches to `coalesce`** once item 2's bug is fixed: `named_articles`
+and `ranked` become one statement, and `answered.statement == named` replaces the
+service's own fallback.
 
 To settle, in this order:
 

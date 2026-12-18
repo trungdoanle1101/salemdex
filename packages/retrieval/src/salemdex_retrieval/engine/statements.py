@@ -415,6 +415,71 @@ class DecomposedStatement:
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class CoalescedStatement:
+    """Complete statements tried in order, until one finds something.
+
+    `coalesce` builds it; the engine prepares it as it does a `Statement`. SQL's
+    `COALESCE`: each statement runs only if every one before it found nothing, and
+    the rest don't run. It offers no steps, so it is never wrapped again.
+
+    Attributes:
+        statements: The statements, in the order they're tried; at least two, no two
+            identical. They may search different indexes: nothing is merged.
+    """
+
+    statements: tuple[Statement, ...]
+
+    def __post_init__(self) -> None:
+        """Check the statements, so one built at run time is checked as `coalesce`'s is.
+
+        Raises:
+            TypeError: `statements` isn't a `tuple`, or one of them isn't a
+                `Statement`.
+            ValueError: There are fewer than two statements.
+            StatementError: Two statements are identical: the second would run only
+                after the first found nothing, and find nothing again.
+        """
+        if type(self.statements) is not tuple:
+            raise TypeError(
+                f"statements is a {type(self.statements).__name__}; expected a "
+                "tuple[Statement, ...]"
+            )
+        if len(self.statements) < 2:
+            raise ValueError(
+                f"coalesce takes at least 2 statements, got {len(self.statements)}"
+            )
+
+        seen: dict[Statement, int] = {}
+        for position, statement in enumerate(self.statements):
+            if not isinstance(statement, Statement):
+                raise TypeError(
+                    f"statements[{position}] must be of type Statement, "
+                    f"got {type(statement).__name__}"
+                )
+            if statement in seen:
+                raise StatementError(
+                    f"statements[{seen[statement]}] and statements[{position}] are "
+                    "identical; the second would run only after the first found "
+                    "nothing"
+                )
+            seen[statement] = position
+
+    def __str__(self) -> str:
+        """The coalesce written as the call that builds it, e.g. for a log line.
+
+        Each statement is written as its steps (see `Statement.__str__`). The
+        dataclass `repr` stays the exact form, for debugging.
+
+        Example:
+            coalesce(search('chunks').retrieve(scan('outline_reference', depth=50))
+                .take(), search('chunks').retrieve(scan('dense', depth=50))
+                .take(limit=5))
+        """
+        statements = ", ".join(str(statement) for statement in self.statements)
+        return f"coalesce({statements})"
+
+
 def union(
     first: Candidates | CandidateLists,
     second: Candidates | CandidateLists,
@@ -503,6 +568,37 @@ def fan_out(
     return DecomposedStatement(
         statement=statement, query_decomposed_by=query_decomposed_by
     )
+
+
+def coalesce(
+    first: Statement, second: Statement, /, *more: Statement
+) -> CoalescedStatement:
+    """Return the statements tried in order, keeping what the first to find any found.
+
+    SQL's `COALESCE`: a statement runs only if every one before it found nothing, and
+    the rest don't run. Nothing found is the one reason to go on, so the result never
+    holds passages a statement found and another turned down. Each statement keeps its
+    own limit: a lookup's `take()` keeps its whole set, a ranked search's
+    `take(limit=5)` its best 5.
+
+    Args:
+        first: The statement tried first.
+        second: The statement tried when `first` finds nothing.
+        more: Further statements, each tried when every one before it found nothing.
+
+    Returns:
+        The statements coalesced, ready to be prepared.
+
+    Raises:
+        TypeError: A statement isn't a `Statement`.
+        StatementError: Two statements are identical.
+
+    Example:
+        named = search("chunks").retrieve(scan("outline_reference", depth=50)).take()
+        ranked = search("chunks").retrieve(scan("dense", depth=50)).take(limit=5)
+        statement = coalesce(named, ranked)
+    """
+    return CoalescedStatement(statements=(first, second, *more))
 
 
 def replay(statement: Statement) -> Statement:

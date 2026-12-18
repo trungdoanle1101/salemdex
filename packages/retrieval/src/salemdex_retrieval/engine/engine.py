@@ -19,11 +19,11 @@ for any query:
     result.passages     # best first, each with its window chunks and trail
     result.stretches    # the same chunks arranged for reading
 
-Each run is given what changes from one search to the next: the query, how many
-passages, and a filter (`where`) applied inside every read of the index, before
-ranking. The filter is required (`Everything()` matches every chunk), so no search
-runs unfiltered by accident. Validity applies at every gate: where candidates enter,
-after each retrieve, and again before `Take`; a window's chunks pass both too.
+Each run is given what changes from one search to the next: the query, and a filter
+(`where`) applied inside every read of the index, before ranking. The filter is
+required (`Everything()` matches every chunk), so no search runs unfiltered by
+accident. Validity applies at every gate: where candidates enter, after each
+retrieve, and again before `Take`; a window's chunks pass both too.
 
 What's registered is private and read-only, and only `prepare` builds a prepared
 statement, so a statement runs only with what the app registered, and never
@@ -83,8 +83,10 @@ from salemdex_retrieval.engine.stages import (
     WithSingleQuery,
 )
 from salemdex_retrieval.engine.statements import (
+    CoalescedStatement,
     DecomposedStatement,
     Statement,
+    coalesce,
     fan_out,
     replay,
 )
@@ -252,23 +254,28 @@ class Engine:
         self, statement: DecomposedStatement
     ) -> PreparedDecomposedStatement: ...
 
+    @overload
+    def prepare(self, statement: CoalescedStatement) -> PreparedCoalescedStatement: ...
+
     def prepare(
-        self, statement: Statement | DecomposedStatement
-    ) -> PreparedStatement | PreparedDecomposedStatement:
+        self, statement: Statement | DecomposedStatement | CoalescedStatement
+    ) -> PreparedStatement | PreparedDecomposedStatement | PreparedCoalescedStatement:
         """Return `statement` checked against this engine, ready to run for any query.
 
         Checked once, here, so a wrong statement fails before any model is called or
         any index is read, and each run checks only its own inputs. The statement is
         replayed first, so one built at run time is checked like one built by the
         steps, and the replayed one is what runs. A `DecomposedStatement`'s wrapped
-        statement is prepared as any statement, and its decomposer checked too.
+        statement is prepared as any statement, and its decomposer checked too; so is
+        each of a `CoalescedStatement`'s statements.
 
         Args:
             statement: The statement to prepare, however it was built.
 
         Returns:
-            A `PreparedStatement`, or a `PreparedDecomposedStatement` for a
-            `DecomposedStatement`.
+            A `PreparedStatement`, a `PreparedDecomposedStatement` for a
+            `DecomposedStatement`, or a `PreparedCoalescedStatement` for a
+            `CoalescedStatement`.
 
         Raises:
             StatementError: The stages come in an order the steps don't allow; the
@@ -280,6 +287,9 @@ class Engine:
             TypeError: A name isn't a `str`, or a scan isn't a `Scan`.
         """
         match statement:
+            case CoalescedStatement(statements=statements):
+                prepared_statements = tuple(self.prepare(each) for each in statements)
+                return PreparedCoalescedStatement._create(prepared_statements)
             case DecomposedStatement(statement=wrapped, query_decomposed_by=decomposer):
                 prepared = self.prepare(wrapped)
                 self._check_rewriter(decomposer)
@@ -860,6 +870,104 @@ class PreparedDecomposedStatement:
             AttributeError: Always.
         """
         raise AttributeError(f"a PreparedDecomposedStatement can't be changed ({name})")
+
+
+class PreparedCoalescedStatement:
+    """A coalesced statement an engine checked, run for any query with `execute`.
+
+    Only `Engine.prepare` builds one, from a `CoalescedStatement`, and it can't be
+    changed, for the reasons a `PreparedStatement` can't. It holds each statement
+    prepared as any statement, so a wrong fallback fails at startup, not on the day
+    the statements before it first find nothing.
+    """
+
+    __slots__ = ("_prepared_statements", "_statement")
+
+    _prepared_statements: tuple[PreparedStatement, ...]
+    _statement: CoalescedStatement
+
+    def __init__(self) -> None:
+        """Refuse to build one: `Engine.prepare` is the only way.
+
+        Raises:
+            TypeError: Always.
+        """
+        raise TypeError(
+            "build a PreparedCoalescedStatement with engine.prepare(statement)"
+        )
+
+    @property
+    def statement(self) -> CoalescedStatement:
+        """The statements it tries, each as replayed when prepared, in order."""
+        # A property, so mypy refuses an assignment as `__setattr__` does at run time
+        return self._statement
+
+    def execute(self, query: str, *, where: Filter) -> ExecutionResult:
+        """Run the statements for `query` in order, until one finds a passage.
+
+        The inputs are checked against every statement before any model is called or
+        any index is read, so a `where` a later statement's schema doesn't fit is
+        refused even when an earlier one finds something. Each statement runs as
+        `PreparedStatement.execute` runs it, its rewrites included, with its own wait
+        of the engine's `rewrite_timeout_seconds`. The ones after the first that
+        finds a passage don't run, and their rewriters aren't called. A statement
+        whose every chain read a failed rewrite has found nothing, so the next one
+        runs.
+
+        Args:
+            query: The query, as asked; stripped of whitespace at either end.
+            where: Which chunks may be found, applied inside every read of every
+                statement that runs. It must fit the schema of every statement's
+                index.
+
+        Returns:
+            One search per statement that ran, in `searches`, in order: the ones that
+            found nothing, then the one that found something, if any did. Its
+            passages are the result's own `passages`; none when every statement
+            found nothing.
+
+        Raises:
+            TypeError: As `PreparedStatement.execute`.
+            ValueError: As `PreparedStatement.execute`.
+            SchemaMismatchError: As `PreparedStatement.execute`, for any of the
+                statements' indexes.
+            RuntimeError: A statement that runs names a rewriter and the engine is
+                closed.
+        """
+        for prepared in self._prepared_statements:
+            prepared._check_inputs(query, where=where)
+        searches: list[SearchResult] = []
+        for prepared in self._prepared_statements:
+            result = prepared.execute(query, where=where)
+            searches.extend(result.searches)
+            if result.passages:
+                break
+        return ExecutionResult(
+            searches=tuple(searches),
+            failed_decompositions=MappingProxyType({}),
+        )
+
+    @classmethod
+    def _create(
+        cls, prepared_statements: tuple[PreparedStatement, ...]
+    ) -> PreparedCoalescedStatement:
+        """Return `prepared_statements`, each checked, to be tried in order."""
+        result = cls.__new__(cls)
+        object.__setattr__(
+            result,
+            "_statement",
+            coalesce(*(prepared.statement for prepared in prepared_statements)),
+        )
+        object.__setattr__(result, "_prepared_statements", prepared_statements)
+        return result
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Refuse every change.
+
+        Raises:
+            AttributeError: Always.
+        """
+        raise AttributeError(f"a PreparedCoalescedStatement can't be changed ({name})")
 
 
 def _names(registered: Iterable[str]) -> str:

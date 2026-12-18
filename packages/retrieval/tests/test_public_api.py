@@ -19,6 +19,7 @@ TOP_LEVEL = [
     "Sparse",
     "Window",
     "and_",
+    "coalesce",
     "fan_out",
     "not_",
     "or_",
@@ -44,9 +45,16 @@ def test_execute_is_not_exported_so_every_search_runs_prepared() -> None:
     assert not hasattr(salemdex_retrieval.engine, "execute")
 
 
+def test_the_engine_tier_exports_what_coalesce_returns() -> None:
+    # Callers annotate with it; they build it with the top level's `coalesce`
+    assert "CoalescedStatement" in salemdex_retrieval.engine.__all__
+    assert "CoalescedStatement" not in salemdex_retrieval.__all__
+
+
 def test_the_engine_tier_exports_the_prepared_statement_and_not_the_session() -> None:
     assert "PreparedStatement" in salemdex_retrieval.engine.__all__
     assert "PreparedDecomposedStatement" in salemdex_retrieval.engine.__all__
+    assert "PreparedCoalescedStatement" in salemdex_retrieval.engine.__all__
     assert "Session" not in salemdex_retrieval.engine.__all__
     for name in salemdex_retrieval.engine.__all__:
         assert hasattr(salemdex_retrieval.engine, name), name

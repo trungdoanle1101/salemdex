@@ -273,8 +273,10 @@ A statement is a chain of steps. Your editor offers only the steps allowed next.
 | `.rerank("cross_encoder")` | reorders every candidate with a slower, better model | rerank or take |
 | `.take(limit=5)` | ends the statement, keeping the best 5 | – |
 
-Two functions combine chains: `union(a, b)` puts their lists side by side, and
-`fan_out(statement, …)` runs a whole statement once per part of a question.
+Three functions combine them: `union(a, b)` puts two chains' lists side by side,
+`fan_out(statement, …)` runs a whole statement once per part of a question, and
+`coalesce(a, b)` runs whole statements in order until one finds something
+([Fall back to another search](#fall-back-to-another-search)).
 
 **Choosing `depth`:** it's how many candidates each scan finds. A reranker reads every one,
 so more depth finds more but takes longer.
@@ -456,6 +458,54 @@ prepared = engine.prepare(statement)
 - The lookup's filter is added to the search's own, so it can't show anything hidden.
 - Matches come in no useful order, and any past `depth` are dropped without warning. Follow
   a lookup with a rerank, and keep its filter narrow.
+
+### Fall back to another search
+
+A question naming a step should get that step, and nothing ranked around it. Any other
+question should get a ranked search. `coalesce` runs statements in order and stops at
+the first that finds something, as SQL's `COALESCE` does.
+
+```python
+from salemdex_retrieval import coalesce
+
+lookup_index.put(
+    [
+        make_chunk(bread, 0, "Mix flour, water, salt and yeast.", ["everyone"]),
+        make_chunk(bread, 1, "Let the dough rest for two hours.", ["everyone"]),
+        make_chunk(bread, 2, "Bake the bread at 230 degrees.", ["everyone"]),
+    ]
+)
+by_step = search("recipes").retrieve(scan("step", depth=10)).take()
+ranked = search("recipes").retrieve(scan("dense", depth=20)).take(limit=3)
+prepared = engine.prepare(coalesce(by_step, ranked))
+
+for question in ["what is step 2", "how long should the dough rest"]:
+    result = prepared.execute(question, where=Everything())
+    answered = result.searches[-1]
+    print(answered.statement == by_step, [p.chunk.text for p in result.passages])
+```
+
+The first question is answered by `by_step` alone. The second names no step, so `by_step`
+finds nothing and `ranked` runs.
+
+- **It falls back only when a search finds nothing,** counted after validity, so a hit
+  validity drops doesn't count. There's no other condition to set. If a statement can find
+  something you don't want, change the statement, not the fallback.
+- **`result.searches` lists every search that ran,** the empty ones first. The last one
+  found the passages, and `answered.statement == by_step` tells which statement it was.
+  When none finds anything, there's one empty search per statement and `result.passages`
+  is empty, just like a single statement that found nothing.
+- **The statements after the one that finds something don't run,** and neither do their
+  rewriters, so a fallback with an LLM rewrite costs nothing until it's needed.
+- **Every statement is checked when prepared, and `where` on every run,** before any
+  search. A wrong fallback fails at startup, not on the day it first runs.
+- **The statements may search different indexes,** since nothing is merged. `where` must
+  then fit every index's schema.
+- **It takes two or more plain statements,** no two the same. A `fan_out` or another
+  `coalesce` inside it is refused: `coalesce(a, coalesce(b, c))` would find what
+  `coalesce(a, b, c)` finds.
+- **Each statement keeps its own limit.** A lookup's `take()` returns every match; a
+  ranked search's `take(limit=3)` its best 3.
 
 ### Read around each passage
 
@@ -853,7 +903,7 @@ has), time rewriters, or carry on when an embedder or reranker fails.
 
 | From | Import |
 |---|---|
-| `salemdex_retrieval` | `Schema`, `One`, `Many`, `Dense`, `Sparse`, `Chunk`, `Engine`, `search`, `scan`, `union`, `fan_out`, `Rrf`, `Window`, `and_`, `or_`, `not_`, `Everything` |
+| `salemdex_retrieval` | `Schema`, `One`, `Many`, `Dense`, `Sparse`, `Chunk`, `Engine`, `search`, `scan`, `union`, `fan_out`, `coalesce`, `Rrf`, `Window`, `and_`, `or_`, `not_`, `Everything` |
 | `.engine` | `AlwaysValid`, `Validity`, `Statement`, `PreparedStatement`, `ExecutionResult`, `SearchResult`, `Passage` |
 | `.index` | `InMemoryIndex`, `Index` |
 | `.index.qdrant` | `QdrantIndex` |

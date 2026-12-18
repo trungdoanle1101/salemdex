@@ -35,7 +35,7 @@ to run a statement, so none runs unchecked, and none without a filter.
 from salemdex_retrieval.chunks import Chunk
 from salemdex_retrieval.engine.engine import Engine
 from salemdex_retrieval.engine.stages import Rrf, Window, scan
-from salemdex_retrieval.engine.statements import fan_out, search, union
+from salemdex_retrieval.engine.statements import coalesce, fan_out, search, union
 from salemdex_retrieval.filters import Everything, and_, not_, or_
 from salemdex_retrieval.schema import Many, One, Schema
 from salemdex_retrieval.vectors import Dense, Sparse
@@ -52,6 +52,7 @@ __all__ = [
     "Sparse",
     "Window",
     "and_",
+    "coalesce",
     "fan_out",
     "not_",
     "or_",
