@@ -368,29 +368,31 @@ class DecomposedStatement:
     """A complete statement run once for each query a rewriter decomposes the query into.
 
     `fan_out` builds it; the engine prepares it as it does a `Statement`. It wraps one
-    statement and offers no steps, so a fan-out is always the outermost step and is
-    never wrapped again.
+    statement or one coalesce, and offers no steps, so a fan-out is always the
+    outermost step and is never wrapped again.
 
     Attributes:
-        statement: The statement each decomposed query runs.
+        statement: The statement each decomposed query runs: a `Statement`, or a
+            `CoalescedStatement`, which then falls back for each decomposed query on
+            its own.
         query_decomposed_by: The rewriter splitting the query: its texts, in its
             order, are the decomposed queries.
     """
 
-    statement: Statement
+    statement: Statement | CoalescedStatement
     query_decomposed_by: str
 
     def __post_init__(self) -> None:
         """Check the fields, so one built at run time is checked as `fan_out`'s is.
 
         Raises:
-            TypeError: `statement` isn't a `Statement`, or `query_decomposed_by`
-                isn't a `str`.
+            TypeError: `statement` isn't a `Statement` or a `CoalescedStatement`, or
+                `query_decomposed_by` isn't a `str`.
             ValueError: `query_decomposed_by` is empty or only whitespace.
         """
-        if not isinstance(self.statement, Statement):
+        if not isinstance(self.statement, Statement | CoalescedStatement):
             raise TypeError(
-                "statement must be of type Statement, "
+                "statement must be a Statement or a CoalescedStatement, "
                 f"got {type(self.statement).__name__}"
             )
         object.__setattr__(
@@ -421,7 +423,8 @@ class CoalescedStatement:
 
     `coalesce` builds it; the engine prepares it as it does a `Statement`. SQL's
     `COALESCE`: each statement runs only if every one before it found nothing, and
-    the rest don't run. It offers no steps, so it is never wrapped again.
+    the rest don't run. It offers no steps; only `fan_out` wraps it, to fall back for
+    each decomposed query on its own.
 
     Attributes:
         statements: The statements, in the order they're tried; at least two, no two
@@ -538,18 +541,19 @@ def union(
 
 
 def fan_out(
-    statement: Statement, /, *, query_decomposed_by: str
+    statement: Statement | CoalescedStatement, /, *, query_decomposed_by: str
 ) -> DecomposedStatement:
     """Return `statement` run once for each query the rewriter decomposes the query into.
 
     The fan-out pattern: a question asking several things ("compare A and B") is
     split, and each part runs the whole statement, rewrites and rerank included, so
-    each part's passages are ranked against that part. The result holds one search per
-    decomposed query, their rankings never fused. A decomposition that fails runs the
-    statement once, on the query as asked.
+    each part's passages are ranked against that part. The result holds each
+    decomposed query's searches, grouped by decomposed query, their rankings never
+    fused. A decomposition that fails runs the statement once, on the query as asked.
 
     Args:
-        statement: The complete statement each decomposed query runs.
+        statement: The complete statement each decomposed query runs, or a coalesce,
+            which then falls back for each decomposed query on its own.
         query_decomposed_by: The rewriter splitting the query, by its registered
             name; its texts, at most its `max_queries`, are the decomposed queries.
 
@@ -557,13 +561,16 @@ def fan_out(
         The statement fanned out, ready to be prepared.
 
     Raises:
-        TypeError: `statement` isn't a `Statement`, or `query_decomposed_by` isn't a
-            `str`.
+        TypeError: `statement` isn't a `Statement` or a `CoalescedStatement`, or
+            `query_decomposed_by` isn't a `str`.
         ValueError: `query_decomposed_by` is empty or only whitespace.
 
     Example:
         per_query = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
         statement = fan_out(per_query, query_decomposed_by="subquestions")
+
+        # each decomposed query: the article it names, or else a ranked search
+        statement = fan_out(coalesce(named, ranked), query_decomposed_by="subquestions")
     """
     return DecomposedStatement(
         statement=statement, query_decomposed_by=query_decomposed_by

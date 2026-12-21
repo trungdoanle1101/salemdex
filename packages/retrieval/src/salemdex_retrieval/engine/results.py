@@ -144,12 +144,15 @@ class StageTiming:
 class ExecutionResult:
     """What executing a statement returns: the result of each search that ran.
 
-    Only the engine builds one. A plain statement runs one search, a fanned-out one a
-    search per decomposed query.
+    Only the engine builds one. A plain statement runs one search, a coalesce one per
+    statement that ran, and a fanned-out one those of its wrapped statement for each
+    decomposed query.
 
     Attributes:
         searches: One per search, in the order they ran; never empty. A search that
-            found nothing is here too, without passages.
+            found nothing is here too, without passages. Under a fan-out, grouped by
+            decomposed query, in the decomposer's order; each search's `query`, and
+            its passages' trail labels (`Decomposed`), say which it ran for.
         failed_decompositions: Why each decomposer that failed did, by its name:
             `"late"`, `"refused"` or `"error"` (`RewriteFailure`). The query as asked
             was searched instead, so without this it looks like a query that didn't
@@ -201,10 +204,11 @@ class SearchResult:
             query as asked, or one of a decomposer's texts. It is the asker's question
             or built from it, so don't log it. This result's `repr` shows it, so don't
             log that either.
-        statement: The statement the search ran; under a `fan_out`, the one it wraps,
-            never the fan-out. Equal to the statement built, since `prepare` runs one
-            replayed to an equal statement, so a caller can tell which of its
-            statements gave these passages (`search_result.statement == named`).
+        statement: The statement the search ran, never a fan-out or a coalesce:
+            under them, the one of their statements that ran this search. Equal to
+            the statement built, since `prepare` runs one replayed to an equal
+            statement, so a caller can tell which of its statements gave these
+            passages (`search_result.statement == named`).
         passages: One per chunk ranked, best first; at most the statement's limit. Read
             them to cite, score or explain what was found.
         stretches: The passages' window chunks arranged for reading, each chunk once;
@@ -396,8 +400,7 @@ class Decomposed:
     Attributes:
         rewriter: The decomposer's registered name, the statement's
             `query_decomposed_by`.
-        position: The query's place among the decomposer's texts, counted from 0:
-            `ExecutionResult.searches[position]` holds it and what it found.
+        position: The query's place among the decomposer's texts, counted from 0.
     """
 
     rewriter: str

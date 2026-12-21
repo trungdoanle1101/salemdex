@@ -294,7 +294,7 @@ class Engine:
                 prepared = self.prepare(wrapped)
                 self._check_rewriter(decomposer)
                 return PreparedDecomposedStatement._create(
-                    prepared, query_decomposed_by=decomposer
+                    prepared, query_decomposed_by=decomposer, engine=self
                 )
             case Statement():
                 statement = replay(statement)
@@ -499,21 +499,7 @@ class PreparedStatement:
             RuntimeError: The statement names a rewriter and the engine is closed.
         """
         query = self._check_inputs(query, where=where)
-        deadline = self._engine._rewrite_deadline()
-        [rewrites] = self._engine._rewrite_each(
-            [query], rewriters_used=self._rewriters_used, deadline=deadline
-        )
-        return ExecutionResult(
-            searches=(
-                self._execute(
-                    query,
-                    where=where,
-                    rewritten=rewrites,
-                    query_label=AS_ASKED,
-                ),
-            ),
-            failed_decompositions=MappingProxyType({}),
-        )
+        return self._run(query, where=where, query_label=AS_ASKED)
 
     def _check_inputs(self, query: str, *, where: Filter) -> str:
         """Return `query` stripped, once the run's inputs are checked.
@@ -530,6 +516,36 @@ class PreparedStatement:
         check_filter_matches_schema(where, schema=schema)
         return query
 
+    def _run(
+        self, query: str, *, where: Filter, query_label: OriginalQuery
+    ) -> ExecutionResult:
+        """Run the statement for `query`, already checked, labelled `query_label`.
+
+        Waits for its own rewrites, then runs the stages, so a fan-out can run it once
+        per decomposed query, labelled as that query.
+
+        Raises:
+            TypeError: As `_execute`, or a rewriter's reply has the wrong type.
+            ValueError: As `_execute`.
+            SchemaMismatchError: As `_execute`.
+            RuntimeError: The statement names a rewriter and the engine is closed.
+        """
+        deadline = self._engine._rewrite_deadline()
+        [rewrites] = self._engine._rewrite_each(
+            [query], rewriters_used=self._rewriters_used, deadline=deadline
+        )
+        return ExecutionResult(
+            searches=(
+                self._execute(
+                    query,
+                    where=where,
+                    rewritten=rewrites,
+                    query_label=query_label,
+                ),
+            ),
+            failed_decompositions=MappingProxyType({}),
+        )
+
     def _execute(
         self,
         query: str,
@@ -540,9 +556,8 @@ class PreparedStatement:
     ) -> SearchResult:
         """Run the statement for `query`, already checked, its rewrites `rewritten`.
 
-        The callers run the rewrites, so a fan-out can wait for every decomposed
-        query's at once. `query_label` names the query in the trail: `AS_ASKED` for
-        the query as asked, `Decomposed` for a decomposed query.
+        `_run` runs the rewrites first. `query_label` names the query in the trail:
+        `AS_ASKED` for the query as asked, `Decomposed` for a decomposed query.
 
         Raises:
             TypeError: A score, a vector number or a lookup's parse has the wrong
@@ -766,13 +781,15 @@ class PreparedDecomposedStatement:
 
     Only `Engine.prepare` builds one, from a `DecomposedStatement`, and it can't be
     changed, for the reasons a `PreparedStatement` can't. It holds the wrapped
-    statement prepared as any statement, and runs it once per decomposed query.
+    statement prepared as any statement, a `PreparedStatement` or a
+    `PreparedCoalescedStatement`, and runs it once per decomposed query.
     """
 
-    __slots__ = ("_per_query_statement", "_statement")
+    __slots__ = ("_engine", "_per_query_statement", "_statement")
 
+    _engine: Engine
     _statement: DecomposedStatement
-    _per_query_statement: PreparedStatement
+    _per_query_statement: PreparedStatement | PreparedCoalescedStatement
 
     def __init__(self) -> None:
         """Refuse to build one: `Engine.prepare` is the only way.
@@ -793,24 +810,26 @@ class PreparedDecomposedStatement:
     def execute(self, query: str, *, where: Filter) -> ExecutionResult:
         """Decompose `query`, and run the statement once for each decomposed query.
 
-        The inputs are checked before any model is called or any index is read. The
-        decomposer runs first, alone. Then the wrapped statement's rewrites run for
-        every decomposed query at once, in one wait. Both waits share the engine's
-        `rewrite_timeout_seconds`: the rewrites get what the decomposition left, and
-        none starts once it's gone (`"late"`). Each decomposed query, in the
-        decomposer's order, then runs the wrapped statement's stages as
-        `PreparedStatement.execute` does, with its trail labels naming it
-        (`Decomposed`). A decomposition that fails (`"late"`, `"refused"` or
-        `"error"`, as a rewrite does) runs the statement once on the query as asked,
-        with the failure in `failed_decompositions`.
+        The inputs are checked before any model is called or any index is read,
+        against every index the wrapped statement may search. The decomposer runs
+        first, alone, waiting up to the engine's `rewrite_timeout_seconds`. Then each
+        decomposed query, in the decomposer's order, runs the wrapped statement as its
+        own `execute` does, its rewrites with a wait of their own, and with its trail
+        labels naming it (`Decomposed`). A wrapped coalesce thus falls back for each
+        decomposed query on its own. The waits aren't shared: the decomposer and each
+        decomposed query's rewrites may each take the whole timeout. A decomposition that fails (`"late"`, `"refused"` or `"error"`, as a
+        rewrite does) runs the statement once on the query as asked, with the failure
+        in `failed_decompositions`.
 
         Args:
             query: The query, as asked; stripped of whitespace at either end.
-            where: Which chunks may be found, applied inside every read of the index
-                in every decomposed query's run.
+            where: Which chunks may be found, applied inside every read of every
+                index in every decomposed query's run.
 
         Returns:
-            One search per decomposed query, in `searches`, in the decomposer's order.
+            The searches each decomposed query ran, in `searches`, grouped by
+            decomposed query, in the decomposer's order: one each under a statement,
+            one per statement that ran under a coalesce.
 
         Raises:
             TypeError: As `PreparedStatement.execute`; the decomposer's reply is
@@ -819,39 +838,41 @@ class PreparedDecomposedStatement:
             SchemaMismatchError: As `PreparedStatement.execute`.
             RuntimeError: The engine is closed: the decomposer always runs.
         """
-        prepared = self._per_query_statement
-        query = prepared._check_inputs(query, where=where)
-        engine = prepared._engine
+        inner = self._per_query_statement
+        query = inner._check_inputs(query, where=where)
         decomposer = self._statement.query_decomposed_by
+        engine = self._engine
         deadline = engine._rewrite_deadline()
         [decomposition] = engine._rewrite_each(
             [query], rewriters_used={decomposer}, deadline=deadline
         )
         if (texts := decomposition.rewrites.get(decomposer)) is not None:
-            labeled: list[tuple[str, OriginalQuery]] = [
-                (text, Decomposed(rewriter=decomposer, position=position))
+            results = [
+                inner._run(
+                    text,
+                    where=where,
+                    query_label=Decomposed(rewriter=decomposer, position=position),
+                )
                 for position, text in enumerate(texts)
             ]
         else:
-            labeled = [(query, AS_ASKED)]
-        rewrites_each = engine._rewrite_each(
-            [text for text, _ in labeled],
-            rewriters_used=prepared._rewriters_used,
-            deadline=deadline,
-        )
-        searches = tuple(
-            prepared._execute(text, where=where, rewritten=rewritten, query_label=label)
-            for (text, label), rewritten in zip(labeled, rewrites_each, strict=True)
-        )
+            results = [inner._run(query, where=where, query_label=AS_ASKED)]
+        searches: list[SearchResult] = []
+        for result in results:
+            searches.extend(result.searches)
 
         return ExecutionResult(
-            searches=searches,
+            searches=tuple(searches),
             failed_decompositions=decomposition.failed_rewrites,
         )
 
     @classmethod
     def _create(
-        cls, prepared: PreparedStatement, *, query_decomposed_by: str
+        cls,
+        prepared: PreparedStatement | PreparedCoalescedStatement,
+        *,
+        query_decomposed_by: str,
+        engine: Engine,
     ) -> PreparedDecomposedStatement:
         """Return `prepared` fanned out by `query_decomposed_by`, both checked."""
         result = cls.__new__(cls)
@@ -861,6 +882,7 @@ class PreparedDecomposedStatement:
             fan_out(prepared.statement, query_decomposed_by=query_decomposed_by),
         )
         object.__setattr__(result, "_per_query_statement", prepared)
+        object.__setattr__(result, "_engine", engine)
         return result
 
     def __setattr__(self, name: str, value: object) -> None:
@@ -934,11 +956,40 @@ class PreparedCoalescedStatement:
             RuntimeError: A statement that runs names a rewriter and the engine is
                 closed.
         """
+        query = self._check_inputs(query, where=where)
+        return self._run(query, where=where, query_label=AS_ASKED)
+
+    def _check_inputs(self, query: str, *, where: Filter) -> str:
+        """Return `query` stripped, once the inputs are checked against every statement.
+
+        Raises:
+            TypeError: As `PreparedStatement._check_inputs`.
+            ValueError: As `PreparedStatement._check_inputs`.
+            SchemaMismatchError: `where` uses a field outside the schema of any of the
+                statements' indexes.
+        """
         for prepared in self._prepared_statements:
-            prepared._check_inputs(query, where=where)
+            query = prepared._check_inputs(query, where=where)
+        return query
+
+    def _run(
+        self, query: str, *, where: Filter, query_label: OriginalQuery
+    ) -> ExecutionResult:
+        """Run the statements for `query`, already checked, until one finds a passage.
+
+        Every search is labelled `query_label`, so under a fan-out each statement
+        that ran names the decomposed query it ran for.
+
+        Raises:
+            TypeError: As `PreparedStatement._run`.
+            ValueError: As `PreparedStatement._run`.
+            SchemaMismatchError: As `PreparedStatement._run`.
+            RuntimeError: A statement that runs names a rewriter and the engine is
+                closed.
+        """
         searches: list[SearchResult] = []
         for prepared in self._prepared_statements:
-            result = prepared.execute(query, where=where)
+            result = prepared._run(query, where=where, query_label=query_label)
             searches.extend(result.searches)
             if result.passages:
                 break

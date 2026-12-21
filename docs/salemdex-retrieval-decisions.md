@@ -1075,11 +1075,13 @@ union(
       group beside the trail: knowledge living outside it.
     - **A trail read alone is complete,** in names and positions only, so still safe to
       log. Texts stay on the result, as for rewrites: `Rewritten(r, p, original=AsAsked())`
-      → `result.searches[0].rewrites[r][p]`; `Decomposed(r, p)` →
-      `result.searches[p].query`; a rewrite of a decomposed query →
-      `result.searches[p].rewrites[r][…]`.
+      → `result.searches[0].rewrites[r][p]`; `Decomposed(r, p)` → the `query` of the
+      searches decomposed query `p` ran; a rewrite of a decomposed query → their
+      `rewrites[r][…]`. A fan-out of a statement runs one search per decomposed query,
+      so `result.searches[p]`; of a coalesce, one per statement that ran (2026-12-21).
     - **One level of nesting, by construction:** `fan_out` can't wrap a decomposed
-      statement, so `original` is `AsAsked | Decomposed`, never a chain.
+      statement, so `original` is `AsAsked | Decomposed`, never a chain. A coalesce
+      inside it adds no level: its searches carry the decomposed query's label.
     - **Inside the engine:** each run gets its query's label beside its text, where it
       writes `AsAsked()` today: a plain search passes `AsAsked()`, the fan-out's
       internal entry `Decomposed(name, position)` per decomposed query. The label is
@@ -1121,44 +1123,81 @@ union(
     rewriter of `max_queries` 1 is allowed: one decomposed query, a grouped result of
     one.
   - **Each rewriter runs once per query it reads:** the decomposer once, on the query as
-    asked; each rewriter the wrapped statement names once per decomposed query. Their
-    calls go in one `run_all`, not one per decomposed query, so a search waits for the
-    decomposed queries' rewrites once: the prepared decomposed statement runs the
-    wrapped one's rewrites for every decomposed query together, then its stages per
-    decomposed query (an internal entry of `PreparedStatement`, taking the rewrites
-    already run).
-  - **Two waits on LLMs, one deadline** (decided 2026-12-07, built 2026-12-08): the
-    decomposition must finish before the rewrites reading the decomposed queries can
-    start. Both waits share `rewrite_timeout_seconds`, the second getting what the
-    first left, so a search waits no longer with decomposition than without. Each
-    `execute` makes one `Deadline` (`engine/call_pools.py`: a moment on
-    `time.monotonic()`, not a duration, so waits can share it, and a wall-clock change
-    can't move it) and passes it to every `run_all`; a `run_all` given a deadline
-    already passed starts nothing. The deadline cuts waits, never stages ("Failing closed, degrading gracefully"):
-
-    | When the deadline passes | What happens |
-    |---|---|
-    | during the decomposition | the decomposer fails as `"late"`: one decomposed query, the query as asked; the rewrites after it get no time and fail as `"late"` too |
-    | during the decomposed queries' rewrites | each decomposed query keeps the rewrites that came back, the rest in its own `failed_rewrites`; every decomposed query's statement runs |
-    | before the second wait starts | its calls aren't started, each failing as `"late"`: a late call keeps a pool slot until it ends, refusing other searches' rewrites for nothing |
-
-    Not started and started too late share `"late"`: both point at the same fix, a
-    faster model or a longer deadline. With a branch on the query as asked inside, a
-    late rewrite costs that branch only.
+    asked; each rewriter the wrapped statement names once per decomposed query.
+  - **Each decomposed query waits for its own rewrites** (decided and built 2026-12-21,
+    replacing "Two waits on LLMs, one deadline" of 2026-12-07). The decomposer waits up
+    to `rewrite_timeout_seconds`; then each decomposed query, in order, runs the
+    wrapped statement through the entry every run uses (`_run`), which waits for that
+    query's rewrites up to the timeout again. Why: the fan-out no longer runs the
+    wrapped statement's rewrites itself, so it needn't know how what it wraps runs,
+    and can wrap a coalesce (below).
+    - What it costs: the wait is no longer bounded by one timeout. At worst a search
+      waits the decomposer's timeout plus one per decomposed query whose statement has
+      rewriters. Nothing pays it today: the server's statements have no rewrites.
+      Running the decomposed queries at once would bound it to two again, without the
+      fan-out knowing what it wraps; a trace showing the wait is when to build it.
+    - Replaced: both waits shared one `Deadline` (`engine/call_pools.py`, a moment on
+      `time.monotonic()` that waits can share), the second getting what the first
+      left, and the fan-out ran every decomposed query's rewrites in one `run_all`
+      before their stages. A late decomposition now leaves the query as asked a wait
+      of its own, where it used to leave its rewrites none.
   - Left out of a first version: removing passages found by several decomposed queries
     (a passage answering two belongs to both); running the decomposed queries'
     statements in parallel, or batching their reranks into one call (the engine's
     concern, invisible in the API; one phase per kind of call, as rewrites already are,
     when a trace shows it's needed).
 
-  - **The rewrite threads can fill up:** the second wait sends up to the decomposer's
-    `max_queries` times the wrapped statement's rewriters to one `run_all` (4 × 2 = 8, the
-    default `max_concurrent_rewrites`), so one search can refuse the rewrites of every
-    search beside it. The `max_concurrent_rewrites` docstring counts the fan-out, and the
-    `"refused"` codes on each result show a pool too small. Rejected: a
-    `PreparedStatement.max_rewrite_calls` for the wiring to check at startup, a count
-    growing with each technique as `max_candidates` did ("Statements and prepared
-    statements").
+  - **The rewrite threads:** since 2026-12-21 each decomposed query's rewrites run in a
+    `run_all` of their own, one decomposed query after another, so a fan-out holds no
+    more rewrite threads than its wrapped statement does. Until then they went in one
+    `run_all` (4 × 2 = 8, the default `max_concurrent_rewrites`), and one search could
+    refuse the rewrites of every search beside it; running the decomposed queries at
+    once would bring that back. Rejected: a `PreparedStatement.max_rewrite_calls` for
+    the wiring to check at startup, a count growing with each technique as
+    `max_candidates` did ("Statements and prepared statements").
+
+  - **A fan-out wraps a coalesce** (decided and built 2026-12-21, the plan's "Nesting
+    in `fan_out`"). `fan_out(statement: Statement | CoalescedStatement, …)`: each
+    decomposed query runs the coalesce, so each falls back on its own. The server's
+    first caller: "Điều 9 quy định gì, và ai phê duyệt ngoại lệ?" split in two reads
+    Điều 9 whole for the first part and searches by meaning for the second, where one
+    coalesce over the whole question stopped at Điều 9.
+
+    ```python
+    statement = fan_out(coalesce(named, ranked), query_decomposed_by="subquestions")
+    for search in engine.prepare(statement).execute(question, where=access).searches:
+        search.query        # the decomposed query it ran for
+        search.statement    # named or ranked: which of the coalesce's statements ran
+    ```
+
+    - **The fan-out goes outside.** `coalesce(fan_out(named), fan_out(ranked))` would
+      fall back for every decomposed query at once: one naming an article would keep
+      the others from their ranked search. `coalesce` still refuses a fan-out.
+    - **`searches` are grouped by decomposed query,** in the decomposer's order: one
+      each under a statement, one per statement that ran under a coalesce (an empty
+      lookup, then the ranked search). So `Decomposed.position` no longer indexes
+      `searches`; `search.query` says which decomposed query a search ran for, and
+      every search, an empty one included, ran under its label.
+    - **What the prepared kinds share: two private methods, no base and no protocol.**
+      `PreparedStatement` and `PreparedCoalescedStatement` each have
+      `_check_inputs(query, *, where) -> str` (a coalesce checks against every
+      statement) and `_run(query, *, where, query_label) -> ExecutionResult`, with the
+      same signatures; each public `execute` is the two in turn, labelled
+      `AS_ASKED`. The fan-out holds `PreparedStatement | PreparedCoalescedStatement`
+      and calls them, and mypy checks a call on a union against every member. Why:
+      before, the fan-out reached into `PreparedStatement` (its engine, its
+      rewriters, an entry taking rewrites already run), so each kind it wrapped would
+      have needed a branch of its own, and each new composite rules in every wrapper.
+      Why no protocol: the union states the closed set of kinds a fan-out wraps, as
+      `DecomposedStatement.statement` does, and `_create` reads `.statement`, which a
+      protocol of the two methods lacks; a protocol pays for itself once a wrapper
+      holds anything runnable. Why no shared base: "States are siblings over a private
+      base" holds here too, a subclass would be accepted where its base is expected.
+    - Rejected: running a coalesce statement by statement across every decomposed
+      query (the first statement for all, then the next for those that found
+      nothing), which bounds the waits by the number of statements but makes the
+      fan-out know how a coalesce runs; letting the app loop over the parts, which
+      needs the decomposer, and the server holds only prepared statements.
 
 ### What isn't a rewrite
 
@@ -2289,7 +2328,8 @@ the LLM's answer itself.
   `max_concurrent_rewrites` (8 by default), never taking one from the app, and
   keeps `rewrite_timeout_seconds` (120 by default) to start one `Deadline` per
   search, which every `run_all` of that search is given (2026-12-08: the pool
-  holds no duration, so a fan-out's two waits share one deadline). Why: the pool must never be shared with calls a
+  holds no duration, so waits can share one deadline, as a fan-out's did until
+  2026-12-21). Why: the pool must never be shared with calls a
   search can't do without (the bulkhead below), and only the engine can keep that
   promise if it owns the pool. Every rewriter a statement names, of either kind,
   runs in one `run_all`, so one deadline covers them all (their names share one

@@ -503,7 +503,8 @@ finds nothing and `ranked` runs.
   then fit every index's schema.
 - **It takes two or more plain statements,** no two the same. A `fan_out` or another
   `coalesce` inside it is refused: `coalesce(a, coalesce(b, c))` would find what
-  `coalesce(a, b, c)` finds.
+  `coalesce(a, b, c)` finds. A coalesce can go inside a `fan_out` instead, to fall back
+  for each part of a question on its own ([Split the question](#split-the-question)).
 - **Each statement keeps its own limit.** A lookup's `take()` returns every match; a
   ranked search's `take(limit=3)` its best 3.
 
@@ -622,6 +623,40 @@ for part in result.searches:
 - **If the split fails,** the search runs once on the original question, and
   `result.failed_decompositions` says why, with the same codes as a failed rewrite:
   `{"split": "late"}`. Log it: otherwise it looks like a question that didn't need splitting.
+- **Each part waits for its own rewrites,** after the split's wait, so a statement with
+  rewrites can wait up to `rewrite_timeout_seconds` once for the split and once per part.
+
+**Fall back for each part.** Wrap a `coalesce` to give each part its own fallback: a part
+naming a step looks it up, the others get a ranked search. With `by_step` and `ranked`
+from [Fall back to another search](#fall-back-to-another-search):
+
+```python
+split_steps = LlmQueryRewriter(
+    llm=FakeLlm(['{"queries": ["what is step 2", "how long should the dough rest"]}']),
+    system_prompt='Split this into separate questions. Reply as {"queries": ["…"]}.',
+    max_output_tokens=300,
+    max_queries=4,
+)
+with Engine(
+    validity=AlwaysValid(),
+    indexes={"recipes": lookup_index},
+    query_rewriters={"split": split_steps},
+) as engine:
+    each_part = fan_out(coalesce(by_step, ranked), query_decomposed_by="split")
+    result = engine.prepare(each_part).execute(
+        "what is step 2, and how long should the dough rest", where=Everything()
+    )
+for found in result.searches:
+    print(found.query, found.statement == by_step, len(found.passages))
+# what is step 2 True 1
+# how long should the dough rest True 0
+# how long should the dough rest False 3
+```
+
+A part runs one search when its first statement finds something, and more when it falls
+back, so `result.searches` holds each part's searches together, in the split's order.
+`search.query` says which part a search ran for. `coalesce(fan_out(…), …)` is refused: it
+would fall back for every part at once.
 
 ## Keep answers safe
 

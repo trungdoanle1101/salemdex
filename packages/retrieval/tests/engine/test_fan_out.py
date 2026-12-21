@@ -1,13 +1,14 @@
 """Fan-out: `fan_out` runs a statement once for each query a rewriter decomposes the
 query into, labels each run's trail with its decomposed query, and falls back to the
-query as asked when the decomposition fails."""
+query as asked when the decomposition fails. A fanned-out coalesce falls back for each
+decomposed query on its own."""
 
-import threading
+import time
 from collections.abc import Iterator, Sequence
 
 import pytest
 
-from salemdex_retrieval.engine.engine import PreparedDecomposedStatement
+from salemdex_retrieval.engine.engine import Engine, PreparedDecomposedStatement
 from salemdex_retrieval.engine.results import (
     AsAsked,
     Decomposed,
@@ -18,19 +19,33 @@ from salemdex_retrieval.engine.results import (
     Rewritten,
     SearchResult,
 )
-from salemdex_retrieval.engine.stages import Retrieve, Rrf, Take
+from salemdex_retrieval.engine.stages import Retrieve, Rrf, Take, scan
 from salemdex_retrieval.engine.statements import (
     DecomposedStatement,
     Statement,
+    coalesce,
     fan_out,
+    search,
     union,
 )
+from salemdex_retrieval.engine.validity import AlwaysValid
 from salemdex_retrieval.errors import (
     RewriteError,
     SchemaMismatchError,
     StatementError,
 )
+from salemdex_retrieval.filters import Everything
+from salemdex_retrieval.index import InMemoryIndex
 from tests.engine.test_engine import DENSE, PUBLIC, Other, SpyEmbedder
+from tests.engine.test_lookup import (
+    EMBEDDER,
+    LEAVE,
+    LEAVE_MORE,
+    LOOKUP,
+    Rules,
+    stored_index,
+)
+from tests.engine.test_lookup import Other as NoGroup
 from tests.engine.test_rewrites import (
     ASKED_BRANCH,
     HYDE_BRANCH,
@@ -42,8 +57,6 @@ from tests.engine.test_rewrites import (
 )
 from tests.engine.test_rewrites_at_once import (
     DEADLINE_SECONDS,
-    WAIT_SECONDS,
-    BarrierRewriter,
     HangingRewriter,
 )
 
@@ -73,6 +86,19 @@ class EchoRewriter:
 
     def rewrite(self, query: str) -> Sequence[str]:
         return [f"{query} (hyde)"]
+
+
+class SlowRewriter:
+    """A rewriter giving one text after `seconds`, as a slow model would."""
+
+    max_queries = 5
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def rewrite(self, query: str) -> Sequence[str]:
+        time.sleep(self.seconds)
+        return [HYDE_TEXT]
 
 
 def found_labels(result: SearchResult) -> set[QueryLabel]:
@@ -124,7 +150,9 @@ def test_a_fan_out_needs_a_decomposers_name(name: str) -> None:
 
 
 def test_a_fan_out_needs_a_complete_statement() -> None:
-    with pytest.raises(TypeError, match="Statement, got Candidates"):
+    with pytest.raises(
+        TypeError, match="a Statement or a CoalescedStatement, got Candidates"
+    ):
         fan_out(ASKED_BRANCH, query_decomposed_by="subquestions")  # type: ignore[arg-type]
 
 
@@ -322,21 +350,19 @@ def test_a_decomposed_querys_failed_rewrite_stays_on_its_own_result() -> None:
         assert search_result.failed_rewrites == {"hyde": "error"}
 
 
-def test_every_decomposed_querys_rewrites_run_at_once() -> None:
-    # Run one after another, the first rewrite would wait alone until the barrier
-    # breaks
-    barrier = threading.Barrier(2, timeout=WAIT_SECONDS)
+def test_each_decomposed_query_waits_for_its_own_rewrites_the_whole_timeout() -> None:
+    # Together the two rewrites take longer than the timeout, each alone doesn't: a
+    # wait shared by the decomposed queries would leave the second one late
     engine = rewriting_engine(
-        query_rewriters={
-            "subquestions": decomposer(),
-            "hyde": BarrierRewriter(barrier, [HYDE_TEXT]),
-        }
+        query_rewriters={"subquestions": decomposer(), "hyde": SlowRewriter(0.3)},
+        rewrite_timeout_seconds=0.5,
     )
     statement = fan_out(HYDE_BRANCH.take(), query_decomposed_by="subquestions")
 
     result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     for search_result in result.searches:
+        assert search_result.failed_rewrites == {}
         assert search_result.rewrites == {"hyde": (HYDE_TEXT,)}
 
 
@@ -429,7 +455,7 @@ def test_a_decomposition_past_the_deadline_fails_as_late(
     assert queries(result) == [QUERY]
 
 
-def test_a_late_decomposition_leaves_no_time_for_the_rewrites_after_it(
+def test_a_late_decompositions_fallback_still_waits_for_its_own_rewrites(
     hanging: HangingRewriter,
 ) -> None:
     hyde = ScriptedRewriter()
@@ -442,12 +468,13 @@ def test_a_late_decomposition_leaves_no_time_for_the_rewrites_after_it(
 
     result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
-    # The two waits share one deadline: the decomposition used all of it
+    # The decomposition used its whole wait; the query as asked gets a wait of its own
     assert result.failed_decompositions == {"subquestions": "late"}
-    assert hyde.queries == []
+    assert hyde.queries == [QUERY]
     [only] = result.searches
-    assert only.failed_rewrites == {"hyde": "late"}
-    assert found_labels(only) == {AsAsked()}
+    assert only.failed_rewrites == {}
+    assert only.rewrites == {"hyde": (HYDE_TEXT,)}
+    assert AsAsked() in found_labels(only)
 
 
 def test_a_decomposition_finding_every_slot_taken_is_refused(
@@ -542,3 +569,124 @@ def test_a_decomposed_label_needs_a_position_of_at_least_0() -> None:
 
 def test_a_rewrite_reads_the_query_as_asked_unless_told_otherwise() -> None:
     assert Rewritten(rewriter="hyde", position=0).original == AsAsked()
+
+
+# Fanning out a coalesce: each decomposed query looks up the article it names, or
+# else searches by meaning
+
+NAMING = "what does article 12 of book staff say"
+NAMING_NOTHING = "who approves late payment"
+LOOKED_UP = search("chunks").retrieve(LOOKUP).take()
+BY_MEANING = search("chunks").retrieve(scan("dense", depth=10)).take(limit=1)
+LOOKED_UP_OR_BY_MEANING = coalesce(LOOKED_UP, BY_MEANING)
+
+
+def coalescing_engine(splitter: ScriptedRewriter) -> Engine:
+    """Return an engine over the stored rules, with `splitter` as "subquestions"."""
+    return Engine(
+        validity=AlwaysValid(),
+        indexes={"chunks": stored_index()},
+        rerankers={},
+        query_rewriters={"subquestions": splitter},
+    )
+
+
+def fanned_out_coalesce() -> DecomposedStatement:
+    return fan_out(LOOKED_UP_OR_BY_MEANING, query_decomposed_by="subquestions")
+
+
+def test_fan_out_wraps_a_coalesce() -> None:
+    assert fanned_out_coalesce() == DecomposedStatement(
+        statement=LOOKED_UP_OR_BY_MEANING, query_decomposed_by="subquestions"
+    )
+
+
+def test_a_fanned_out_coalesce_is_written_as_the_calls_that_build_it() -> None:
+    assert str(fanned_out_coalesce()) == (
+        f"fan_out({LOOKED_UP_OR_BY_MEANING}, query_decomposed_by='subquestions')"
+    )
+
+
+def test_a_fanned_out_coalesce_is_prepared_holding_the_coalesce() -> None:
+    prepared = coalescing_engine(decomposer()).prepare(fanned_out_coalesce())
+
+    assert isinstance(prepared, PreparedDecomposedStatement)
+    assert prepared.statement == fanned_out_coalesce()
+
+
+def test_a_fanned_out_coalesces_fallback_is_checked_when_prepared() -> None:
+    unregistered = search("archive").retrieve(DENSE).take()
+    statement = fan_out(
+        coalesce(LOOKED_UP, unregistered), query_decomposed_by="subquestions"
+    )
+
+    with pytest.raises(StatementError, match="'archive' was not registered"):
+        coalescing_engine(decomposer()).prepare(statement)
+
+
+def test_each_decomposed_query_falls_back_on_its_own() -> None:
+    engine = coalescing_engine(decomposer((NAMING, NAMING_NOTHING)))
+
+    result = engine.prepare(fanned_out_coalesce()).execute(QUERY, where=Everything())
+
+    # The first names an article, so its lookup is all that runs; the second names
+    # none, so it falls back to a search by meaning
+    assert [(search.query, search.statement) for search in result.searches] == [
+        (NAMING, LOOKED_UP),
+        (NAMING_NOTHING, LOOKED_UP),
+        (NAMING_NOTHING, BY_MEANING),
+    ]
+    named, nothing_named, by_meaning = result.searches
+    assert {passage.chunk.id for passage in named.passages} == {
+        LEAVE.id,
+        LEAVE_MORE.id,
+    }
+    assert nothing_named.passages == ()
+    assert len(by_meaning.passages) == 1
+
+
+def test_every_search_a_decomposed_query_runs_is_labelled_with_its_place() -> None:
+    engine = coalescing_engine(decomposer((NAMING_NOTHING, NAMING)))
+
+    result = engine.prepare(fanned_out_coalesce()).execute(QUERY, where=Everything())
+
+    by_meaning, named = [search for search in result.searches if search.passages]
+    assert found_labels(by_meaning) == {Decomposed(rewriter="subquestions", position=0)}
+    assert found_labels(named) == {Decomposed(rewriter="subquestions", position=1)}
+
+
+def test_a_failed_decomposition_runs_the_coalesce_on_the_query_as_asked() -> None:
+    engine = coalescing_engine(ScriptedRewriter(error=RewriteError("no reply")))
+
+    result = engine.prepare(fanned_out_coalesce()).execute(NAMING, where=Everything())
+
+    assert result.failed_decompositions == {"subquestions": "error"}
+    [only] = result.searches
+    assert only.statement == LOOKED_UP
+    assert found_labels(only) == {AsAsked()}
+
+
+def test_a_fanned_out_coalesces_inputs_are_checked_against_every_statement_first() -> (
+    None
+):
+    # The lookup would find something; the fallback's index can't read the filter
+    splitter = decomposer((NAMING,))
+    engine = Engine(
+        validity=AlwaysValid(),
+        indexes={
+            "chunks": stored_index(),
+            "other": InMemoryIndex(schema=NoGroup, embedders={NoGroup.dense: EMBEDDER}),
+        },
+        rerankers={},
+        query_rewriters={"subquestions": splitter},
+    )
+    statement = fan_out(
+        coalesce(LOOKED_UP, search("other").retrieve(DENSE).take()),
+        query_decomposed_by="subquestions",
+    )
+    prepared = engine.prepare(statement)
+
+    with pytest.raises(SchemaMismatchError):
+        prepared.execute(QUERY, where=Rules.group.eq("public"))
+
+    assert splitter.queries == []

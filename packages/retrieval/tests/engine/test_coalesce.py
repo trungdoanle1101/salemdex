@@ -101,8 +101,9 @@ def test_a_coalesce_needs_complete_statements_naming_the_one_that_isnt() -> None
         coalesce(NAMED, unfinished)  # type: ignore[arg-type]
 
 
-def test_a_fan_out_cant_be_coalesced_yet() -> None:
-    # Nesting waits until a caller needs it
+def test_a_fan_out_cant_be_coalesced() -> None:
+    # A fan-out wraps a coalesce, not the other way: coalescing fan-outs would fall
+    # back for every decomposed query at once
     fanned_out = fan_out(RANKED, query_decomposed_by="subquestions")
 
     with pytest.raises(TypeError, match="got DecomposedStatement"):

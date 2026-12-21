@@ -80,10 +80,27 @@ Decided:
 
 To settle, in this order:
 
-- [ ] **Nesting in `fan_out`:**
-  - it accepts only a plain `Statement` today;
-  - every part's rewrites must still run at once, under one deadline;
-  - `searches[position]` would no longer be part `position`, as `Decomposed` says it is.
+- [x] **Nesting in `fan_out`** (built 2026-12-21): `fan_out(coalesce(named, ranked), …)`,
+  so each part of a split question looks up the article it names, or else searches by
+  meaning. Why now: one coalesce over the whole question stops at the article, and the
+  rest of the question goes unanswered (backend design, section 11, "Known risk").
+  - `searches` are grouped by part, one or more per part; `search.query` says which part,
+    `search.statement` which option. `Decomposed.position` no longer indexes `searches`.
+  - Each part waits for its own rewrites, after the decomposer's wait: the fan-out runs
+    whatever it wraps through `_check_inputs` and `_run`, which every prepared kind has,
+    without knowing how it runs. The cost, a wait no longer bounded by one timeout, is
+    paid by nobody yet (decisions, "Each decomposed query waits for its own rewrites").
+  - `coalesce(fan_out(…), …)` stays refused: it would fall back for every part at once.
+- [ ] **Splitting questions in the server:**
+  - a decomposer: a Vietnamese prompt over `LlmQueryRewriter`, registered with the
+    engine; answers wrap `named_article_or_ranked` in `fan_out`;
+  - `SearchService` builds passages search by search (`search.statement` says named or
+    ranked), giving each article once when two parts name it;
+  - `AnswerService` quotes only when one named search alone found passages;
+  - measured against the cheaper fix, always ranking alongside the named read, not only
+    against today: a question naming an article and asking more fails today because
+    `coalesce` stops, not because it has two parts. Splitting earns its place on
+    questions whose parts need different searches (comparisons, two topics).
 
 Then `route`, which picks one statement from the question before any search runs. Once these
 work, revisit the finders in [Composing an answer](#composing-an-answer): `first_of` and
