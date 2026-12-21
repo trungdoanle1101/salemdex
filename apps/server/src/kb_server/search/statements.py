@@ -8,10 +8,11 @@ run the statements the API runs, not copies of them.
 from dataclasses import dataclass
 
 from kb_server.domain.chunks import KbChunks
-from salemdex_retrieval import Rrf, Window, coalesce, scan, search, union
+from salemdex_retrieval import Rrf, Window, coalesce, fan_out, scan, search, union
 from salemdex_retrieval.engine import (
     CoalescedStatement,
-    PreparedCoalescedStatement,
+    DecomposedStatement,
+    PreparedDecomposedStatement,
     PreparedStatement,
     Statement,
 )
@@ -23,6 +24,7 @@ CHUNKS = "chunks"
 DENSE = KbChunks.dense.name
 CROSS_ENCODER = "cross_encoder"
 OUTLINE_REFERENCE = "outline_reference"
+SPLIT_QUESTION = "split_question"
 
 # The most chunks the articles a question names are read with, from every document
 # together: far above any one article (50 chunks are over 20,000 words). The lookup
@@ -41,13 +43,14 @@ class SearchStatements:
     Attributes:
         ranked: Finds the passages that best answer a question, for search
             (`meaning_and_reference`, limited to `KB_SEARCH_MAX_LIMIT`).
-        named_article_or_ranked: Reads the articles a question names, or else finds
-            the passages that best answer it, for answers
-            (`named_article_or_ranked`).
+        named_article_or_ranked_per_part: Splits a question into parts, and for each
+            reads the articles it names, or else finds the passages that best answer
+            it, for answers (`named_article_or_ranked_per_part`). None while answering
+            is off: the model that splits is the one that writes answers.
     """
 
     ranked: PreparedStatement
-    named_article_or_ranked: PreparedCoalescedStatement
+    named_article_or_ranked_per_part: PreparedDecomposedStatement | None
 
 
 def meaning_and_reference(*, depth: int, limit: int) -> Statement:
@@ -137,4 +140,28 @@ def named_article_or_ranked(*, depth: int, limit: int) -> CoalescedStatement:
     return coalesce(
         named_articles(depth=NAMED_ARTICLE_DEPTH),
         meaning_and_reference(depth=depth, limit=limit),
+    )
+
+
+def named_article_or_ranked_per_part(*, depth: int, limit: int) -> DecomposedStatement:
+    """Return `named_article_or_ranked` run for each part a question is split into.
+
+    So each part falls back on its own: "Điều 9 quy định gì, và ai phê duyệt ngoại
+    lệ?" reads Điều 9 for the first part and searches by meaning for the second, where
+    one read of the whole question stops at Điều 9. A question asking one thing is one
+    part, and a split that fails reads the question whole.
+
+    Args:
+        depth: How many candidates each branch of the ranked search finds
+            (`KB_RERANK_DEPTH`).
+        limit: The most passages each part's ranked search returns
+            (`KB_ANSWER_PASSAGES`).
+
+    Returns:
+        The statement, to be prepared on an engine registering what
+        `named_article_or_ranked` needs, and the rewriter `SPLIT_QUESTION`.
+    """
+    return fan_out(
+        named_article_or_ranked(depth=depth, limit=limit),
+        query_decomposed_by=SPLIT_QUESTION,
     )

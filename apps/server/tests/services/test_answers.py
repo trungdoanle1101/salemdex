@@ -29,6 +29,7 @@ from salemdex_retrieval.index import InMemoryIndex
 from salemdex_retrieval.llms import LlmResponse
 from tests.support import (
     QUESTION,
+    SplitInto,
     answer_with_fake_model,
     answering_chunk,
     search_service_on,
@@ -318,6 +319,33 @@ def test_an_article_several_documents_hold_is_written_from_each_not_quoted(
     assert "Quy chế B\nKhoản b: thuật ngữ" in prompt
     assert OTHER_ARTICLE_TEXT not in prompt
     assert "route whole_article from named articles" in caplog.text
+
+
+def test_a_question_naming_an_article_and_asking_more_is_written_from_both(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Quoted, the article would leave the second part unanswered
+    _put_article_2_and_another(search_index, publish(hr_docs, group_ids=(hr.id,)), hr)
+    search_service = search_service_on(
+        search_index, services=services, split=SplitInto("Liệt kê Điều 2", QUESTION)
+    )
+    service, llm = answer_with_fake_model(search_service, replies=["… [1][2]"])
+
+    with caplog.at_level(logging.INFO, logger="kb_server.services.answers"):
+        answer = service.answer(reader, f"Liệt kê Điều 2, và cho biết {QUESTION}")
+
+    [call] = llm.calls
+    prompt = call.messages[0].text
+    assert "Khoản a: định nghĩa\n\nKhoản b: thuật ngữ" in prompt
+    assert QUESTION in prompt
+    assert answer.text == "… [1][2]"
+    assert "route whole_article from ranked search, or both" in caplog.text
 
 
 def test_an_answer_lists_only_the_passages_it_cites_renumbered_as_it_first_cites_them(

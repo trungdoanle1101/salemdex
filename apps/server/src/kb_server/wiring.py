@@ -18,13 +18,15 @@ from kb_server.indexing.handlers import (
 )
 from kb_server.indexing.worker import Worker
 from kb_server.search.references import find_outline_reference
+from kb_server.search.splitting import question_splitter
 from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
     OUTLINE_REFERENCE,
+    SPLIT_QUESTION,
     SearchStatements,
     meaning_and_reference,
-    named_article_or_ranked,
+    named_article_or_ranked_per_part,
 )
 from kb_server.search.validity import ServedVersionsOnly
 from kb_server.services.answers import AnswerService
@@ -278,13 +280,15 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
 
 @contextmanager
 def open_search_tools(
-    services: Services,
+    services: Services, *, llm: Llm | None
 ) -> Generator[SearchStatements, None, None]:
     """Yield the API's prepared statements, closing the Qdrant client however it stops.
 
     Built in this order: the embedder, the index of `KbChunks`, the reranker, then the
     engine registering them with the validity check, which prepares the statements.
     The dense scan returns `KB_RERANK_DEPTH` candidates, all of which the reranker reads.
+    With `llm`, the engine also registers the rewriter splitting a question for
+    answers, and waits for it up to `KB_CHAT_TIMEOUT_SECONDS`.
 
     A statement the engine refuses raises `StatementError`, not `ToolSetupError`: the
     statement is code, not configuration, so that's a bug, shown with its traceback.
@@ -292,11 +296,14 @@ def open_search_tools(
     Args:
         services: What every process builds; its settings and session factory (for
             the validity check) are used.
+        llm: The model writing answers, from `open_chat_llm`, which also splits
+            questions; None while answering is off.
 
     Yields:
         The prepared statements: the ranked search (dense retrieval and the lookup,
-        then reranking), and the one answers read with: the named articles (the
-        lookup alone), or else the ranked search, limited to `KB_ANSWER_PASSAGES`.
+        then reranking), and, with `llm`, the one answers read with: for each part of
+        the question, the named articles (the lookup alone), or else the ranked
+        search, limited to `KB_ANSWER_PASSAGES`.
 
     Raises:
         ToolSetupError: A setting is missing or wrong, a model can't be loaded, or
@@ -318,6 +325,16 @@ def open_search_tools(
                 CHUNKS: chunk_index,
             },
             rerankers={CROSS_ENCODER: _build_reranker(settings)},
+            query_rewriters=(
+                {}
+                if llm is None
+                else {
+                    SPLIT_QUESTION: question_splitter(
+                        llm, max_output_tokens=settings.chat_max_output_tokens
+                    )
+                }
+            ),
+            rewrite_timeout_seconds=settings.chat_timeout_seconds,
         )
         with engine:
             yield SearchStatements(
@@ -326,9 +343,14 @@ def open_search_tools(
                         depth=settings.rerank_depth, limit=settings.search_max_limit
                     )
                 ),
-                named_article_or_ranked=engine.prepare(
-                    named_article_or_ranked(
-                        depth=settings.rerank_depth, limit=settings.answer_passages
+                named_article_or_ranked_per_part=(
+                    None
+                    if llm is None
+                    else engine.prepare(
+                        named_article_or_ranked_per_part(
+                            depth=settings.rerank_depth,
+                            limit=settings.answer_passages,
+                        )
                     )
                 ),
             )

@@ -36,14 +36,14 @@ class Passage:
 
 @dataclass(frozen=True, kw_only=True)
 class AnswerPassages:
-    """The passages an answer is written from, and which read found them.
+    """The passages an answer is written from, and which reads found them.
 
     Attributes:
-        passages: The chunks of the articles the question names, in no useful order;
-            or else the passages that best answer it, best first. Empty when nothing
-            the asker may read was found.
-        are_named_articles: Whether they're the articles the question names, read
-            whole and unranked; false for ranked passages.
+        passages: The articles the question's parts name, one passage each, then the
+            ranked passages of the parts naming none, each part's best first. Empty
+            when nothing the asker may read was found.
+        are_named_articles: Whether they're only articles the question names, read
+            whole and unranked; false when any part was answered by ranked passages.
     """
 
     passages: tuple[Passage, ...]

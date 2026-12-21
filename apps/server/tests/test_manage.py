@@ -6,6 +6,7 @@ worker's runs before any model loads or database query.
 """
 
 import logging
+import logging.config
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -47,7 +48,7 @@ def served(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int, bool]]:
     monkeypatch.setattr(
         manage,
         "serve",
-        lambda host, port, reload=False: calls.append((host, port, reload)),
+        lambda host, port, reload=False, **_: calls.append((host, port, reload)),
     )
     return calls
 
@@ -92,3 +93,26 @@ def test_the_worker_refuses_to_start_before_loading_any_model(
     assert str(raised.value.code).startswith(
         "Can't start: can't write to the file store: "
     )
+
+
+def test_serve_writes_the_apps_lines_at_the_configured_level(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = logging.getLogger()
+    kept = (root.handlers[:], root.level)
+    try:
+        logging.config.dictConfig(manage.uvicorn_log_config("INFO"))
+        logging.getLogger("kb_server.services.search").info("answer read 2 parts")
+    finally:
+        root.handlers[:], root.level = kept[0], kept[1]
+
+    assert (
+        "INFO kb_server.services.search: answer read 2 parts" in capsys.readouterr().err
+    )
+
+
+def test_serve_keeps_uvicorns_own_loggers_from_writing_twice() -> None:
+    loggers = manage.uvicorn_log_config("DEBUG")["loggers"]
+
+    assert loggers["uvicorn"]["propagate"] is False
+    assert loggers["uvicorn.access"]["propagate"] is False

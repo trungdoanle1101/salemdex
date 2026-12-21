@@ -1,5 +1,6 @@
+import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from logging import getLogger
 
@@ -9,13 +10,17 @@ from kb_server.domain.chunks import Guarded, KbChunks
 from kb_server.domain.credentials import Principal
 from kb_server.domain.errors import InvalidRequest
 from kb_server.domain.search import AnswerPassages, DocumentSearched, Passage
-from kb_server.search.statements import NAMED_ARTICLE_DEPTH, SearchStatements
+from kb_server.search.statements import (
+    NAMED_ARTICLE_DEPTH,
+    SearchStatements,
+    named_articles,
+)
 from kb_server.services.access import read_access
 from kb_server.storage.repositories.documents import DocumentRepository
 from kb_server.storage.repositories.users import UserRepository
 from salemdex_retrieval import Chunk, Everything, or_
 from salemdex_retrieval.engine import Passage as FoundPassage
-from salemdex_retrieval.engine import Stretch
+from salemdex_retrieval.engine import SearchResult, StageTiming, Stretch
 from salemdex_retrieval.filters import Filter
 
 logger = getLogger(__name__)
@@ -45,11 +50,13 @@ class SearchService:
             search_statements: The statements searches run, given the question and
                 the asker's access filter; they check validity at every gate. The
                 ranked one returns `max_limit` passages; the one for answers, the
-                ranked passages an answer is written from.
+                ranked passages an answer is written from, for each part.
         """
         self._max_limit = max_limit
         self._session_factory = session_factory
         self._search_statements = search_statements
+        # Statements compare by value: a search equal to it is a named-article read
+        self._named_read = named_articles(depth=NAMED_ARTICLE_DEPTH)
 
     def search(
         self, principal: Principal, question: str, *, limit: int | None = None
@@ -86,45 +93,103 @@ class SearchService:
     ) -> AnswerPassages:
         """Return what an answer to `question` is written from.
 
-        The articles `question` names, when it names any `principal` may read: every
+        The question is split into the parts it asks, and each part is read on its
+        own: the articles it names, when it names any `principal` may read, every
         chunk of each, from every document they may read ("Điều 2" names the Điều 2
         of each), unranked, so the reranker, which barely reads a number, can't drop
-        the article asked for. Otherwise, the passages that best answer it. A read of
-        `NAMED_ARTICLE_DEPTH` chunks may hold part of an article; it's kept, and
-        logged. Each article of each document comes as one passage, its chunks
-        joined in reading order, so an answer cites the article once.
+        the article asked for; otherwise, the passages that best answer it. Each
+        article of each document comes once, as one passage, its chunks joined in
+        reading order, however many parts name it, so an answer cites it once; a
+        ranked passage it holds isn't repeated. A read of `NAMED_ARTICLE_DEPTH`
+        chunks may hold part of an article; it's kept, and logged. A split that fails
+        reads the question whole, and is logged.
 
         Args:
             principal: Who asks; they see only documents they may read.
-            question: The question as asked, read for article numbers ("Điều 15").
+            question: The question as asked, split by the answering model, and read
+                for article numbers ("Điều 15").
 
         Returns:
-            The passages, and whether they're the named articles: one per article
-            per document, in no useful order (one per run of chunks, should a chunk
-            in the middle be missing); ranked ones best first, at most
-            `KB_ANSWER_PASSAGES` of them.
+            The passages: one per article per document (one per run of chunks,
+            should a chunk in the middle be missing), then each part's ranked ones
+            best first, at most `KB_ANSWER_PASSAGES` per part. Whether they're
+            named articles only, so the answer may quote them.
+
+        Raises:
+            RuntimeError: Answering is off, so no statement for answers was prepared.
         """
+        read = self._search_statements.named_article_or_ranked_per_part
+        if read is None:
+            raise RuntimeError("answers are off: no model splits the question")
         access_filter = self._read_access_filter(principal)
-        look_up = self._search_statements.named_article_or_ranked
-        result = look_up.execute(question, where=access_filter)
-        answered = result.searches[-1]
-        # The named read comes first; the ranked search runs only when it finds nothing
-        are_named_articles = answered.statement == look_up.statement.statements[0]
-        if are_named_articles and len(answered.passages) >= NAMED_ARTICLE_DEPTH:
-            # Counts only: never seen, so this says whether it ever happens
+        # Questions are safe to log (decided 2026-12-21); document text never is
+        logger.info("answering the question %r", question)
+        started = time.monotonic()
+        result = read.execute(question, where=access_filter)
+        seconds = time.monotonic() - started
+        if result.failed_decompositions:
+            # Codes only, never the question
             logger.warning(
-                "a named-article read reached its depth of %d chunks; an article "
-                "may be cut short",
-                NAMED_ARTICLE_DEPTH,
+                "splitting the question failed (%s); it was read whole",
+                ", ".join(sorted(result.failed_decompositions.values())),
             )
-        passages = (
-            self._to_article_passages(answered.stretches)
-            if are_named_articles
-            else self._to_passages(answered.passages)
+
+        named = [
+            found
+            for found in result.searches
+            if found.passages and found.statement == self._named_read
+        ]
+        ranked = [
+            found
+            for found in result.searches
+            if found.passages and found.statement != self._named_read
+        ]
+        for found in named:
+            if len(found.passages) >= NAMED_ARTICLE_DEPTH:
+                # Counts only: never seen, so this says whether it ever happens
+                logger.warning(
+                    "a named-article read reached its depth of %d chunks; an article "
+                    "may be cut short",
+                    NAMED_ARTICLE_DEPTH,
+                )
+        self._log_parts(result.searches)
+        stretches = _distinct_stretches(found.stretches for found in named)
+        chunk_ids_read = {chunk.id for stretch in stretches for chunk in stretch.chunks}
+        ranked_passages = _distinct_passages(
+            (found.passages for found in ranked), leaving_out=chunk_ids_read
+        )
+        logger.info(
+            "answer read %d parts in %.1f s: %d named, %d ranked",
+            len({found.query for found in result.searches}),
+            seconds,
+            len(named),
+            len(ranked),
         )
         return AnswerPassages(
-            passages=tuple(passages), are_named_articles=are_named_articles
+            passages=(
+                *self._to_article_passages(stretches),
+                *self._to_passages(ranked_passages),
+            ),
+            are_named_articles=bool(named) and not ranked,
         )
+
+    def _log_parts(self, searches: Sequence[SearchResult]) -> None:
+        """Log, for each part in order, each read it ran: which, what it found, its stages' times."""
+        queries = list(dict.fromkeys(found.query for found in searches))
+        for found in searches:
+            number = queries.index(found.query) + 1
+            # Stages hold settings and names only, never a passage's text
+            logger.info(
+                "part %d/%d %r, %s: %d passages; %s",
+                number,
+                len(queries),
+                found.query,
+                "named articles"
+                if found.statement == self._named_read
+                else "ranked search",
+                len(found.passages),
+                ", ".join(_stage_time(timing) for timing in found.stage_timings),
+            )
 
     def _read_access_filter(self, principal: Principal) -> Filter:
         """Return the filter of what `principal` may see, read in a short transaction."""
@@ -170,6 +235,39 @@ class SearchService:
         """Return the titles of the served documents among these, in a short transaction."""
         with self._session_factory.begin() as session:
             return DocumentRepository(session).served_titles(document_ids)
+
+
+def _stage_time(timing: StageTiming) -> str:
+    """Return a stage's name, and its branch inside a union, with its time."""
+    branch = "".join(f"[{position}]" for position in timing.branch)
+    return f"{type(timing.stage).__name__.lower()}{branch} {timing.seconds:.2f} s"
+
+
+def _distinct_stretches(each_read: Iterable[Sequence[Stretch]]) -> list[Stretch]:
+    """Return the stretches of every read in order, each run of chunks once."""
+    seen: set[tuple[uuid.UUID, ...]] = set()
+    distinct: list[Stretch] = []
+    for stretches in each_read:
+        for stretch in stretches:
+            chunk_ids = tuple(chunk.id for chunk in stretch.chunks)
+            if chunk_ids not in seen:
+                seen.add(chunk_ids)
+                distinct.append(stretch)
+    return distinct
+
+
+def _distinct_passages(
+    each_read: Iterable[Sequence[FoundPassage]], *, leaving_out: AbstractSet[uuid.UUID]
+) -> list[FoundPassage]:
+    """Return the passages of every read in order, each chunk once, none left out."""
+    seen = set(leaving_out)
+    distinct: list[FoundPassage] = []
+    for passages in each_read:
+        for passage in passages:
+            if passage.chunk.id not in seen:
+                seen.add(passage.chunk.id)
+                distinct.append(passage)
+    return distinct
 
 
 def _document_id(passage: FoundPassage) -> uuid.UUID:

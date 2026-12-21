@@ -47,7 +47,7 @@ apps/server/
     api/                    routers + request/response schemas; HTTP only
     services/               use cases and permission checks; no HTTP, no SQL
     search/                 the search statements (meaning_and_reference, named_articles,
-                            named_article_or_ranked, and the names they use), the article lookup (find_outline_reference) and
+                            named_article_or_ranked(_per_part), and the names they use; splitting.py, the question splitter), the article lookup (find_outline_reference) and
                             the validity adapter (ServedVersionsOnly), plugged into
                             salemdex_retrieval; prepared once at startup (built)
     domain/                 frozen dataclasses and errors: User, Principal, Document, StoredFile, …;
@@ -69,7 +69,7 @@ apps/server/
 - Only the wiring builds the retrieval `Engine`: `open_search_tools` registers the index
   (whose `dense` scan comes from its vector, `KbChunks.dense`) and the reranker under
   the names in `search/statements.py`, and prepares the statements at startup
-  (`SearchStatements`: `ranked` for search, `named_article_or_ranked` for answers); the API logs each, written as its
+  (`SearchStatements`: `ranked` for search, `named_article_or_ranked_per_part` for answers, None while answering is off); the API logs each, written as its
   steps (`union(search('chunks').retrieve(scan('dense', depth=…)).rerank(…), …)…`), so
   the log says how it searches. Services receive the prepared statements, never the engine or an index. Why: a
   service can then run only those checked statements, with the filter it passes (least
@@ -599,7 +599,11 @@ worker   3. one transaction: read every version's file id, delete the document r
 
 Python `logging`, to stderr; Docker Compose or systemd collect it. Configured once at startup
 (`KB_LOG_LEVEL`). Log lines carry ids, versions, profile names and codes only: never document
-text, tokens or emails.
+text, tokens or emails. Questions are safe to log (decided 2026-12-21): each question
+answered, the parts it was split into, and each part's reads with their stage times, so the
+flow can be followed. The passages they find are document text, and never logged. `serve`
+gives uvicorn a logging config with a root handler at `KB_LOG_LEVEL` (`uvicorn_log_config`):
+uvicorn sets up only its own loggers, so without it the app's lines below WARNING were lost.
 
 ---
 
@@ -664,9 +668,19 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
 ```
 
 - `AnswerService.answer(principal, question)`, with the asker's filter throughout, reads
-  once, with `named_article_or_ranked`: `coalesce(named_articles, ranked)`, which runs
-  the ranked search only when the named read finds nothing. The search that ran last
-  says which answered.
+  once, with `named_article_or_ranked_per_part`: `fan_out(coalesce(named_articles,
+  ranked), query_decomposed_by="split_question")`. The answering model first splits the
+  question into the parts it asks (at most 3, `search/splitting.py`; a question asking
+  one thing is one part, a split that fails reads it whole and logs the code), then each
+  part runs the coalesce: its ranked search only when its named read finds nothing.
+  Each search's `statement` says which answered it. Why split (2026-12-21): read whole,
+  "liệt kê Điều 9 và cho biết …" stopped at Điều 9 and its second half went
+  unanswered. Each article comes once however many parts name it, and a ranked passage
+  inside one isn't repeated. The cost: one more model call before every search, waited
+  for up to `KB_CHAT_TIMEOUT_SECONDS` with `KB_CHAT_MAX_OUTPUT_TOKENS`, and up to 3 ×
+  `KB_ANSWER_PASSAGES` ranked passages in the prompt. Not yet measured against always
+  ranking alongside the named read (retrieval plan, "Splitting questions in the
+  server").
   1. **A question naming an article ("Điều 9") the asker may read** is answered from the
      whole article, read by the lookup alone (`named_articles`). A window partitioned by
      `reading_unit` joins each article's chunks into one stretch, in reading order, and
@@ -691,9 +705,10 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
        the wording and the sampling, and a full listing ran past the output limit.
        Quoted, it reads the same however it's asked, can't be misquoted, and is never
        cut off. The phrases are matched, not classified by a model: a wording they miss
-       is written by the model as before. Known risk: a question holding a phrase but
-       asking more ("liệt kê Điều 9 và cho biết …") is quoted, and its second half goes
-       unanswered (retrieval plan, "Showing a source behind its citation").
+       is written by the model as before. Quoted only when every part was answered by
+       named articles: a question holding a phrase but asking more ("liệt kê Điều 9 và
+       cho biết …") is split, and written from the article and the ranked passages,
+       when the model splits it (until 2026-12-21, its second half went unanswered).
      - Otherwise a local model writes the answer from the whole article.
   2. **Any other question:** search (`KB_ANSWER_PASSAGES` passages, the limit of the
      ranked statement answers read with), then a local model

@@ -24,9 +24,11 @@ from kb_server.storage.repositories.groups import GroupRepository
 from kb_server.wiring import Services
 from salemdex_retrieval import Chunk
 from salemdex_retrieval.engine import AlwaysValid
+from salemdex_retrieval.errors import RewriteError
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from tests.support import (
     QUESTION,
+    SplitInto,
     answering_chunk,
     prepare_search_statements,
     search_service_on,
@@ -650,6 +652,203 @@ def test_a_named_article_of_a_document_deleted_since_the_last_gate_is_dropped(
     found = search_service.find_answer_passages(admin, "Điều 2")
 
     assert [passage.document.id for passage in found.passages] == [kept.id]
+
+
+# reading each part of a split question
+
+ASKED = "Liệt kê Điều 2, và cho biết nghỉ phép năm"
+
+
+def test_each_part_of_a_split_question_is_read_on_its_own(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    # One read of the whole question would stop at Điều 2: split, the part naming no
+    # article is searched by meaning too
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=1),
+            _article_chunk(document, group=hr, article=2, position=2),
+        ]
+    )
+    split = SplitInto("Liệt kê Điều 2", QUESTION)
+    search_service = search_service_on(search_index, services=services, split=split)
+
+    found = search_service.find_answer_passages(hr_reader, ASKED)
+
+    assert split.questions == [ASKED]
+    assert not found.are_named_articles
+    # The article once, then the ranked passage it doesn't already hold
+    article, ranked = found.passages
+    assert (article.position, article.text) == (
+        1,
+        "Khoản 1 của Điều 2.\n\nKhoản 2 của Điều 2.",
+    )
+    assert ranked.position == 0
+
+
+def test_an_article_two_parts_name_is_given_once(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put([_article_chunk(document, group=hr, article=2, position=1)])
+    search_service = search_service_on(
+        search_index,
+        services=services,
+        split=SplitInto("Điều 2 quy định gì?", "Điều 2 áp dụng cho ai?"),
+    )
+
+    found = search_service.find_answer_passages(hr_reader, ASKED)
+
+    assert found.are_named_articles
+    assert [passage.position for passage in found.passages] == [1]
+
+
+def test_parts_naming_different_articles_are_answered_by_named_articles_only(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=1),
+            _article_chunk(document, group=hr, article=3, position=2),
+        ]
+    )
+    search_service = search_service_on(
+        search_index, services=services, split=SplitInto("Điều 2", "Điều 3")
+    )
+
+    found = search_service.find_answer_passages(hr_reader, "Điều 2 và Điều 3")
+
+    assert found.are_named_articles
+    assert sorted(passage.position for passage in found.passages) == [1, 2]
+
+
+def test_a_split_that_fails_reads_the_question_whole_and_logs_why(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put([_article_chunk(document, group=hr, article=2, position=1)])
+    search_service = search_service_on(
+        search_index, services=services, split=FailingSplit()
+    )
+
+    with caplog.at_level(logging.WARNING, logger="kb_server.services.search"):
+        found = search_service.find_answer_passages(hr_reader, ASKED)
+
+    # Read whole, the question names Điều 2, so the named read answers it
+    assert found.are_named_articles
+    assert "splitting the question failed (error); it was read whole" in caplog.text
+
+
+def test_each_answer_read_logs_its_count_of_parts_and_reads(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put([_article_chunk(document, group=hr, article=2, position=1)])
+    search_service = search_service_on(
+        search_index, services=services, split=SplitInto("Liệt kê Điều 2", QUESTION)
+    )
+
+    with caplog.at_level(logging.INFO, logger="kb_server.services.search"):
+        search_service.find_answer_passages(hr_reader, ASKED)
+
+    # Two parts; the second's named read found nothing, so only its ranked read counts
+    assert "answer read 2 parts in " in caplog.text
+    assert ": 1 named, 1 ranked" in caplog.text
+
+
+def test_each_part_logs_its_reads_and_their_stage_times(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put([_article_chunk(document, group=hr, article=2, position=1)])
+    search_service = search_service_on(
+        search_index, services=services, split=SplitInto("Liệt kê Điều 2", QUESTION)
+    )
+
+    with caplog.at_level(logging.INFO, logger="kb_server.services.search"):
+        search_service.find_answer_passages(hr_reader, ASKED)
+
+    parts = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("part ")
+    ]
+    # The second part's named read found nothing, so its ranked search ran too
+    assert [line.split(";")[0] for line in parts] == [
+        "part 1/2 'Liệt kê Điều 2', named articles: 1 passages",
+        f"part 2/2 {QUESTION!r}, named articles: 0 passages",
+        f"part 2/2 {QUESTION!r}, ranked search: 2 passages",
+    ]
+    assert "retrieve " in parts[0]
+    assert "rerank[0] " in parts[2]
+    assert "rerank[1] " in parts[2]
+    # The parts are logged, never the passages they found
+    assert "Khoản" not in caplog.text
+
+
+def test_the_question_answered_is_logged(
+    services: Services,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Questions are safe to log; the passages' text never is
+    publish(hr_docs, group_ids=(hr.id,))
+    search_service = search_service_on(
+        search_index, services=services, split=SplitInto("Liệt kê Điều 2", QUESTION)
+    )
+
+    with caplog.at_level(logging.INFO, logger="kb_server.services.search"):
+        search_service.find_answer_passages(hr_reader, ASKED)
+
+    assert f"answering the question {ASKED!r}" in caplog.text
+
+
+class FailingSplit:
+    """A question splitter whose model gives no usable reply."""
+
+    max_queries = 3
+
+    def rewrite(self, query: str) -> list[str]:
+        raise RewriteError("no reply")
 
 
 def _article_chunk(

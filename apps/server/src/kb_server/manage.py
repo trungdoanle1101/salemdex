@@ -1,4 +1,5 @@
 import argparse
+import copy
 import getpass
 import logging
 import signal
@@ -6,8 +7,10 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from types import FrameType
+from typing import Any
 
 import uvicorn
+import uvicorn.config
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 from sqlalchemy.exc import OperationalError
@@ -27,6 +30,9 @@ from kb_server.wiring import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Every process writes its lines the same way: when, how bad, which module, what
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -67,7 +73,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                     exit_unless_store_writable(services)
                 finally:
                     close_services(services)
-                serve(args.host, args.port, args.reload)
+                serve(
+                    args.host,
+                    args.port,
+                    args.reload,
+                    log_level=services.settings.log_level,
+                )
             case "worker":
                 services = load_services()
                 run_worker(services)
@@ -108,17 +119,39 @@ def create_admin(
     print(f"Created admin {user.email}.")
 
 
-def serve(host: str, port: int, reload: bool = False) -> None:
-    """Run the api with uvicorn."""
-    uvicorn.run("kb_server.app:app", host=host, port=port, reload=reload)
+def serve(host: str, port: int, reload: bool = False, *, log_level: str) -> None:
+    """Run the api with uvicorn, logging the app's lines at `log_level` too."""
+    uvicorn.run(
+        "kb_server.app:app",
+        host=host,
+        port=port,
+        reload=reload,
+        log_config=uvicorn_log_config(log_level),
+    )
+
+
+def uvicorn_log_config(log_level: str) -> dict[str, Any]:
+    """Return uvicorn's logging config, with the root logger writing at `log_level`.
+
+    Uvicorn configures only its own loggers, so without a root handler the app's lines
+    below WARNING went nowhere. Given to uvicorn rather than set up here, so the
+    process `--reload` starts is configured too. Written as the worker writes them.
+    """
+    config: dict[str, Any] = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    config["formatters"]["app"] = {"format": LOG_FORMAT}
+    config["handlers"]["app"] = {
+        "class": "logging.StreamHandler",
+        "formatter": "app",
+        "stream": "ext://sys.stderr",
+    }
+    # Uvicorn's own loggers don't propagate, so nothing is written twice
+    config["root"] = {"handlers": ["app"], "level": log_level}
+    return config
 
 
 def run_worker(services: Services) -> None:
     """Run jobs until SIGTERM or SIGINT. Requeues stuck jobs first."""
-    logging.basicConfig(
-        level=services.settings.log_level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    logging.basicConfig(level=services.settings.log_level, format=LOG_FORMAT)
     try:
         exit_unless_store_writable(services)
         with open_job_tools(services) as job_tools:

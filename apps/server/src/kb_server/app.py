@@ -56,9 +56,10 @@ def create_app(
             return
         built = build_services(Settings())
         try:
+            # The model first: it also splits questions, so the engine registers it
             with (
-                _open_search_tools_or_log(built) as search_statements,
                 _open_chat_llm_or_log(built) as llm,
+                _open_search_tools_or_log(built, llm=llm) as search_statements,
             ):
                 built_search = build_search_service(
                     built, search_statements=search_statements
@@ -95,7 +96,7 @@ def create_app(
 
 @contextmanager
 def _open_search_tools_or_log(
-    services: Services,
+    services: Services, *, llm: Llm | None
 ) -> Generator[SearchStatements, None, None]:
     """Yield `open_search_tools`, logging the statements it prepared, or in one line why
     they can't be built.
@@ -104,11 +105,13 @@ def _open_search_tools_or_log(
         ToolSetupError: The search tools can't be built; uvicorn then stops.
     """
     try:
-        with open_search_tools(services) as statements:
+        with open_search_tools(services, llm=llm) as statements:
             # Each written as its steps: names, depths and field names only, never
             # document text, so the log says exactly how this server searches
             logger.info("search runs %s", statements.ranked.statement)
-            logger.info("answers read %s", statements.named_article_or_ranked.statement)
+            answer_read = statements.named_article_or_ranked_per_part
+            if answer_read is not None:
+                logger.info("answers read %s", answer_read.statement)
             yield statements
     except ToolSetupError as error:
         # Uvicorn prints the traceback after this; the line says what to fix

@@ -92,12 +92,15 @@ To settle, in this order:
     paid by nobody yet (decisions, "Each decomposed query waits for its own rewrites").
   - `coalesce(fan_out(…), …)` stays refused: it would fall back for every part at once.
 - [ ] **Splitting questions in the server:**
-  - a decomposer: a Vietnamese prompt over `LlmQueryRewriter`, registered with the
-    engine; answers wrap `named_article_or_ranked` in `fan_out`;
-  - `SearchService` builds passages search by search (`search.statement` says named or
-    ranked), giving each article once when two parts name it;
-  - `AnswerService` quotes only when one named search alone found passages;
-  - measured against the cheaper fix, always ranking alongside the named read, not only
+  - [x] built 2026-12-21, untried on the real model: the answering model splits (a
+    Vietnamese prompt over `LlmQueryRewriter`, `search/splitting.py`, at most 3 parts),
+    answers read `fan_out(named_article_or_ranked)`, `SearchService` builds passages
+    search by search, each article once, and `AnswerService` quotes only when every
+    part was answered by named articles;
+  - [ ] tried by hand on the local model: whether it leaves single questions whole,
+    whether a part keeps an article number only when it asks about it, and how long the
+    split takes (`answer read N parts in S s` in the log);
+  - [ ] measured against the cheaper fix, always ranking alongside the named read, not only
     against today: a question naming an article and asking more fails today because
     `coalesce` stops, not because it has two parts. Splitting earns its place on
     questions whose parts need different searches (comparisons, two topics).

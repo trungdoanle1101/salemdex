@@ -2,6 +2,7 @@
 
 import hashlib
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import BinaryIO
 
@@ -16,9 +17,10 @@ from kb_server.search.statements import (
     CHUNKS,
     CROSS_ENCODER,
     OUTLINE_REFERENCE,
+    SPLIT_QUESTION,
     SearchStatements,
     meaning_and_reference,
-    named_article_or_ranked,
+    named_article_or_ranked_per_part,
 )
 from kb_server.search.validity import ServedVersionsOnly
 from kb_server.services.answers import AnswerService
@@ -33,6 +35,7 @@ from salemdex_retrieval.engine import Validity
 from salemdex_retrieval.index import Index, InMemoryIndex
 from salemdex_retrieval.llms.fake import FakeLlm, ScriptedReply
 from salemdex_retrieval.rerankers.fake import FakeReranker
+from salemdex_retrieval.rewriters import QueryRewriter
 
 PASSWORD = "correct horse battery"
 MAX_UPLOAD_MB = 1  # small, so the size limit is cheap to test
@@ -54,33 +57,60 @@ def search_index() -> InMemoryIndex:
     )
 
 
+class SplitInto:
+    """A question splitter giving fixed parts, or the question whole when given none,
+    and recording each question it reads."""
+
+    max_queries = 3
+
+    def __init__(self, *parts: str) -> None:
+        self.parts = parts
+        self.questions: list[str] = []
+
+    def rewrite(self, query: str) -> Sequence[str]:
+        self.questions.append(query)
+        return self.parts or (query,)
+
+
 def prepare_search_statements(
-    index: Index, *, max_limit: int, validity: Validity, answer_passages: int = 5
+    index: Index,
+    *,
+    max_limit: int,
+    validity: Validity,
+    answer_passages: int = 5,
+    split: QueryRewriter | None = None,
 ) -> SearchStatements:
     """Return the API's statements prepared on `index`, with the fake models.
 
     The ranked one returns `max_limit` passages, as `KB_SEARCH_MAX_LIMIT` sets it, and
-    the one for answers ranks `answer_passages`, as `KB_ANSWER_PASSAGES` does.
+    the one for answers ranks `answer_passages` per part, as `KB_ANSWER_PASSAGES`
+    does. `split` splits questions for answers; left out, each is read whole.
     """
     engine = Engine(
         validity=validity,
         indexes={CHUNKS: index},
         rerankers={CROSS_ENCODER: FakeReranker()},
+        query_rewriters={SPLIT_QUESTION: split if split is not None else SplitInto()},
     )
     return SearchStatements(
         ranked=engine.prepare(meaning_and_reference(depth=10, limit=max_limit)),
-        named_article_or_ranked=engine.prepare(
-            named_article_or_ranked(depth=10, limit=answer_passages)
+        named_article_or_ranked_per_part=engine.prepare(
+            named_article_or_ranked_per_part(depth=10, limit=answer_passages)
         ),
     )
 
 
 def search_service_on(
-    index: Index, *, services: Services, answer_passages: int = 5
+    index: Index,
+    *,
+    services: Services,
+    answer_passages: int = 5,
+    split: QueryRewriter | None = None,
 ) -> SearchService:
     """Return the API's search service on `index`, with the fake models.
 
-    Answers not from a named article are written from `answer_passages` passages.
+    Answers not from a named article are written from `answer_passages` passages per
+    part; `split` splits questions, each read whole when it's left out.
     """
     return build_search_service(
         services,
@@ -89,6 +119,7 @@ def search_service_on(
             max_limit=services.settings.search_max_limit,
             validity=ServedVersionsOnly(services.session_factory),
             answer_passages=answer_passages,
+            split=split,
         ),
     )
 

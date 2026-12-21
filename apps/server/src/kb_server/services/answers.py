@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 import unicodedata
 import uuid
 from collections.abc import Sequence
@@ -99,13 +100,15 @@ class AnswerService:
     def answer(self, principal: Principal, question: str) -> Answer:
         """Return an answer to `question` from the passages `principal` may read.
 
-        A question naming an article the asker may read is answered from the whole
-        article, and nothing is ranked: the reranker barely reads a number, so it
-        could drop the very article asked for. When it asks for the article's whole
-        content, not a summary or one point in it, and one document holds the
-        article, the article is quoted, with no model call: it then reads the same
-        however the question is worded, can't be misquoted, and is never cut off at
-        the output limit. An article several documents hold is written by the model
+        The question is split into the parts it asks, each read on its own. A part
+        naming an article the asker may read is answered from the whole article, and
+        nothing is ranked: the reranker barely reads a number, so it could drop the
+        very article asked for. When the question asks for an article's whole
+        content, not a summary or one point in it, every part was answered by named
+        articles, and one document holds them, they're quoted, with no model call:
+        the article then reads the same however the question is worded, can't be
+        misquoted, and is never cut off at the output limit. A question naming an
+        article and asking something more is written from both. An article several documents hold is written by the model
         from each, every passage's source line naming its document, since nothing
         yet tells which document is meant. Any other question is answered from the
         best `KB_ANSWER_PASSAGES` passages search finds.
@@ -125,6 +128,7 @@ class AnswerService:
             InvalidRequest: The search refuses the request.
             AnswerUnavailable: The model gave no usable reply.
         """
+        started = time.monotonic()
         route = choose_route(question)
         found = self._search.find_answer_passages(principal, question)
         passages = _in_reading_order(found.passages)
@@ -143,11 +147,12 @@ class AnswerService:
                 assert_never(route)
 
         logger.info(
-            "answered on route %s from %s: %d passages, %d cited",
+            "answered on route %s from %s: %d passages, %d cited, in %.1f s",
             route,
-            "named articles" if found.are_named_articles else "ranked search",
+            "named articles" if found.are_named_articles else "ranked search, or both",
             len(passages),
             len(answer.passages),
+            time.monotonic() - started,
         )
         return answer
 
