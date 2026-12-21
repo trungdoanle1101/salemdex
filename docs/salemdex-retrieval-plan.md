@@ -150,32 +150,38 @@ in the app.
 
 ### Reading a whole section
 
-**Problem:** a window reads a fixed number of neighbours, but a named article is wanted
-whole. The server works around it: the named-article read takes every match up to its
-depth (`NAMED_ARTICLE_DEPTH`), and the answer sorts passages back into reading order.
+**Problem:** the named-article read takes every chunk of an article, up to its depth, but
+in chunk-id order, with nothing marking where one document's article ends and another's
+begins; the answer sorts passages back into reading order and checks for one document.
+
+**The data, built 2026-12-21:** `KbChunks.reading_unit`, the unit a reader gets whole:
+`"dieu:9"` inside an article, else `"chunk:<position>"` (collection `kb_chunks_v3`).
+
+**Next, with what's built:** the named read takes a window partitioned by it, so its
+stretches come one per article per document, in reading order:
 
 ```python
 named_articles = (
     search(CHUNKS)
-    .retrieve(scan(OUTLINE_REFERENCE, depth=10))      # any chunk of the article will do
+    .retrieve(scan(OUTLINE_REFERENCE, depth=NAMED_ARTICLE_DEPTH))
     .take(window=Window(
-        partition_by=(KbChunks.document_id, KbChunks.document_version, KbChunks.section),
+        partition_by=(KbChunks.document_id, KbChunks.document_version, KbChunks.reading_unit),
         order_by=KbChunks.position,
-        chunks_each_side="all",                       # new: the whole partition
+        chunks_each_side=1,          # every chunk of the article is already read
     ))
 )
-
-for stretch in result.stretches:                       # one whole article each, in reading order
-    ...
 ```
 
-- **To remember:** one value, `"all"`.
-- **The app supplies:** a field naming each chunk's section. Which outline level fills it is
-  the app's choice, and needs a new collection.
-- **What it removes:** the depth refusal and the sorting on this path. The lookup needs one
-  match per article, not every match.
-- **Risk:** a section can be long (an article of about 2,900 words), so it wants a word
-  budget (gap 4).
+- **What it removes:** `_in_reading_order` on this path; "one document?" reads the
+  stretches. To settle: how `SearchService` hands stretches on, beside its `Passage`s.
+- **The depth stays.** The lookup cuts by chunk id, not per article: at depth 10, a
+  question naming Điều 15 (12 chunks) and Điều 16 may read only Điều 15, and a window
+  can't expand what wasn't found. A smaller depth with a whole-unit window doesn't work.
+
+**Later: `chunks_each_side="all"`, for ranked hits.** A ranked hit in khoản 3 of Điều 9
+would bring all of Điều 9: something a lookup can't do. A quality change, so it waits
+for [Measure what we have](#2-measure-what-we-have), and needs a word budget (gap 4): an
+article can run to about 2,900 words.
 
 ### Keeping the question's exact terms
 

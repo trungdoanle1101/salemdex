@@ -5,7 +5,7 @@ from kb_server.search.statements import CHUNKS, CROSS_ENCODER, meaning_and_refer
 from salemdex_retrieval import Chunk, Engine, Everything
 from salemdex_retrieval.engine import AlwaysValid
 from salemdex_retrieval.rerankers.fake import FakeReranker
-from tests.support import search_index
+from tests.support import reading_unit_of, search_index
 
 
 def chunk(text: str, *, position: int, outline_numbers: tuple[str, ...]) -> Chunk:
@@ -20,6 +20,9 @@ def chunk(text: str, *, position: int, outline_numbers: tuple[str, ...]) -> Chun
             KbChunks.position.value(position),
             KbChunks.headings.value([]),
             KbChunks.outline_numbers.value(outline_numbers),
+            KbChunks.reading_unit.value(
+                reading_unit_of(outline_numbers, position=position)
+            ),
         ],
     )
 

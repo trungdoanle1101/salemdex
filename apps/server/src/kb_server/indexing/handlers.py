@@ -14,7 +14,7 @@ from document_processor.chunking.tokenizer import WordTokenizer
 from document_processor.logical.profile import Profile
 from document_processor.logical.profiles import PROFILES
 from document_processor.preparation.preparer import PreparedDocument, Preparer
-from kb_server.domain.chunks import KbChunks
+from kb_server.domain.chunks import ARTICLE_LEVEL, KbChunks
 from kb_server.domain.documents import Document, DocumentVersion
 from kb_server.domain.files import DOCX, TEXT, StoredFile
 from kb_server.domain.jobs import IndexingJob
@@ -408,7 +408,8 @@ def _to_index_chunk(chunk: DocChunk, *, position: int, job: ClaimedJob) -> Index
     Its id is `uuid5(document_id, "<version>:<position>")`: writing the same version
     again overwrites it, and a new version's chunks never overwrite the old one's
     while both are in the index. Group ids are sorted, so a repeat writes the same
-    payload.
+    payload. Its reading unit is the article it's in, or else its own position
+    (`_reading_unit`).
     """
     return IndexChunk(
         id=uuid.uuid5(job.document.id, f"{job.version.version}:{position}"),
@@ -426,5 +427,26 @@ def _to_index_chunk(chunk: DocChunk, *, position: int, job: ClaimedJob) -> Index
                 for step in chunk.path
                 if step.number is not None
             ),
+            KbChunks.reading_unit.value(_reading_unit(chunk, position=position)),
         ],
     )
+
+
+def _reading_unit(chunk: DocChunk, *, position: int) -> str:
+    """Return the unit `chunk` is read whole in: its article, or else itself.
+
+    Inside an article, its level and number (`"dieu:9"`): article numbers run through
+    the whole document, so the number alone names one. Outside any article (a
+    preamble, a Chương's introduction, an appendix, every chunk of a `plain`
+    document), its own position (`"chunk:7"`), unique in its version, so no two such
+    chunks are read as one unit. An article without a number falls back to the
+    position too: two of them would otherwise share a unit.
+    """
+    for step in chunk.path:
+        if step.level == ARTICLE_LEVEL:
+            return (
+                f"{ARTICLE_LEVEL}:{step.number}"
+                if step.number is not None
+                else f"chunk:{position}"
+            )
+    return f"chunk:{position}"

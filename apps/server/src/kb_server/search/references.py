@@ -9,11 +9,8 @@ dense scan carries the questions that name none.
 import re
 import unicodedata
 
-from kb_server.domain.chunks import KbChunks
+from kb_server.domain.chunks import ARTICLE_LEVEL, KbChunks
 from salemdex_retrieval.filters import Filter
-
-# The `vn_regulation` level an article is; outline_numbers holds "<level>:<number>"
-ARTICLE_LEVEL = "dieu"
 
 # "Điều" followed by digits: "điều kiện" has no number after it, so it never matches
 _ARTICLE = re.compile(r"(?<!\w)điều\s*([0-9]+)(?![0-9])", re.IGNORECASE)

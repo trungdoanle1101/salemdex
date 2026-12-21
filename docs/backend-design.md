@@ -245,8 +245,19 @@ class Guarded(Schema):  # every searchable schema inherits it
 class KbChunks(Guarded):
     position = One(int)
     headings = Many(str)  # where the passage sits, for citing it; empty for `plain`
+    outline_numbers = Many(str, indexed=True)  # "dieu:9", …: what the article lookup reads
+    reading_unit = One(str)  # "dieu:9", or "chunk:<position>" outside any article
     dense = Dense(size=1024, distance="cosine")
 ```
+
+- **`reading_unit` is the unit a reader gets whole:** the article a chunk is in, or else
+  the chunk alone (a preamble, a Chương's introduction, every chunk of a `plain`
+  document), never more than the structure preparation found. An article without a
+  number is read alone too. A window partitioned by it reads an article in order. Why
+  not "section": a document has sections at several levels, and which level is read
+  whole is the profile's choice (`ARTICLE_LEVEL`, in `domain/chunks.py`). Added with the
+  collection `kb_chunks_v3`: chunks without it can't be read, so every document is
+  indexed again.
 
 - **A field goes in `Guarded` when a guarantee slot reads it from every source:** the access
   filter (`access_group_ids`, `collection_id`) and validity (`document_id`,

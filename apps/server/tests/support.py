@@ -196,7 +196,10 @@ def answering_chunk(
     position: int = 0,
     text: str = f"Người lao động có 12 ngày {QUESTION}.",
 ) -> Chunk:
-    """A chunk of `document` at `version`, by default the first, holding QUESTION's words."""
+    """A chunk of `document` at `version`, by default the first, holding QUESTION's words.
+
+    Its reading unit is its article, as the index job gives it, or else its own.
+    """
     return Chunk(
         id=uuid.uuid5(document.id, f"{version}:{position}"),
         text=text,
@@ -209,5 +212,14 @@ def answering_chunk(
             KbChunks.position.value(position),
             KbChunks.headings.value(headings),
             KbChunks.outline_numbers.value(outline_numbers),
+            KbChunks.reading_unit.value(
+                reading_unit_of(outline_numbers, position=position)
+            ),
         ],
     )
+
+
+def reading_unit_of(outline_numbers: tuple[str, ...], *, position: int) -> str:
+    """Return the reading unit the index job gives a chunk with these outline numbers."""
+    articles = [number for number in outline_numbers if number.startswith("dieu:")]
+    return articles[0] if articles else f"chunk:{position}"

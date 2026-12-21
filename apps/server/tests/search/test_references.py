@@ -3,8 +3,8 @@ import unicodedata
 import pytest
 
 from document_processor.logical.profiles.vn_regulation import VN_REGULATION
-from kb_server.domain.chunks import KbChunks
-from kb_server.search.references import ARTICLE_LEVEL, find_outline_reference
+from kb_server.domain.chunks import ARTICLE_LEVEL, KbChunks
+from kb_server.search.references import find_outline_reference
 
 
 def articles(*numbers: str) -> object:

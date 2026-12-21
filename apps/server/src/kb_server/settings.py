@@ -82,7 +82,7 @@ class Settings(BaseSettings):
 
     # worker, index
     qdrant_url: str = "http://localhost:6333"
-    qdrant_collection: str = "kb_chunks_v2"
+    qdrant_collection: str = "kb_chunks_v3"
     qdrant_api_key: SecretStr | None = None
 
     # worker, the job loop

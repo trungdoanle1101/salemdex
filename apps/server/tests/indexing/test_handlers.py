@@ -24,7 +24,7 @@ import pytest
 from document_processor.chunking import Chunk, OutlineChunker, WordTokenizer
 from document_processor.core.models import LogicalDocument
 from document_processor.logical.profiles import PROFILES
-from kb_server.domain.chunks import KbChunks
+from kb_server.domain.chunks import ARTICLE_LEVEL, KbChunks
 from kb_server.domain.documents import Document, DocumentStatus, DocumentVersion
 from kb_server.domain.files import DOCX, TEXT, StoredFile
 from kb_server.domain.jobs import IndexingJob
@@ -33,6 +33,7 @@ from kb_server.indexing.handlers import (
     IndexTools,
     PermanentJobError,
     ProfileChooser,
+    _reading_unit,
     remove_other_versions,
     run_delete_job,
     run_index_job,
@@ -62,6 +63,23 @@ QUY ĐỊNH CHUNG
 Dữ liệu lưu trữ dài hạn được lưu trên Tape.
 Nơi nhận:
 - Như trên
+"""
+
+# A preamble, a Chương's introduction, an article long enough for three chunks (at
+# make_chooser's 50 words) and a short one
+LONG_ARTICLE_REGULATION = """QUY ĐỊNH QUẢN LÝ DỮ LIỆU
+Chương I
+QUY ĐỊNH CHUNG
+Chương này nêu các nguyên tắc chung về quản lý dữ liệu khách hàng.
+Điều 1. Phạm vi điều chỉnh
+1. Quy định này áp dụng cho dữ liệu khách hàng tại ngân hàng, gồm dữ liệu giao dịch, \
+dữ liệu định danh và dữ liệu liên hệ của khách hàng cá nhân.
+2. Dữ liệu vùng Staging được lưu trữ tối đa 07 ngày, sau đó được chuyển sang vùng lưu \
+trữ dài hạn hoặc xoá theo quy trình của bộ phận vận hành.
+3. Dữ liệu sao lưu được kiểm tra hằng tuần, và mọi sai lệch được báo cho bộ phận an \
+ninh thông tin trong ngày làm việc kế tiếp.
+Điều 2. Thời hạn lưu trữ
+Dữ liệu lưu trữ dài hạn được lưu trên Tape.
 """
 
 PLAIN_TEXT = """Ghi chú cuộc họp về kế hoạch sao lưu.
@@ -811,6 +829,92 @@ def test_each_chunk_carries_its_position_and_headings(
         chunk.headings for chunk in prepared
     ]
     assert any(chunk[KbChunks.headings] for chunk in chunks)
+
+
+def test_each_chunk_is_read_in_its_article_or_else_alone(
+    store: FileStore,
+    chooser: ProfileChooser,
+    tools: IndexTools,
+    index: InMemoryIndex,
+) -> None:
+    job = stage_prepared(store, text_bytes(LONG_ARTICLE_REGULATION), chooser=chooser)
+
+    run_index_job(job, tools=tools, store=store)
+
+    # The preamble and the Chương's introduction sit in no article: each alone
+    assert [chunk[KbChunks.reading_unit] for chunk in indexed(index, job)] == [
+        "chunk:0",
+        "chunk:1",
+        "dieu:1",
+        "dieu:1",
+        "dieu:1",
+        "dieu:2",
+    ]
+
+
+def test_every_chunk_of_a_document_without_structure_is_read_alone(
+    store: FileStore,
+    chooser: ProfileChooser,
+    tools: IndexTools,
+    index: InMemoryIndex,
+) -> None:
+    job = stage_prepared(store, text_bytes(PLAIN_TEXT * 3), chooser=chooser)
+
+    run_index_job(job, tools=tools, store=store)
+
+    units = [chunk[KbChunks.reading_unit] for chunk in indexed(index, job)]
+    assert len(units) > 1
+    assert units == [f"chunk:{position}" for position in range(len(units))]
+
+
+def test_an_article_without_a_number_is_read_alone(
+    store: FileStore, chooser: ProfileChooser
+) -> None:
+    # Two such articles would otherwise share a unit, and be read as one
+    article_1 = _chunk_in_article_1(store, chooser)
+    unnumbered = dataclasses.replace(
+        article_1,
+        path=tuple(
+            dataclasses.replace(step, number=None)
+            if step.level == ARTICLE_LEVEL
+            else step
+            for step in article_1.path
+        ),
+    )
+
+    assert _reading_unit(unnumbered, position=4) == "chunk:4"
+
+
+def test_a_level_whose_name_only_starts_like_the_articles_is_not_an_article(
+    store: FileStore, chooser: ProfileChooser
+) -> None:
+    article_1 = _chunk_in_article_1(store, chooser)
+    renamed = dataclasses.replace(
+        article_1,
+        path=tuple(
+            dataclasses.replace(step, level=f"{ARTICLE_LEVEL}_cap_2")
+            if step.level == ARTICLE_LEVEL
+            else step
+            for step in article_1.path
+        ),
+    )
+
+    assert _reading_unit(renamed, position=4) == "chunk:4"
+
+
+def _chunk_in_article_1(store: FileStore, chooser: ProfileChooser) -> Chunk:
+    """Return a prepared chunk of the test regulation's Điều 1."""
+    job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
+    _, chunks = load(store, job)
+    [chunk] = [
+        chunk
+        for chunk in chunks
+        if any(
+            step.level == ARTICLE_LEVEL and step.number == "1" for step in chunk.path
+        )
+    ]
+    assert _reading_unit(chunk, position=1) == "dieu:1"
+    return chunk
 
 
 def test_each_chunk_embeds_its_text_with_its_headings(
