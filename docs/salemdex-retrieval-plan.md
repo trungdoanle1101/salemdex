@@ -97,9 +97,15 @@ To settle, in this order:
     answers read `fan_out(named_article_or_ranked)`, `SearchService` builds passages
     search by search, each article once, and `AnswerService` quotes only when every
     part was answered by named articles;
+  - [x] the prompt says what happens to the parts (2026-12-21): each is searched alone,
+    a part naming an article reads only it, one answer is written from all of them. Told
+    only to "split", a model split a comparison by aspect, each part naming every thing
+    compared, and kept "kiểu thiết kế này" in a part searched without what it refers to;
   - [ ] tried by hand on the local model: whether it leaves single questions whole,
-    whether a part keeps an article number only when it asks about it, and how long the
-    split takes (`answer read N parts in S s` in the log);
+    whether a part keeps an article number only when it asks about it, whether it splits
+    a comparison one part per thing compared, whether it replaces a reference ("nó",
+    "điều này") with what it refers to, and how long the split takes (`the question
+    split into N parts in S s` in the log);
   - [ ] measured against the cheaper fix, always ranking alongside the named read, not only
     against today: a question naming an article and asking more fails today because
     `coalesce` stops, not because it has two parts. Splitting earns its place on

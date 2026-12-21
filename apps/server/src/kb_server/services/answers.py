@@ -54,14 +54,60 @@ TEMPERATURE = 0.2
 # with the spaces before it, so a citation removed takes them along
 _CITATION = re.compile(r"(?P<space>[ \t]*)\[(?P<number>\d+)\]")
 
-# A question asking for a named article's whole content, not one point in it, has one
-# of these, and the article is quoted. Without one, the model writes the answer, as for
-# any other question, so a wording missed here loses nothing
-_WHOLE_ARTICLE_PHRASES = ("nội dung", "liệt kê", "gồm những gì", "quy định gì", "có gì")
+# A question is quoted only when the whole of it asks for articles and nothing more.
+# A phrase matched anywhere ("nội dung") also quoted questions asking one point in the
+# article, or something besides ("Điều 9 có nói về X không? Nếu có, nội dung là gì?"),
+# which then went unanswered. A wording these miss is written by the model, as any
+# other question, so a miss costs far less than a wrong quote: add wordings the logs
+# show, and leave anything in doubt to the model. A summary is no pattern, so it's
+# written too. Matched against the question normalized by `_normalized`.
 
-# Asking for a summary wants the model's words, even about a whole article, so these
-# win over the phrases above ("tóm tắt nội dung Điều 9")
-_SUMMARY_PHRASES = ("tóm tắt", "tổng quan", "khái quát")
+# One article or several: "điều 9", "điều 9 và điều 10", "điều 9, điều 10"
+_ARTICLES = r"điều ?\d+(?:(?:, | và )điều ?\d+)*"
+
+# The document they're in, named after them: by a word a document's name starts with,
+# so a narrowing ("điều 9 đối với nhà thầu", "điều 9 trong trường hợp …") isn't one
+_DOCUMENT_KINDS = (
+    "quy định",
+    "quy chế",
+    "quy trình",
+    "quyết định",
+    "nội quy",
+    "điều lệ",
+    "luật",
+    "nghị định",
+    "thông tư",
+    "văn bản",
+    "chính sách",
+    "hướng dẫn",
+    "tiêu chuẩn",
+    "sổ tay",
+)
+_DOCUMENT = (
+    r"(?:(?: của| trong| tại| thuộc)? (?:"
+    + "|".join(_DOCUMENT_KINDS)
+    + r")[^?.!,;:]*?)?"
+)
+
+# Words a question may end with that ask nothing more
+_ENDING_PARTICLE = r"(?: (?:vậy|ạ|thế|nhỉ))?"
+
+# The request first: "liệt kê điều 9", "cho biết nội dung của điều 9 quy chế x"
+_ASKING_FIRST = re.compile(
+    r"(?:(?:cho (?:tôi |mình )?biết|hãy|xem) )?"
+    r"(?:liệt kê|nội dung|toàn văn|trích dẫn)"
+    r"(?: (?:toàn bộ|đầy đủ))?(?: nội dung)?(?: của)? "
+    + _ARTICLES
+    + _DOCUMENT
+    + _ENDING_PARTICLE
+)
+
+# The articles first: "điều 9 có nội dung gì", "điều 9 của quy chế x quy định gì"
+_ASKING_LAST = re.compile(
+    _ARTICLES + _DOCUMENT + r" (?:có (?:những )?nội dung (?:là )?gì|nội dung là gì"
+    r"|quy định (?:về )?(?:những )?gì|(?:bao )?gồm những (?:nội dung )?gì|nói gì|có gì)"
+    + _ENDING_PARTICLE
+)
 
 # The kinds of question answered in different ways. One answered as another is needs no
 # name of its own: a summary is written as any other answer, so it's "general"
@@ -210,8 +256,9 @@ def choose_route(question: str) -> Route:
         question: What was asked.
 
     Returns:
-        `"whole_article"` when it asks for an article's whole content, and not for a
-        summary of it; `"general"` for anything else.
+        `"whole_article"` when the whole question asks for articles' content and
+        nothing more ("Điều 9 có nội dung gì?", "Liệt kê Điều 9"); `"general"` for
+        anything else, a summary or one point in an article included.
     """
     return "whole_article" if _asks_for_whole_article(question) else "general"
 
@@ -249,13 +296,18 @@ def _in_reading_order(passages: Sequence[Passage]) -> list[Passage]:
 
 
 def _asks_for_whole_article(question: str) -> bool:
-    """Return whether `question` asks for an article's whole content, not a summary."""
+    """Return whether the whole of `question` asks for articles' content, nothing more."""
+    text = _normalized(question)
+    return bool(_ASKING_FIRST.fullmatch(text) or _ASKING_LAST.fullmatch(text))
+
+
+def _normalized(question: str) -> str:
+    """Return `question` composed, lower-cased, its spaces collapsed, without the mark
+    it ends with."""
     # NFC first: a front end may send Vietnamese decomposed (NFD), which looks the
-    # same as the phrases but doesn't match them
+    # same as the patterns but doesn't match them
     text = " ".join(unicodedata.normalize("NFC", question).casefold().split())
-    if any(phrase in text for phrase in _SUMMARY_PHRASES):
-        return False
-    return any(phrase in text for phrase in _WHOLE_ARTICLE_PHRASES)
+    return text.rstrip(" ?.!")
 
 
 def _quote(passages: Sequence[Passage]) -> Answer:

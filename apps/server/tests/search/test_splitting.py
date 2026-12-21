@@ -1,5 +1,6 @@
 """Splitting a question for answers: the rewriter the answering model splits with."""
 
+import json
 import logging
 
 import pytest
@@ -39,6 +40,19 @@ def test_the_prompt_asks_for_the_json_the_rewriter_reads() -> None:
     assert '{"queries": [' in SPLIT_QUESTION_PROMPT
     # The limit is written into the prompt from the constant, not copied by hand
     assert f"Nhiều nhất {MAX_QUESTION_PARTS} câu hỏi con" in SPLIT_QUESTION_PROMPT
+
+
+def test_each_example_in_the_prompt_is_a_reply_the_rewriter_accepts() -> None:
+    # A reply the model copies from an example must parse, within the limit
+    examples = [
+        json.loads(line)
+        for line in SPLIT_QUESTION_PROMPT.splitlines()
+        if line.startswith("{")
+    ]
+
+    assert len(examples) == 5
+    for example in examples:
+        assert 1 <= len(example["queries"]) <= MAX_QUESTION_PARTS
 
 
 def test_each_split_logs_the_parts_the_model_gave_and_its_time(

@@ -15,7 +15,6 @@ from kb_server.domain.users import User
 from kb_server.services.answers import (
     NOTHING_FOUND,
     SYSTEM_PROMPT,
-    Route,
     choose_route,
 )
 from kb_server.services.auth import AuthService
@@ -236,22 +235,62 @@ def test_a_question_asking_for_a_named_articles_content_is_quoted_without_the_mo
 
 
 @pytest.mark.parametrize(
-    ("question", "route"),
+    "question",
     [
-        pytest.param("Điều 2 có nội dung gì?", "whole_article", id="content"),
-        pytest.param("LIỆT KÊ  điều 2", "whole_article", id="capitals and spaces"),
+        pytest.param("Điều 2 có nội dung gì?", id="content"),
+        pytest.param("LIỆT KÊ  điều 2", id="capitals and spaces"),
         pytest.param(
             unicodedata.normalize("NFD", "Điều 2 gồm những gì?"),
-            "whole_article",
             id="decomposed diacritics",
         ),
-        pytest.param("Tóm tắt nội dung Điều 2", "general", id="a summary"),
-        pytest.param("Điều 2 áp dụng cho ai?", "general", id="one point"),
-        pytest.param("Nghỉ phép năm mấy ngày?", "general", id="no article"),
+        pytest.param("Điều 2 quy định gì", id="no question mark"),
+        pytest.param("Điều 9 quy định những gì?", id="what it sets out"),
+        pytest.param("Điều 9 bao gồm những nội dung gì?", id="what it holds"),
+        pytest.param("Nội dung Điều 2", id="content first"),
+        pytest.param("Hãy liệt kê toàn bộ nội dung của Điều 2.", id="asked politely"),
+        pytest.param("Điều 2 có nội dung gì vậy?", id="ending particle"),
+        pytest.param("Điều 2 và Điều 3 có nội dung gì?", id="two articles"),
+        pytest.param(
+            "Cho biết nội dung của Điều 2 Quy chế nhân sự", id="document after"
+        ),
+        pytest.param(
+            "Điều 2 của Quy chế nhân sự có nội dung gì?", id="document between"
+        ),
+        pytest.param(NAMED_ARTICLE_QUESTION, id="document by its title"),
     ],
 )
-def test_a_questions_route_is_read_from_its_words(question: str, route: Route) -> None:
-    assert choose_route(question) == route
+def test_a_question_asking_only_for_articles_is_routed_to_quote_them(
+    question: str,
+) -> None:
+    assert choose_route(question) == "whole_article"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        pytest.param(
+            "Điều 9 có nói về kiến trúc streaming không? Nếu có, nội dung được nêu "
+            "là gì?",
+            id="whether it covers a topic",
+        ),
+        pytest.param("Liệt kê Điều 9 và cho biết ai phê duyệt ngoại lệ", id="more"),
+        pytest.param("Liệt kê Điều 2, và cho biết nghỉ phép năm", id="more, a comma"),
+        pytest.param("Điều 9 có gì khác Điều 10?", id="a comparison"),
+        pytest.param("Điều 9 đối với nhà thầu có gì?", id="narrowed"),
+        pytest.param(
+            "Điều 9 trong trường hợp khẩn cấp quy định gì?", id="narrowed by trong"
+        ),
+        pytest.param("Tóm tắt nội dung Điều 2", id="a summary"),
+        pytest.param("Nội dung chính của Điều 9 là gì?", id="its main points"),
+        pytest.param("Điều 2 áp dụng cho ai?", id="one point"),
+        pytest.param(NARROW_ARTICLE_QUESTION, id="one point, document by its title"),
+        pytest.param("Liệt kê các điều về mật khẩu", id="no article number"),
+        pytest.param("Điều 2", id="no request"),
+        pytest.param("Nghỉ phép năm mấy ngày?", id="no article"),
+    ],
+)
+def test_any_other_question_is_routed_to_be_written(question: str) -> None:
+    assert choose_route(question) == "general"
 
 
 def test_the_log_shows_a_whole_article_question_that_couldnt_be_quoted(
@@ -345,7 +384,8 @@ def test_a_question_naming_an_article_and_asking_more_is_written_from_both(
     assert "Khoản a: định nghĩa\n\nKhoản b: thuật ngữ" in prompt
     assert QUESTION in prompt
     assert answer.text == "… [1][2]"
-    assert "route whole_article from ranked search, or both" in caplog.text
+    # Asking more than the article, it's written whatever the split gives
+    assert "route general from ranked search, or both" in caplog.text
 
 
 def test_an_answer_lists_only_the_passages_it_cites_renumbered_as_it_first_cites_them(

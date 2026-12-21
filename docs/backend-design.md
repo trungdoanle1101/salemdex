@@ -698,17 +698,28 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
        their articles outgrow the model's prompt, and the lookup should then also
        match the document named (retrieval plan, "Say which document an article is
        in").
-     - **It's quoted when the question asks for the whole content** ("có nội dung gì",
-       "liệt kê", …, in `_WHOLE_ARTICLE_PHRASES`), and not for a summary ("tóm tắt", …,
-       which wins): the article word for word, cited `[n]`, with no model call. Why: written
-       by the model, the same article came back as a list or as a summary depending on
-       the wording and the sampling, and a full listing ran past the output limit.
-       Quoted, it reads the same however it's asked, can't be misquoted, and is never
-       cut off. The phrases are matched, not classified by a model: a wording they miss
-       is written by the model as before. Quoted only when every part was answered by
-       named articles: a question holding a phrase but asking more ("liệt kê Điều 9 và
-       cho biết …") is split, and written from the article and the ranked passages,
-       when the model splits it (until 2026-12-21, its second half went unanswered).
+     - **It's quoted when the whole question asks for the articles and nothing more**
+       ("Điều 9 có nội dung gì?", "Liệt kê Điều 9", "Điều 9 của Quy chế X quy định gì?"):
+       the article word for word, cited `[n]`, with no model call. Why: written by the
+       model, the same article came back as a list or as a summary depending on the
+       wording and the sampling, and a full listing ran past the output limit. Quoted, it
+       reads the same however it's asked, can't be misquoted, and is never cut off.
+       - **The whole question must match** one of two patterns (`_ASKING_FIRST`,
+         `_ASKING_LAST` in `services/answers.py`): a request then the articles, or the
+         articles then an ending such as "có nội dung gì", with at most a document named
+         after them, starting with a kind of document ("Quy chế …", "Quy định …"), and
+         an ending particle ("vậy", "ạ"). Why (2026-12-21): phrases matched anywhere
+         also quoted "Điều 9 có nói về kiến trúc streaming không? Nếu có, nội dung được
+         nêu là gì?", whose question then went unanswered. A wrong quote leaves the
+         question unanswered; a miss is only written by the model, as before. So the
+         rule is narrow, and a wording the logs show missed is added to it.
+       - **Not classified by a model,** for now: one more call before every answer, and
+         a choice that can differ between two askings. A classifier may come later.
+       - A summary, one point in the article, a narrowing ("đối với nhà thầu"), a
+         comparison or a second question match neither pattern, so they're written.
+         Quoted also only when every part was answered by named articles.
+       - Known gap: "quy định" is both a kind of document and a verb, so "Điều 9 quy
+         định X có gì" is read as Điều 9 of a document "quy định X", and quoted.
      - Otherwise a local model writes the answer from the whole article.
   2. **Any other question:** search (`KB_ANSWER_PASSAGES` passages, the limit of the
      ranked statement answers read with), then a local model

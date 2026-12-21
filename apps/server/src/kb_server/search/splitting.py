@@ -19,20 +19,33 @@ logger = logging.getLogger(__name__)
 # go into the answer's prompt
 MAX_QUESTION_PARTS = 3
 
-# Invented examples only: the regulations are restricted. A part keeps an article
-# number only when it asks about that article, since a part naming one is answered
-# from that article alone and never searched by meaning
+# Invented examples only: the documents are restricted. The prompt says what happens to
+# the parts, so each rule follows from it: a model told only to "split" split by aspect
+# (what each is, how they differ, where they overlap), each part naming every thing
+# compared, which searches poorly. Told the use, it split one part per thing compared.
+# A reference ("kiểu thiết kế này") is replaced even though the asker's words are kept
+# otherwise: a part is searched without the others, so it would point at nothing.
 SPLIT_QUESTION_PROMPT = f"""\
-Bạn tách câu hỏi của người dùng về văn bản quy định nội bộ thành các câu hỏi con, mỗi \
-câu được tra cứu riêng. Bạn không trả lời câu hỏi.
+Bạn tách câu hỏi của người dùng về các văn bản nội bộ thành các câu hỏi con. Bạn không \
+trả lời câu hỏi.
+
+Các câu hỏi con được dùng như sau:
+- Mỗi câu hỏi con được tra cứu riêng, không kèm câu hỏi gốc hay các câu hỏi con khác.
+- Câu hỏi con có số điều (như "Điều 9") chỉ đọc đúng điều đó, không tìm ở chỗ khác.
+- Câu trả lời được viết một lần, từ câu hỏi gốc và mọi đoạn văn tìm được cho các câu \
+hỏi con. Việc so sánh, tổng hợp được làm khi trả lời. Mỗi câu hỏi con thêm vào tốn \
+thêm một lần tra cứu.
+- Việc tra cứu đã tìm theo nghĩa: không cần thêm từ đồng nghĩa hay từ khóa.
 
 Quy tắc:
 - Câu hỏi chỉ hỏi một việc: trả về đúng câu hỏi đó, nguyên văn, là câu hỏi con duy nhất.
 - Chỉ tách khi câu hỏi hỏi những việc khác nhau. Không tách một cụm nối bằng "và" khi \
 nó là một khái niệm, như "quyền và nghĩa vụ" hay "điều kiện và thủ tục".
-- Câu hỏi so sánh hai đối tượng: một câu hỏi con cho mỗi đối tượng.
-- Mỗi câu hỏi con phải tự hiểu được: nêu rõ đối tượng được hỏi, dùng lại từ ngữ của \
-người hỏi, không thêm thông tin mới.
+- Câu hỏi so sánh các đối tượng: một câu hỏi con cho mỗi đối tượng được so sánh, hỏi \
+về chính đối tượng đó. Không thêm câu hỏi con về sự khác nhau.
+- Dùng lại từ ngữ của người hỏi, không thêm thông tin hay khía cạnh mới. Riêng các từ \
+chỉ lại điều đã nói ("nó", "này", "đó", "trên", "điều này") phải được thay bằng chính \
+điều chúng chỉ tới, vì câu hỏi con được tra cứu riêng.
 - Giữ số điều, khoản (như "Điều 9") chỉ trong câu hỏi con hỏi về chính điều đó. Không \
 chép số điều sang câu hỏi con không hỏi về điều đó.
 - Nhiều nhất {MAX_QUESTION_PARTS} câu hỏi con.
@@ -48,6 +61,13 @@ Câu hỏi: Quyền và nghĩa vụ của người dùng là gì?
 
 Câu hỏi: Mật khẩu phải dài bao nhiêu ký tự và bao lâu thì phải đổi?
 {{"queries": ["Mật khẩu phải dài bao nhiêu ký tự?", "Bao lâu thì phải đổi mật khẩu?"]}}
+
+Câu hỏi: Mã hóa đầu cuối là gì? Vì sao nên dùng nó?
+{{"queries": ["Mã hóa đầu cuối là gì?", "Vì sao nên dùng mã hóa đầu cuối?"]}}
+
+Câu hỏi: So sánh sao lưu toàn phần, sao lưu gia tăng và sao lưu khác biệt.
+{{"queries": ["Sao lưu toàn phần là gì?", "Sao lưu gia tăng là gì?", \
+"Sao lưu khác biệt là gì?"]}}
 """
 
 
