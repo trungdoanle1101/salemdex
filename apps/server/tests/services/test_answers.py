@@ -193,9 +193,9 @@ def test_a_question_on_one_point_of_a_named_article_is_written_from_all_of_it(
 
     answer = service.answer(reader, NARROW_ARTICLE_QUESTION)
 
+    # The article is one passage, its chunks in reading order
     assert [passage.text for passage in answer.passages] == [
-        "Khoản a: định nghĩa",
-        "Khoản b: thuật ngữ",
+        "Khoản a: định nghĩa\n\nKhoản b: thuật ngữ"
     ]
     [call] = llm.calls
     assert OTHER_ARTICLE_TEXT not in call.messages[0].text
@@ -225,10 +225,10 @@ def test_a_question_asking_for_a_named_articles_content_is_quoted_without_the_mo
 
     answer = service.answer(reader, question)
 
-    assert answer.text == "Khoản a: định nghĩa [1]\n\nKhoản b: thuật ngữ [2]"
+    # Quoted whole and cited once: one article, one source
+    assert answer.text == "Khoản a: định nghĩa\n\nKhoản b: thuật ngữ [1]"
     assert [passage.text for passage in answer.passages] == [
-        "Khoản a: định nghĩa",
-        "Khoản b: thuật ngữ",
+        "Khoản a: định nghĩa\n\nKhoản b: thuật ngữ"
     ]
     assert not answer.was_cut_off
     assert llm.calls == []

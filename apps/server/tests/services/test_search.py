@@ -413,11 +413,14 @@ def test_the_articles_a_question_names_are_read_whole_from_every_readable_docume
 
     found = search_service.find_answer_passages(hr_reader, "Điều 2 có nội dung gì")
 
+    # One passage per article per document, its chunks joined in reading order
     assert found.are_named_articles
-    assert {(passage.document.id, passage.position) for passage in found.passages} == {
-        (first.id, 1),
-        (first.id, 2),
-        (second.id, 1),
+    assert {
+        (passage.document.id, passage.position, passage.text)
+        for passage in found.passages
+    } == {
+        (first.id, 1, "Khoản 1 của Điều 2.\n\nKhoản 2 của Điều 2."),
+        (second.id, 1, "Khoản 1 của Điều 2."),
     }
 
 
@@ -500,7 +503,8 @@ def test_articles_reaching_the_read_depth_are_kept_and_logged(
         found = search_service.find_answer_passages(hr_reader, "Điều 2")
 
     assert found.are_named_articles
-    assert len(found.passages) == NAMED_ARTICLE_DEPTH
+    [article] = found.passages
+    assert article.text.count("Khoản") == NAMED_ARTICLE_DEPTH
     assert f"reached its depth of {NAMED_ARTICLE_DEPTH} chunks" in caplog.text
     assert "Khoản" not in caplog.text
 
@@ -528,15 +532,140 @@ def test_articles_below_the_read_depth_log_nothing(
     assert caplog.records == []
 
 
+def test_an_articles_passage_has_the_headings_all_its_chunks_share(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    # Each chunk starts inside a khoản, as when the read missed the article's first
+    # chunk: the passage's headings are the article's, not the first khoản's
+    document = publish(hr_docs, group_ids=(hr.id,), title="Quy chế")
+    search_index.put(
+        [
+            _article_chunk(
+                document,
+                group=hr,
+                article=9,
+                position=1,
+                headings=("Chương II", "Điều 9.", "1."),
+            ),
+            _article_chunk(
+                document,
+                group=hr,
+                article=9,
+                position=2,
+                headings=("Chương II", "Điều 9.", "2."),
+            ),
+        ]
+    )
+
+    [article] = search_service.find_answer_passages(hr_reader, "Điều 9").passages
+
+    assert article.headings == ("Chương II", "Điều 9.")
+
+
+def test_the_next_article_is_never_read_into_a_named_ones_passage(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    # Position 3 is next to Điều 2's last chunk, but in Điều 3
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=1),
+            _article_chunk(document, group=hr, article=2, position=2),
+            _article_chunk(document, group=hr, article=3, position=3),
+        ]
+    )
+
+    [article] = search_service.find_answer_passages(hr_reader, "Điều 2").passages
+
+    assert "Điều 3" not in article.text
+
+
+def test_an_article_missing_a_chunk_in_the_middle_comes_as_two_passages(
+    search_service: SearchService,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    hr_reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    it: Group,
+) -> None:
+    # Position 2 is hidden from the asker: the break shows, never joined over
+    document = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(document, group=hr, article=2, position=1),
+            _article_chunk(document, group=it, article=2, position=2),
+            _article_chunk(document, group=hr, article=2, position=3),
+        ]
+    )
+
+    found = search_service.find_answer_passages(hr_reader, "Điều 2")
+
+    assert sorted(passage.position for passage in found.passages) == [1, 3]
+    assert all("Khoản 2 " not in passage.text for passage in found.passages)
+
+
+def test_a_named_article_of_a_document_deleted_since_the_last_gate_is_dropped(
+    services: Services,
+    session: Session,
+    documents: DocumentRepository,
+    search_index: InMemoryIndex,
+    publish: Callable[..., Document],
+    admin: Principal,
+    hr_docs: Collection,
+    hr: Group,
+) -> None:
+    # Validity that keeps everything stands in for a delete landing between the last
+    # gate and the title read: the article arrives, but its document has no title
+    kept = publish(hr_docs, group_ids=(hr.id,))
+    deleted = publish(hr_docs, group_ids=(hr.id,))
+    search_index.put(
+        [
+            _article_chunk(kept, group=hr, article=2, position=1),
+            _article_chunk(deleted, group=hr, article=2, position=1),
+        ]
+    )
+    documents.mark_deleting(deleted.id)
+    session.flush()
+    search_service = SearchService(
+        max_limit=services.settings.search_max_limit,
+        session_factory=services.session_factory,
+        search_statements=prepare_search_statements(
+            search_index,
+            max_limit=services.settings.search_max_limit,
+            validity=AlwaysValid(),
+        ),
+    )
+
+    found = search_service.find_answer_passages(admin, "Điều 2")
+
+    assert [passage.document.id for passage in found.passages] == [kept.id]
+
+
 def _article_chunk(
-    document: Document, *, group: Group, article: int, position: int
+    document: Document,
+    *,
+    group: Group,
+    article: int,
+    position: int,
+    headings: tuple[str, ...] | None = None,
 ) -> Chunk:
     """A chunk of `article` in `document`'s served version, readable by `group`."""
     return answering_chunk(
         document,
         version=1,
         group_ids=(group.id,),
-        headings=(f"Điều {article}.",),
+        headings=headings or (f"Điều {article}.",),
         outline_numbers=(f"dieu:{article}",),
         position=position,
         text=f"Khoản {position} của Điều {article}.",

@@ -668,8 +668,11 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
   the ranked search only when the named read finds nothing. The search that ran last
   says which answered.
   1. **A question naming an article ("Điều 9") the asker may read** is answered from the
-     whole article, read by the lookup alone (`named_articles`) and put back in reading
-     order. Nothing is ranked. Why: the reranker and the embedder barely read numbers,
+     whole article, read by the lookup alone (`named_articles`). A window partitioned by
+     `reading_unit` joins each article's chunks into one stretch, in reading order, and
+     `SearchService` gives each stretch as one passage: its chunks' text joined, the
+     headings they all share, the first chunk's position. So an answer cites an article
+     once, and the sources name it once. Nothing is ranked. Why: the reranker and the embedder barely read numbers,
      so ranking dropped the very article asked for, or kept a few of its chunks out of
      order. The read takes every chunk up to `NAMED_ARTICLE_DEPTH` (50, over 20,000
      words); one that reaches it may hold part of an article, and is logged as a
@@ -683,7 +686,7 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
        in").
      - **It's quoted when the question asks for the whole content** ("có nội dung gì",
        "liệt kê", …, in `_WHOLE_ARTICLE_PHRASES`), and not for a summary ("tóm tắt", …,
-       which wins): each chunk word for word, cited `[n]`, with no model call. Why: written
+       which wins): the article word for word, cited `[n]`, with no model call. Why: written
        by the model, the same article came back as a list or as a summary depending on
        the wording and the sampling, and a full listing ran past the output limit.
        Quoted, it reads the same however it's asked, can't be misquoted, and is never

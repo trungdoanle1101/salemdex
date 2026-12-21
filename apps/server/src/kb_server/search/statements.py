@@ -8,7 +8,7 @@ run the statements the API runs, not copies of them.
 from dataclasses import dataclass
 
 from kb_server.domain.chunks import KbChunks
-from salemdex_retrieval import Rrf, coalesce, scan, search, union
+from salemdex_retrieval import Rrf, Window, coalesce, scan, search, union
 from salemdex_retrieval.engine import (
     CoalescedStatement,
     PreparedCoalescedStatement,
@@ -82,8 +82,11 @@ def named_articles(*, depth: int) -> Statement:
     """Return the statement reading every chunk of the articles a query names.
 
     The lookup alone: no model runs, and nothing is ranked, since a named article is
-    wanted whole. A query naming no article finds nothing. Chunks come in no useful
-    order.
+    wanted whole. A query naming no article finds nothing. The passages come in no
+    useful order; the stretches give each article of each document as one run, in
+    reading order, since the window partitions by `KbChunks.reading_unit`. One chunk
+    each side is enough: the lookup already read every chunk of the article, so the
+    window only joins them, and fetches a lone chunk the read missed.
 
     Args:
         depth: The most chunks read (`NAMED_ARTICLE_DEPTH`); past it, matches are
@@ -94,7 +97,21 @@ def named_articles(*, depth: int) -> Statement:
         The statement, to be prepared on an engine registering `CHUNKS`, with the
         lookup `OUTLINE_REFERENCE` on it.
     """
-    return search(CHUNKS).retrieve(scan(OUTLINE_REFERENCE, depth=depth)).take()
+    return (
+        search(CHUNKS)
+        .retrieve(scan(OUTLINE_REFERENCE, depth=depth))
+        .take(
+            window=Window(
+                partition_by=(
+                    KbChunks.document_id,
+                    KbChunks.document_version,
+                    KbChunks.reading_unit,
+                ),
+                order_by=KbChunks.position,
+                chunks_each_side=1,
+            )
+        )
+    )
 
 
 def named_article_or_ranked(*, depth: int, limit: int) -> CoalescedStatement:

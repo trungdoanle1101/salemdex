@@ -13,8 +13,9 @@ from kb_server.search.statements import NAMED_ARTICLE_DEPTH, SearchStatements
 from kb_server.services.access import read_access
 from kb_server.storage.repositories.documents import DocumentRepository
 from kb_server.storage.repositories.users import UserRepository
-from salemdex_retrieval import Everything, or_
+from salemdex_retrieval import Chunk, Everything, or_
 from salemdex_retrieval.engine import Passage as FoundPassage
+from salemdex_retrieval.engine import Stretch
 from salemdex_retrieval.filters import Filter
 
 logger = getLogger(__name__)
@@ -90,15 +91,18 @@ class SearchService:
         of each), unranked, so the reranker, which barely reads a number, can't drop
         the article asked for. Otherwise, the passages that best answer it. A read of
         `NAMED_ARTICLE_DEPTH` chunks may hold part of an article; it's kept, and
-        logged.
+        logged. Each article of each document comes as one passage, its chunks
+        joined in reading order, so an answer cites the article once.
 
         Args:
             principal: Who asks; they see only documents they may read.
             question: The question as asked, read for article numbers ("Điều 15").
 
         Returns:
-            The passages, and whether they're the named articles: those in no useful
-            order, ranked ones best first, at most `KB_ANSWER_PASSAGES` of them.
+            The passages, and whether they're the named articles: one per article
+            per document, in no useful order (one per run of chunks, should a chunk
+            in the middle be missing); ranked ones best first, at most
+            `KB_ANSWER_PASSAGES` of them.
         """
         access_filter = self._read_access_filter(principal)
         look_up = self._search_statements.named_article_or_ranked
@@ -113,9 +117,13 @@ class SearchService:
                 "may be cut short",
                 NAMED_ARTICLE_DEPTH,
             )
+        passages = (
+            self._to_article_passages(answered.stretches)
+            if are_named_articles
+            else self._to_passages(answered.passages)
+        )
         return AnswerPassages(
-            passages=tuple(self._to_passages(result.passages)),
-            are_named_articles=are_named_articles,
+            passages=tuple(passages), are_named_articles=are_named_articles
         )
 
     def _read_access_filter(self, principal: Principal) -> Filter:
@@ -142,6 +150,20 @@ class SearchService:
             if _document_id(passage) in titles
         ]
 
+    def _to_article_passages(self, stretches: Sequence[Stretch]) -> list[Passage]:
+        """Return each stretch as one passage, with its document's title, in order."""
+        if not stretches:
+            return []
+        titles = self._read_titles(
+            {_document_id_of(stretch.chunks[0]) for stretch in stretches}
+        )
+        # A document deleted or deactivated since the last gate has no title: dropped
+        return [
+            _stretch_to_passage(stretch, titles=titles)
+            for stretch in stretches
+            if _document_id_of(stretch.chunks[0]) in titles
+        ]
+
     def _read_titles(
         self, document_ids: AbstractSet[uuid.UUID]
     ) -> dict[uuid.UUID, str]:
@@ -152,7 +174,12 @@ class SearchService:
 
 def _document_id(passage: FoundPassage) -> uuid.UUID:
     """Return the id of the document `passage` comes from."""
-    return passage.chunk[KbChunks.document_id]
+    return _document_id_of(passage.chunk)
+
+
+def _document_id_of(chunk: Chunk) -> uuid.UUID:
+    """Return the id of the document `chunk` comes from."""
+    return chunk[KbChunks.document_id]
 
 
 def _to_passage(passage: FoundPassage, *, titles: Mapping[uuid.UUID, str]) -> Passage:
@@ -168,3 +195,37 @@ def _to_passage(passage: FoundPassage, *, titles: Mapping[uuid.UUID, str]) -> Pa
         ),
         position=chunk[KbChunks.position],
     )
+
+
+def _stretch_to_passage(
+    stretch: Stretch, *, titles: Mapping[uuid.UUID, str]
+) -> Passage:
+    """Return a run of an article's chunks as one passage, with its document's title.
+
+    Its text is the chunks' joined by a blank line, as Markdown keeps paragraphs
+    apart; its headings, those every chunk shares, so the article's and not a khoản
+    one chunk starts; its position, the first chunk's, so passages still sort into
+    reading order.
+    """
+    first = stretch.chunks[0]
+    document_id = _document_id_of(first)
+    return Passage(
+        text="\n\n".join(chunk.text for chunk in stretch.chunks),
+        headings=_shared_headings(stretch.chunks),
+        document=DocumentSearched(
+            id=document_id,
+            title=titles[document_id],
+            version=first[KbChunks.document_version],
+        ),
+        position=first[KbChunks.position],
+    )
+
+
+def _shared_headings(chunks: Sequence[Chunk]) -> tuple[str, ...]:
+    """Return the headings every one of `chunks` starts with, outermost first."""
+    shared: list[str] = []
+    for level in zip(*(chunk[KbChunks.headings] for chunk in chunks), strict=False):
+        if len(set(level)) > 1:
+            break
+        shared.append(level[0])
+    return tuple(shared)

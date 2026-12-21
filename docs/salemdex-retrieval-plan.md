@@ -157,23 +157,11 @@ begins; the answer sorts passages back into reading order and checks for one doc
 **The data, built 2026-12-21:** `KbChunks.reading_unit`, the unit a reader gets whole:
 `"dieu:9"` inside an article, else `"chunk:<position>"` (collection `kb_chunks_v3`).
 
-**Next, with what's built:** the named read takes a window partitioned by it, so its
-stretches come one per article per document, in reading order:
+**Built 2026-12-21, with what the engine had:** the named read takes a window
+partitioned by it (`chunks_each_side=1`: the lookup read every chunk already), and
+`SearchService` gives each stretch as one passage, so an answer cites an article once.
+A chunk missing in the middle shows as two passages, never joined over.
 
-```python
-named_articles = (
-    search(CHUNKS)
-    .retrieve(scan(OUTLINE_REFERENCE, depth=NAMED_ARTICLE_DEPTH))
-    .take(window=Window(
-        partition_by=(KbChunks.document_id, KbChunks.document_version, KbChunks.reading_unit),
-        order_by=KbChunks.position,
-        chunks_each_side=1,          # every chunk of the article is already read
-    ))
-)
-```
-
-- **What it removes:** `_in_reading_order` on this path; "one document?" reads the
-  stretches. To settle: how `SearchService` hands stretches on, beside its `Passage`s.
 - **The depth stays.** The lookup cuts by chunk id, not per article: at depth 10, a
   question naming Điều 15 (12 chunks) and Điều 16 may read only Điều 15, and a window
   can't expand what wasn't found. A smaller depth with a whole-unit window doesn't work.

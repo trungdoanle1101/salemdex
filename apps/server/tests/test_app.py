@@ -45,7 +45,9 @@ def test_starting_the_api_logs_the_statements_search_runs(
     )
     answers = (
         "answers read coalesce("
-        "search('chunks').retrieve(scan('outline_reference', depth=50)).take(), "
+        "search('chunks').retrieve(scan('outline_reference', depth=50))"
+        ".take(window=Window(partition_by=(document_id, document_version, reading_unit), "
+        "order_by=position, chunks_each_side=1)), "
         "union("
         "search('chunks').retrieve(scan('dense', depth=10)).rerank('cross_encoder'), "
         "search('chunks').retrieve(scan('outline_reference', depth=10))"
