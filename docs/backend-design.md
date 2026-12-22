@@ -48,7 +48,7 @@ apps/server/
     api/                    routers + request/response schemas; HTTP only
     services/               use cases and permission checks; no HTTP, no SQL
     search/                 the search statements (meaning_and_reference, named_articles,
-                            named_article_or_ranked(_per_part), and the names they use; splitting.py, the question splitter), the article lookup (find_outline_reference) and
+                            named_article_or_ranked(_per_part), and the names they use; splitting.py, the question splitter; standalone.py, rewording a follow-up), the article lookup (find_outline_reference) and
                             the validity adapter (ServedVersionsOnly), plugged into
                             salemdex_retrieval; prepared once at startup (built)
     domain/                 frozen dataclasses and errors: User, Principal, Document, StoredFile, …;
@@ -689,11 +689,28 @@ traceback; the handler doesn't log it again.
 ```text
 GET  /openai/v1/models              "knowledge-base" (every collection the asker may read); open:
                                     the list is fixed, and front ends fetch it naming no user
-POST /openai/v1/chat/completions    the last user message in, answer + numbered sources out
+POST /openai/v1/chat/completions    the conversation in, answer to its last user message + numbered sources out
                                     (Markdown); "stream": true sends it as one chunk
 ```
 
-- `AnswerService.answer(principal, question)`, with the asker's filter throughout, reads
+- **A follow-up is reworded to stand alone before anything reads it** (built 2026-12-22,
+  `standalone_question`): "Còn nhân viên thử việc thì sao?" becomes the whole question,
+  then is routed, split, searched and answered as if asked on its own. Why first: the
+  route, the article lookup and search all read the question's words.
+  - The front end sends the conversation with every request; nothing is stored. A first
+    question makes no extra call, and `/answer` takes one question.
+  - **The model reads the last 3 questions, never the answers.** Given the answers too, a
+    4B model filled in what was being asked: "bên nào thực thi …?" became "<a unit the
+    last answer named> thực thi …?", another question. A rule and an example against it
+    fixed some and broke others; without the answers it has nothing to copy. The price:
+    a follow-up pointing into an answer ("ý thứ hai") stays unclear.
+  - Answers are written from passages found again with the asker's filter, never from an
+    earlier answer: it may be wrong, or hold what they may no longer read.
+  - A failed, empty or cut-off rewording → the question as asked, and a warning.
+  - The reworded question is logged beside the one asked.
+  - The other risk is a changed topic: an article number carried into it makes search
+    read that article alone. The prompt has an example of it.
+- `AnswerService.answer(principal, question, earlier_questions=…)`, with the asker's filter throughout, reads
   once, with `named_article_or_ranked_per_part`: `fan_out(coalesce(named_articles,
   ranked), query_decomposed_by="split_question")`. The answering model first splits the
   question into the parts it asks (at most 3, `search/splitting.py`; a question asking
@@ -818,7 +835,7 @@ POST /openai/v1/chat/completions    the last user message in, answer + numbered 
   Its title, tag and follow-up generation must use a separate task model, or each runs a
   search. It stores every chat, and so the quoted passages, in its own database.
 - Gaps of the first version: no relevance threshold (production gap 1: the model is told
-  to say when the passages don't answer, nothing measures it); earlier turns are ignored;
+  to say when the passages don't answer, nothing measures it);
   the answer isn't streamed token by token.
 
 ## 12. CLI (`kb-cli`, later)

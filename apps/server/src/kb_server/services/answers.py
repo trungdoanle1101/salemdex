@@ -10,6 +10,7 @@ from kb_server.domain.answers import Answer
 from kb_server.domain.credentials import Principal
 from kb_server.domain.errors import AnswerUnavailable
 from kb_server.domain.search import Passage
+from kb_server.search.standalone import standalone_question
 from kb_server.services.search import SearchService
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.llms import Llm, LlmMessage
@@ -143,8 +144,19 @@ class AnswerService:
         self._llm = llm
         self._max_output_tokens = max_output_tokens
 
-    def answer(self, principal: Principal, question: str) -> Answer:
+    def answer(
+        self,
+        principal: Principal,
+        question: str,
+        *,
+        earlier_questions: Sequence[str] = (),
+    ) -> Answer:
         """Return an answer to `question` from the passages `principal` may read.
+
+        A follow-up is first reworded to stand alone, and everything below works on
+        that question: every answer is written from passages found again now, never
+        from an earlier answer, which may be wrong or hold what the asker may no longer
+        read.
 
         The question is split into the parts it asks, each read on its own. A part
         naming an article the asker may read is answered from the whole article, and
@@ -162,6 +174,8 @@ class AnswerService:
         Args:
             principal: Who asks; the answer draws only on documents they may read.
             question: What they ask.
+            earlier_questions: What they asked before it in the same conversation,
+                oldest first; empty for a first question.
 
         Returns:
             The answer and only the passages it cites, so a source is listed only
@@ -175,6 +189,12 @@ class AnswerService:
             AnswerUnavailable: The model gave no usable reply.
         """
         started = time.monotonic()
+        question = standalone_question(
+            question,
+            earlier_questions=earlier_questions,
+            llm=self._llm,
+            max_output_tokens=self._max_output_tokens,
+        )
         route = choose_route(question)
         found = self._search.find_answer_passages(principal, question)
         passages = _in_reading_order(found.passages)

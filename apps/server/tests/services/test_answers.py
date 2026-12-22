@@ -388,6 +388,52 @@ def test_a_question_naming_an_article_and_asking_more_is_written_from_both(
     assert "route general from ranked search, or both" in caplog.text
 
 
+def test_a_follow_up_is_routed_searched_and_answered_as_the_reworded_question(
+    services: Services,
+    search_index: InMemoryIndex,
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    _put_article_2_and_another(search_index, publish(hr_docs, group_ids=(hr.id,)), hr)
+    service, llm = answer_with_fake_model(
+        search_service, replies=["Điều 2 có nội dung gì?"]
+    )
+
+    answer = service.answer(
+        reader,
+        "Còn điều trước đó?",
+        earlier_questions=["Điều 3 có nội dung gì?"],
+    )
+
+    # Quoted: the route and the article lookup both read the reworded question
+    assert "Khoản a: định nghĩa" in answer.text
+    assert len(llm.calls) == 1
+
+
+def test_a_written_answer_reads_the_reworded_question(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))
+    service, llm = answer_with_fake_model(search_service, replies=[QUESTION, "… [1]"])
+
+    service.answer(
+        reader,
+        "Thế còn nghỉ phép?",
+        earlier_questions=["Giờ làm việc thế nào?"],
+    )
+
+    _, writing = llm.calls
+    [message] = writing.messages
+    assert message.text.endswith(f"Câu hỏi: {QUESTION}")
+
+
 def test_an_answer_lists_only_the_passages_it_cites_renumbered_as_it_first_cites_them(
     services: Services,
     search_index: InMemoryIndex,

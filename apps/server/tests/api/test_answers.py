@@ -110,8 +110,6 @@ def chat(question: str, *, stream: bool = False) -> dict[str, object]:
         "stream": stream,
         "messages": [
             {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Xin chào"},
-            {"role": "assistant", "content": "Chào bạn!"},
             {"role": "user", "content": question},
         ],
     }
@@ -191,7 +189,7 @@ def test_the_model_list_offers_the_knowledge_base_to_anyone(
     assert [model["id"] for model in response.json()["data"]] == ["knowledge-base"]
 
 
-def test_a_chat_answers_the_last_user_message_with_its_sources(
+def test_a_chat_answers_the_question_with_its_sources(
     answer_client: TestClient, open_webui_headers: dict[str, str], shared: Document
 ) -> None:
     response = answer_client.post(
@@ -209,6 +207,46 @@ def test_a_chat_answers_the_last_user_message_with_its_sources(
     assert choice["message"]["content"] == (
         f"{REPLY}\n\n**Nguồn**\n\n1. Quy chế nhân sự › Điều 12. Nghỉ phép năm"
     )
+
+
+def test_a_follow_up_is_reworded_from_the_earlier_questions_alone(
+    open_webui_services: Services,
+    search_service: SearchService,
+    open_webui_headers: dict[str, str],
+    shared: Document,
+) -> None:
+    answer_service, llm = answer_with_fake_model(
+        search_service, replies=[QUESTION, REPLY]
+    )
+    app = create_app(
+        open_webui_services,
+        search_service=search_service,
+        answer_service=answer_service,
+    )
+    request = chat("")
+    request["messages"] = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "Nghỉ phép thế nào?"},
+        {"role": "assistant", "content": "Câu trả lời cũ."},
+        {"role": "user", "content": "  "},
+        {"role": "user", "content": "Còn thử việc thì sao?"},
+    ]
+    with TestClient(app) as client:
+        response = client.post(
+            "/openai/v1/chat/completions", json=request, headers=open_webui_headers
+        )
+
+    assert response.status_code == 200
+    assert REPLY in response.json()["choices"][0]["message"]["content"]
+    rewording, writing = llm.calls
+    assert rewording.messages[0].text == (
+        "Các câu hỏi trước:\n"
+        "- Nghỉ phép thế nào?\n"
+        "Câu hỏi mới: Còn thử việc thì sao?\n"
+        "Câu hỏi viết lại:"
+    )
+    # An earlier answer may be wrong, or hold what the asker may no longer read
+    assert "Câu trả lời cũ" not in writing.messages[0].text
 
 
 def test_a_chat_cut_off_at_the_output_limit_says_so_before_its_sources(

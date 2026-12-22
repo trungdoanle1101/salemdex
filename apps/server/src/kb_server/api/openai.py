@@ -77,10 +77,12 @@ def create_chat_completion(
     principal: CurrentPrincipal,
     answer_service: AnswerServiceDep,
 ) -> dict[str, object] | StreamingResponse:
-    question = _last_question(body.messages)
+    question, earlier_questions = _questions(body.messages)
     # Answered before any response starts, so a failure is an ordinary error
     # response rather than a broken stream
-    answer = answer_service.answer(principal, question)
+    answer = answer_service.answer(
+        principal, question, earlier_questions=earlier_questions
+    )
     content = _as_markdown(answer)
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -104,27 +106,28 @@ def create_chat_completion(
     }
 
 
-def _last_question(messages: list[ChatMessageIn]) -> str:
-    """Return the text of the last user message: the question to answer.
+def _questions(messages: list[ChatMessageIn]) -> tuple[str, list[str]]:
+    """Return the question to answer, the last user message, and those asked before it.
 
-    Earlier turns are left out for now, so a follow-up such as "and for part-time
-    staff?" is searched on its own words.
+    The earlier ones are oldest first. Answers are left out: see `standalone_question`.
 
     Raises:
-        InvalidRequest: No user message has text, or the question is too long.
+        InvalidRequest: The last user message has no text, or there is none, or the
+            question is too long.
     """
-    for message in reversed(messages):
-        if message.role != "user":
-            continue
-        question = _text_of(message.content).strip()
-        if not question:
-            break
-        if len(question) > MAX_QUESTION_CHARS:
-            raise InvalidRequest(
-                f"the question can be at most {MAX_QUESTION_CHARS} characters"
-            )
-        return question
-    raise InvalidRequest("the last user message has no text to answer")
+    asked = [
+        _text_of(message.content).strip()
+        for message in messages
+        if message.role == "user"
+    ]
+    if not asked or not asked[-1]:
+        raise InvalidRequest("the last user message has no text to answer")
+    *earlier, question = asked
+    if len(question) > MAX_QUESTION_CHARS:
+        raise InvalidRequest(
+            f"the question can be at most {MAX_QUESTION_CHARS} characters"
+        )
+    return question, [text for text in earlier if text]
 
 
 def _text_of(content: str | list[dict[str, object]] | None) -> str:

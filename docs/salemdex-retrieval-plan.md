@@ -349,7 +349,7 @@ A later package, above the engine. First the pieces, then the two designs they s
 | Checking claims | in code first: every statement cited, its numbers found in the evidence, one rewrite, then the passages instead. Later a judge: each claim tied to a passage handle, unsupported ones marked. Its caller: [Composing an answer](#composing-an-answer) | the patterns for its references ("Điều 9"), the judge, a local model |
 | Routing | classify the question, pick a statement prepared at startup, so a misroute costs quality, never access. Before building one: tag the questions by type and measure the oracle gap per tag (each question's best statement against the best single statement); a small gap means no router. Its caller: [Composing an answer](#composing-an-answer) | the categories and their statements |
 | A time budget per answer | quoting the best passages when the writer runs out of time | the seconds |
-| Conversation | condensing a follow-up question with the history | how many turns |
+| Conversation | condensing a follow-up question with the history. Built in the server first (`standalone_question`, 2026-12-22) | how many turns |
 | Tools for an agent | tools over prepared statements, run with the user's filter: search, expand, get by field, a document's outline; handles (`p2`) instead of ids | which tools, the field names |
 | Browsing structure | an outline as a tree over a path field on chunks; opening a node | the levels (Chương, Điều) |
 | Extraction at ingestion | an LLM step filling a declared schema from a document, checked by the schema | the schema (issuer, number, effective date) |
