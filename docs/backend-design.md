@@ -43,7 +43,8 @@ apps/server/
                             tools; open_search_tools and build_search_service, the API's (built)
     app.py                  create_app(services, search_service) → FastAPI; the lifespan loads the
                             search models once (built)
-    manage.py               kb-server create-admin | serve | worker (built); migrate | reprepare | gc
+    manage.py               kb-server create-admin | serve | worker | reindex (built);
+                            migrate | reprepare | gc
     api/                    routers + request/response schemas; HTTP only
     services/               use cases and permission checks; no HTTP, no SQL
     search/                 the search statements (meaning_and_reference, named_articles,
@@ -114,7 +115,7 @@ store)`: this job, prepared this way, with this store.
 built      KB_DATABASE_URL  KB_LOG_LEVEL  KB_SESSION_TTL_HOURS  KB_ACT_FOR_HEADERS
            KB_MAX_UPLOAD_MB  KB_STORAGE_KIND (local | s3)  KB_STORAGE_PATH
 built,     KB_PROFILES (candidates, most specific first)  KB_FALLBACK_PROFILE (plain)
-worker     KB_CHUNK_WORDS  KB_EMBEDDER_MODEL  KB_EMBEDDER_REVISION  KB_EMBEDDER_DEVICE
+worker     KB_ISSUER  KB_CHUNK_WORDS  KB_EMBEDDER_MODEL  KB_EMBEDDER_REVISION  KB_EMBEDDER_DEVICE
            KB_EMBEDDER_BATCH_SIZE  KB_QDRANT_URL  KB_QDRANT_COLLECTION  KB_QDRANT_API_KEY
            KB_WORKER_POLL_SECONDS  KB_JOB_MAX_ATTEMPTS  KB_JOB_TIMEOUT_MINUTES
 built,     KB_EMBEDDER_*  KB_QDRANT_* (as above)  KB_RERANKER_MODEL  KB_RERANKER_REVISION
@@ -541,6 +542,30 @@ This is the pointer-flip pattern: write the new copy, switch one pointer, remove
 - Groups are read when the job is claimed, so the newest groups are indexed. Errors from the
   index or the model pass through and are retried.
 
+- **The issuer is named in every embedded text** when `KB_ISSUER` is set: "Văn bản nội bộ
+  của <issuer>", then the headings and the text. Why (2026-12-22): few passages say whose
+  rules they are, so "… ở <issuer>?" put a passage naming the organization first, and the
+  one that answers 9th, out of the answer. The embedder and the reranker read it; `text`,
+  what is quoted and cited, doesn't change. One setting while there is one organization;
+  a field on the document when there are several. Not yet scored on a question set. It
+  raises the reranker's scores for every passage, so they say less on their own.
+
+### Indexing again (built)
+
+`kb-server reindex <id>|--all` queues an index job for a document's current version, so a
+new embedded text, embedder or collection needs no second upload. Chunking changes need a
+prepare job instead (`reprepare`, later).
+
+- It takes active documents only, and only writes to the database: the worker does the work.
+- It skips a version with a prepare or index job **queued** (it will be indexed anyway),
+  not a running one, which may have started with the old code; and a version never
+  prepared, whose index job could only fail. It prints how many it queued and skipped.
+- **Restart the worker first:** a running one keeps the old code and settings.
+- **To fill a new collection with no gap,** start the worker with the new
+  `KB_QDRANT_COLLECTION`, reindex, then restart `serve` on it. `indexed_version` doesn't say
+  which collection holds a version, so `serve` started on a new, empty one finds nothing.
+  Don't upload or delete in between: the worker writes to the new collection only.
+
 ### Provenance
 
 Where a version's prepared output and vectors came from: the inputs and the decisions, not the
@@ -549,7 +574,8 @@ results (counts and warnings are rebuilt from the files when shown).
 ```json
 {
   "preparation": {"profile": "vn_regulation@4", "profiles_without_structure": [], "settings": {"...": "..."}},
-  "index": {"embedder": "huggingface:BAAI/bge-m3@<revision>", "index": "qdrant:kb_chunks"}
+  "index": {"embedder": "huggingface:BAAI/bge-m3@<revision>", "index": "qdrant:kb_chunks",
+            "issuer": "<KB_ISSUER, or null>"}
 }
 ```
 
@@ -807,6 +833,7 @@ kb-server create-admin              first admin user (built)
 kb-server serve [--reload]          uvicorn (built)
 kb-server worker                    run jobs until SIGTERM or SIGINT (built)
 kb-server migrate                   alembic upgrade head
+kb-server reindex <id>|--all        queue index jobs: embed the saved chunks again (built)
 kb-server reprepare --stale|--all   queue prepare jobs for out-of-date versions
 kb-server gc                        remove originals no row needs, and chunks of versions
                                     other than indexed_version
@@ -840,7 +867,7 @@ kb-server gc                        remove originals no row needs, and chunks of
 6. Read side: list with paging **(built)**, versions, download, review page, `GET /jobs/{id}`.
 7. Editing: title (database only) and groups (`sync_attributes`), new versions, outline
    preview, profile override.
-8. Operations: `reprepare`, re-index after an embedder change, `gc`, backups.
+8. Operations: `reindex` **(built)**, `reprepare`, `gc`, backups.
 9. Retrieval evaluation: a labelled question set under `data/`, hit rate and MRR.
 10. Answers, the OpenAI-compatible surface, batches, relations and retirements, feedback, CLI.
 

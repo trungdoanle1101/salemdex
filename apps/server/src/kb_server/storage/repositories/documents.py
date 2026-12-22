@@ -145,6 +145,15 @@ class DocumentRepository:
             items=[to_document(row) for row in rows], next_position=next_position
         )
 
+    def list_active(self) -> list[Document]:
+        """Return every active document, oldest first."""
+        rows = self._session.scalars(
+            select(DocumentRow)
+            .where(DocumentRow.status == "active")
+            .order_by(DocumentRow.created_at, DocumentRow.id)
+        ).all()
+        return [to_document(row) for row in rows]
+
     def mark_deleting(self, document_id: uuid.UUID) -> bool:
         """Mark the document to be deleted.
 

@@ -8,12 +8,14 @@ worker's runs before any model loads or database query.
 import logging
 import logging.config
 import os
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from kb_server import manage
+from kb_server.wiring import Services
 
 # nothing listens on port 1; the checks under test never connect
 UNUSED_DATABASE_URL = "postgresql+psycopg://kb:kb@127.0.0.1:1/kb"
@@ -116,3 +118,51 @@ def test_serve_keeps_uvicorns_own_loggers_from_writing_twice() -> None:
 
     assert loggers["uvicorn"]["propagate"] is False
     assert loggers["uvicorn.access"]["propagate"] is False
+
+
+@pytest.fixture
+def on_test_database(services: Services, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Commands run on the test's database, which stays open after them."""
+    monkeypatch.setattr(manage, "load_services", lambda: services)
+    monkeypatch.setattr(manage, "close_services", lambda services: None)
+
+
+@pytest.mark.usefixtures("on_test_database")
+def test_reindex_prints_what_it_queued_and_skipped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manage.main(["reindex", "--all"])
+
+    assert (
+        capsys.readouterr().out
+        == "Queued: 0. Skipped: 0 already waiting, 0 not prepared.\n"
+    )
+
+
+@pytest.mark.usefixtures("on_test_database")
+def test_reindex_exits_with_a_message_for_an_unknown_document() -> None:
+    document_id = uuid.uuid4()
+
+    with pytest.raises(SystemExit) as raised:
+        manage.main(["reindex", str(document_id)])
+
+    assert raised.value.code == f"There's no active document {document_id}."
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [[], ["--all", str(uuid.uuid4())], ["not-an-id"]],
+    ids=["neither", "both", "not an id"],
+)
+def test_reindex_needs_one_document_id_or_all(arguments: list[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        manage.main(["reindex", *arguments])
+
+    assert raised.value.code == 2
+
+
+def test_reindex_says_when_the_database_cant_be_reached(storage: Path) -> None:
+    with pytest.raises(SystemExit) as raised:
+        manage.main(["reindex", "--all"])
+
+    assert str(raised.value.code).startswith("Can't reach the database at ")

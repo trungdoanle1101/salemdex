@@ -264,3 +264,25 @@ def test_a_job_is_deleted_with_its_document(
     session.expire_all()
 
     assert jobs.get(queued.id) is None
+
+
+# has a job waiting
+
+
+def test_a_queued_job_of_a_kind_asked_about_is_found(
+    jobs: JobRepository, queued: IndexingJob
+) -> None:
+    assert jobs.has_queued(queued.document_id, 1, kinds=["prepare", "index"])
+    assert not jobs.has_queued(queued.document_id, 1, kinds=["index"])
+    assert not jobs.has_queued(queued.document_id, 2, kinds=["prepare"])
+    assert not jobs.has_queued(uuid.uuid4(), 1, kinds=["prepare"])
+
+
+def test_a_running_or_finished_job_isnt_waiting(
+    jobs: JobRepository, queued: IndexingJob
+) -> None:
+    jobs.claim(queued.id, now=NOW)
+    assert not jobs.has_queued(queued.document_id, 1, kinds=["prepare"])
+
+    jobs.mark_done(queued.id, now=NOW)
+    assert not jobs.has_queued(queued.document_id, 1, kinds=["prepare"])

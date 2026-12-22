@@ -30,6 +30,7 @@ from kb_server.domain.users import User
 from kb_server.indexing.handlers import JobTools
 from kb_server.indexing.worker import Worker
 from kb_server.services.documents import DocumentService
+from kb_server.services.reindexing import ReindexService
 from kb_server.storage.files import FileStore, prepared_folder
 from kb_server.storage.models import DocumentRow, DocumentVersionRow, IndexingJobRow
 from kb_server.storage.repositories.collections import CollectionRepository
@@ -332,6 +333,7 @@ def test_an_index_job_indexes_the_chunks_and_adds_its_provenance(
     assert recorded["index"] == {
         "embedder": EMBEDDER,
         "index": INDEX_LABEL,
+        "issuer": None,
     }
     assert recorded["preparation"]["profile"] == VN_REGULATION
     assert indexed(index, details)
@@ -392,6 +394,31 @@ def test_a_new_version_keeps_the_old_one_shown_until_it_is_recorded(
     assert {chunk[KbChunks.document_version] for chunk in indexed(index, details)} == {
         2
     }
+
+
+def test_a_document_queued_to_be_indexed_again_is_embedded_and_still_shown(
+    worker: Worker,
+    upload: Upload,
+    session: Session,
+    index: InMemoryIndex,
+    documents: DocumentRepository,
+    jobs: JobRepository,
+) -> None:
+    details = upload()
+    run_until_idle(worker)
+    chunks = indexed(index, details)
+    # As a new, empty collection would be
+    index.delete(where=KbChunks.document_id.eq(details.document.id))
+    assert not indexed(index, details)
+
+    ReindexService(documents=documents, jobs=jobs).reindex_all()
+    session.flush()
+    run_until_idle(worker)
+
+    assert indexed(index, details) == chunks
+    reindexed = documents.get(details.document.id)
+    assert reindexed is not None
+    assert reindexed.indexed_version == 1
 
 
 def test_a_failed_cleanup_leaves_the_job_done_and_logs_only_the_error_type(

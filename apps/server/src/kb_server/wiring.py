@@ -35,6 +35,7 @@ from kb_server.services.collections import CollectionService
 from kb_server.services.documents import DocumentService
 from kb_server.services.groups import GroupService
 from kb_server.services.passwords import Passwords
+from kb_server.services.reindexing import ReindexService
 from kb_server.services.search import SearchService
 from kb_server.services.users import UserService
 from kb_server.settings import Settings
@@ -143,6 +144,12 @@ def build_document_service(session: Session, services: Services) -> DocumentServ
         jobs=JobRepository(session),
         max_upload_bytes=services.settings.max_upload_mb * 1024 * 1024,
         files=services.files,
+    )
+
+
+def build_reindex_service(session: Session) -> ReindexService:
+    return ReindexService(
+        documents=DocumentRepository(session), jobs=JobRepository(session)
     )
 
 
@@ -271,6 +278,7 @@ def open_job_tools(services: Services) -> Generator[JobTools, None, None]:
                 chunk_index=chunk_index,
                 embedder_identity=embedder_identity,
                 index_label=f"qdrant:{settings.qdrant_collection}",
+                issuer=settings.issuer,
             ),
             file_store=services.files,
         )

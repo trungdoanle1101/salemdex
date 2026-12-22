@@ -55,3 +55,13 @@ def test_a_refused_setting_never_prints_the_inputs_which_hold_the_password() -> 
     message = str(refused.value)
     assert "input_value" not in message
     assert "postgresql" not in message
+
+
+def test_no_issuer_is_named_by_default() -> None:
+    assert settings().issuer is None
+
+
+def test_an_issuer_is_trimmed_and_a_blank_one_refused() -> None:
+    assert settings(issuer=" ACME ").issuer == "ACME"
+    with pytest.raises(ValidationError):
+        settings(issuer=" ")

@@ -5,6 +5,7 @@ import logging
 import signal
 import sys
 import threading
+import uuid
 from collections.abc import Callable, Sequence
 from types import FrameType
 from typing import Any
@@ -15,13 +16,19 @@ from pydantic import ValidationError
 from pydantic_settings import SettingsError
 from sqlalchemy.exc import OperationalError
 
-from kb_server.domain.errors import AdminExists, EmailTaken, StoreNotWritable
+from kb_server.domain.errors import (
+    AdminExists,
+    DocumentNotFound,
+    EmailTaken,
+    StoreNotWritable,
+)
 from kb_server.domain.users import MIN_PASSWORD_LEN
 from kb_server.settings import Settings
 from kb_server.storage.files import check_store_writable
 from kb_server.wiring import (
     Services,
     ToolSetupError,
+    build_reindex_service,
     build_services,
     build_user_service,
     build_worker,
@@ -57,6 +64,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     # worker
     commands.add_parser("worker", help="run the indexing jobs until stopped")
 
+    # reindex
+    reindex_parser = commands.add_parser(
+        "reindex",
+        help="queue documents to be embedded and indexed again, for the worker",
+        description=(
+            "Queue index jobs that embed the saved chunks again. Restart the worker "
+            "first if the code or the settings changed: a running one keeps the old."
+        ),
+    )
+    which_documents = reindex_parser.add_mutually_exclusive_group(required=True)
+    which_documents.add_argument(
+        "document_id", nargs="?", type=uuid.UUID, help="one active document's id"
+    )
+    which_documents.add_argument(
+        "--all", action="store_true", help="every active document"
+    )
+
     args = parser.parse_args(argv)
 
     try:
@@ -82,6 +106,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             case "worker":
                 services = load_services()
                 run_worker(services)
+            case "reindex":
+                services = load_services()
+                try:
+                    reindex(services, document_id=args.document_id)
+                finally:
+                    close_services(services)
 
     except KeyboardInterrupt:
         sys.exit(130)
@@ -165,6 +195,27 @@ def run_worker(services: Services) -> None:
         sys.exit(f"Can't reach the database at {url}. Is it running?")
     finally:
         close_services(services)
+
+
+def reindex(services: Services, *, document_id: uuid.UUID | None) -> None:
+    """Queue one document, or every active one when None, to be indexed again."""
+    try:
+        with services.session_factory.begin() as session:
+            service = build_reindex_service(session)
+            counts = (
+                service.reindex_all()
+                if document_id is None
+                else service.reindex(document_id)
+            )
+    except DocumentNotFound:
+        sys.exit(f"There's no active document {document_id}.")
+    except OperationalError:
+        url = services.sql_engine.url.render_as_string(hide_password=True)
+        sys.exit(f"Can't reach the database at {url}. Is it running?")
+    print(
+        f"Queued: {counts.queued}. Skipped: {counts.already_waiting} already waiting, "
+        f"{counts.not_prepared} not prepared."
+    )
 
 
 def load_services() -> Services:

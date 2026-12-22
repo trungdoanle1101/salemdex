@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any, cast
 
@@ -51,6 +52,26 @@ class JobRepository:
             .limit(1)
         )
         return to_indexing_job(row) if row is not None else None
+
+    def has_queued(
+        self, document_id: uuid.UUID, version: int, *, kinds: Collection[JobKind]
+    ) -> bool:
+        """Return whether a job of one of `kinds` is queued for a document version.
+
+        A running job doesn't count: it may have started before what the caller wants
+        picked up.
+        """
+        job_id = self._session.scalar(
+            select(IndexingJobRow.id)
+            .where(
+                IndexingJobRow.document_id == document_id,
+                IndexingJobRow.version == version,
+                IndexingJobRow.kind.in_(kinds),
+                IndexingJobRow.status == "queued",
+            )
+            .limit(1)
+        )
+        return job_id is not None
 
     def claim_next(self, *, now: datetime) -> IndexingJob | None:
         row = self._session.scalar(

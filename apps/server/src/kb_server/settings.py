@@ -15,6 +15,8 @@ type Positive = Annotated[int, Field(gt=0)]
 # naming the model that made its vectors
 type Revision = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 
+type NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
 
 class Settings(BaseSettings):
     """Configuration from KB_* environment variables, or a .env file next to where it runs.
@@ -81,6 +83,9 @@ class Settings(BaseSettings):
     answer_passages: Positive = 5
 
     # worker, index
+    # the organization whose documents these are, as askers name it: written before
+    # each chunk's text for the models to read. Changing it needs kb-server reindex
+    issuer: NonBlank | None = None
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "kb_chunks_v3"
     qdrant_api_key: SecretStr | None = None

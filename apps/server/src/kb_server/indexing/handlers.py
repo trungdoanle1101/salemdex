@@ -135,11 +135,14 @@ class IndexTools:
             provenance; the embedder itself doesn't say.
         index_label: Where that index lives, e.g. "qdrant:kb_chunks", for provenance;
             only the wiring knows it.
+        issuer: The organization the documents belong to, named in each chunk's
+            embedded text; None leaves it out.
     """
 
     chunk_index: Index
     embedder_identity: str
     index_label: str
+    issuer: str | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -149,16 +152,19 @@ class IndexResult:
     Attributes:
         embedder: The model's identity.
         index: The index's label.
+        issuer: The organization named in the embedded texts, or None.
     """
 
     embedder: str
     index: str
+    issuer: str | None
 
-    def provenance(self) -> dict[str, str]:
+    def provenance(self) -> dict[str, str | None]:
         """Plain JSON, for document_versions.provenance["index"]"""
         return {
             "embedder": self.embedder,
             "index": self.index,
+            "issuer": self.issuer,
         }
 
 
@@ -208,13 +214,13 @@ def run_index_job(
         store: Where the version's prepared parts are.
 
     Returns:
-        The model and index, for the version's provenance.
+        The model, index and issuer, for the version's provenance.
 
     Raises:
         PermanentJobError: The version has no prepared parts.
     """
     parts = _load_parts(job, store=store)
-    chunks = _to_index_chunks(parts.chunks, job=job)
+    chunks = _to_index_chunks(parts.chunks, job=job, issuer=tools.issuer)
     tools.chunk_index.replace(
         where=and_(
             KbChunks.document_id.eq(job.document.id),
@@ -228,7 +234,9 @@ def run_index_job(
         job.version.version,
         len(chunks),
     )
-    return IndexResult(embedder=tools.embedder_identity, index=tools.index_label)
+    return IndexResult(
+        embedder=tools.embedder_identity, index=tools.index_label, issuer=tools.issuer
+    )
 
 
 def remove_other_versions(job: ClaimedJob, *, chunk_index: Index) -> None:
@@ -393,16 +401,18 @@ def _load_parts(job: ClaimedJob, *, store: FileStore) -> PreparedParts:
 
 
 def _to_index_chunks(
-    chunks: Sequence[DocChunk], *, job: ClaimedJob
+    chunks: Sequence[DocChunk], *, job: ClaimedJob, issuer: str | None
 ) -> list[IndexChunk]:
     """Return the prepared chunks as `KbChunks` chunks, numbered in document order."""
     return [
-        _to_index_chunk(chunk, position=position, job=job)
+        _to_index_chunk(chunk, position=position, job=job, issuer=issuer)
         for position, chunk in enumerate(chunks)
     ]
 
 
-def _to_index_chunk(chunk: DocChunk, *, position: int, job: ClaimedJob) -> IndexChunk:
+def _to_index_chunk(
+    chunk: DocChunk, *, position: int, job: ClaimedJob, issuer: str | None
+) -> IndexChunk:
     """Return one prepared chunk as the index stores it.
 
     Its id is `uuid5(document_id, "<version>:<position>")`: writing the same version
@@ -414,7 +424,7 @@ def _to_index_chunk(chunk: DocChunk, *, position: int, job: ClaimedJob) -> Index
     return IndexChunk(
         id=uuid.uuid5(job.document.id, f"{job.version.version}:{position}"),
         text=chunk.text,
-        embedded_text=chunk.contextualize(),
+        embedded_text=_embedded_text(chunk, issuer=issuer),
         field_values=[
             KbChunks.access_group_ids.value(sorted(job.group_ids)),
             KbChunks.collection_id.value(job.document.collection_id),
@@ -430,6 +440,18 @@ def _to_index_chunk(chunk: DocChunk, *, position: int, job: ClaimedJob) -> Index
             KbChunks.reading_unit.value(_reading_unit(chunk, position=position)),
         ],
     )
+
+
+def _embedded_text(chunk: DocChunk, *, issuer: str | None) -> str:
+    """Return the text the models read for `chunk`: its issuer, headings, then text.
+
+    Few passages say whose rules they are, so a question naming the organization ("…
+    ở <issuer>?") ranked the passages that happen to name it above the one that
+    answers. With the issuer on every chunk, the name favours none. Only the models
+    read it: the chunk's own text, the one quoted and cited, stays the document's.
+    """
+    text = chunk.contextualize()
+    return text if issuer is None else f"Văn bản nội bộ của {issuer}\n{text}"
 
 
 def _reading_unit(chunk: DocChunk, *, position: int) -> str:

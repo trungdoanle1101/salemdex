@@ -157,11 +157,12 @@ def embedding_index(embedder: RecordingEmbedder) -> InMemoryIndex:
     return index
 
 
-def make_index_tools(chunk_index: Index) -> IndexTools:
+def make_index_tools(chunk_index: Index, *, issuer: str | None = None) -> IndexTools:
     return IndexTools(
         chunk_index=chunk_index,
         embedder_identity=EMBEDDER,
         index_label=INDEX_LABEL,
+        issuer=issuer,
     )
 
 
@@ -934,6 +935,27 @@ def test_each_chunk_embeds_its_text_with_its_headings(
     assert embedder.passages == contextualized
 
 
+def test_each_chunk_embeds_the_issuer_first_and_keeps_its_own_text(
+    store: FileStore,
+    chooser: ProfileChooser,
+    index: InMemoryIndex,
+    embedder: RecordingEmbedder,
+) -> None:
+    job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
+
+    run_index_job(job, tools=make_index_tools(index, issuer="ACME"), store=store)
+
+    _, prepared = load(store, job)
+    with_issuer = [
+        f"Văn bản nội bộ của ACME\n{chunk.contextualize()}" for chunk in prepared
+    ]
+    chunks = indexed(index, job)
+    assert [chunk.embedded_text for chunk in chunks] == with_issuer
+    assert embedder.passages == with_issuer
+    # The text quoted and cited is the document's own
+    assert [chunk.text for chunk in chunks] == [chunk.text for chunk in prepared]
+
+
 def test_chunk_ids_come_from_the_document_version_and_position(
     store: FileStore,
     chooser: ProfileChooser,
@@ -1140,8 +1162,20 @@ def test_the_index_result_names_the_embedder_and_the_index(
 
     provenance = run_index_job(job, tools=tools, store=store).provenance()
 
-    assert provenance == {"embedder": EMBEDDER, "index": INDEX_LABEL}
+    assert provenance == {"embedder": EMBEDDER, "index": INDEX_LABEL, "issuer": None}
     assert json.loads(json.dumps(provenance)) == provenance  # plain JSON
+
+
+def test_the_index_provenance_records_the_issuer(
+    store: FileStore, chooser: ProfileChooser, index: InMemoryIndex
+) -> None:
+    job = stage_prepared(store, text_bytes(REGULATION), chooser=chooser)
+
+    result = run_index_job(
+        job, tools=make_index_tools(index, issuer="ACME"), store=store
+    )
+
+    assert result.provenance()["issuer"] == "ACME"
 
 
 def test_indexing_logs_the_chunk_count_without_document_text(
