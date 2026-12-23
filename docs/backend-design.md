@@ -751,7 +751,7 @@ POST /openai/v1/chat/completions    the conversation in, answer to its last user
          `_ASKING_LAST` in `services/answers.py`): a request then the articles, or the
          articles then an ending such as "có nội dung gì", with at most a document named
          after them, starting with a kind of document ("Quy chế …", "Quy định …"), and
-         an ending particle ("vậy", "ạ"). Why (2026-12-21): phrases matched anywhere
+         "cho tôi" after a request, and an ending particle ("vậy", "ạ"). Why (2026-12-21): phrases matched anywhere
          also quoted "Điều 9 có nói về kiến trúc streaming không? Nếu có, nội dung được
          nêu là gì?", whose question then went unanswered. A wrong quote leaves the
          question unanswered; a miss is only written by the model, as before. So the
@@ -797,6 +797,19 @@ POST /openai/v1/chat/completions    the conversation in, answer to its last user
   text usually holds the main point with its citations. Why a note: a regulation's exception
   often comes last, so a cut-off answer can read as a complete rule. A cut-off reply with no
   text at all (the limit hit while the model was still reasoning) is still a 503.
+- **A written answer passes two checks before it's shown** (`services/guardrails.py`,
+  2026-12-23). A quoted article skips them: its words are the document's own.
+  - **Numbers, logged only:** numbers and "Điều n" in the answer that neither the passages
+    it cites nor the question hold. Code, no model. Not acted on until the logs show how
+    often a report is a real mistake: "12 ngày" written from "mười hai ngày" is reported
+    too. It finds invented numbers, not a right number used wrongly.
+  - **Offensive wording:** the chat model judges the answer, yes or no; yes → a fixed
+    reply, no sources. Stating a rule about insults or harassment isn't offensive, and the
+    prompt says so. A judge that fails lets the answer through, with a warning: the risk is
+    low, so it mustn't stop answers. A check on something serious should do the opposite.
+    Tried on 21 invented answers with `qwen3:4b-instruct`: 1 rude one missed, no false
+    alarm, about 0.1 s each.
+  - Whether the sources support each claim isn't checked: that needs a stronger judge.
 - **The chat model's server must give it room** (Ollama, `gemma4` 8B, tried 2026-12-13).
   Everything shares the model's context window: the system prompt, `KB_ANSWER_PASSAGES`
   passages of up to `KB_CHUNK_WORDS` words, the model's reasoning and the answer. Five

@@ -125,11 +125,22 @@ def search_service_on(
 
 
 def answer_with_fake_model(
-    search_service: SearchService, *, replies: list[ScriptedReply]
+    search_service: SearchService,
+    *,
+    replies: list[ScriptedReply],
+    judge: FakeLlm | None = None,
 ) -> tuple[AnswerService, FakeLlm]:
-    """Return an answer service whose model gives `replies`, and that model."""
+    """Return an answer service whose model gives `replies`, and that model.
+
+    `judge` checks the answers; without one, it finds none offensive.
+    """
     llm = FakeLlm(replies)
-    service = AnswerService(search=search_service, llm=llm, max_output_tokens=256)
+    service = AnswerService(
+        search=search_service,
+        llm=llm,
+        judge=judge or FakeLlm(['{"offensive": false}'] * len(replies)),
+        max_output_tokens=256,
+    )
     return service, llm
 
 

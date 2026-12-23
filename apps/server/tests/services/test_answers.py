@@ -14,6 +14,7 @@ from kb_server.domain.groups import Group
 from kb_server.domain.users import User
 from kb_server.services.answers import (
     NOTHING_FOUND,
+    OFFENSIVE_ANSWER,
     SYSTEM_PROMPT,
     choose_route,
 )
@@ -26,6 +27,7 @@ from salemdex_retrieval import Chunk
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.index import InMemoryIndex
 from salemdex_retrieval.llms import LlmResponse
+from salemdex_retrieval.llms.fake import FakeLlm
 from tests.support import (
     QUESTION,
     SplitInto,
@@ -249,6 +251,11 @@ def test_a_question_asking_for_a_named_articles_content_is_quoted_without_the_mo
         pytest.param("Nội dung Điều 2", id="content first"),
         pytest.param("Hãy liệt kê toàn bộ nội dung của Điều 2.", id="asked politely"),
         pytest.param("Điều 2 có nội dung gì vậy?", id="ending particle"),
+        pytest.param("toàn văn điều 9", id="full text"),
+        pytest.param("Trích toàn văn điều 9 cho tôi.", id="full text for me"),
+        pytest.param("Trích nguyên văn Điều 9 giúp mình nhé", id="word for word"),
+        pytest.param("Hãy trích dẫn Điều 9 Quy chế nhân sự cho tôi", id="cited for me"),
+        pytest.param("Cho tôi biết nội dung đầy đủ của Điều 9", id="full content"),
         pytest.param("Điều 2 và Điều 3 có nội dung gì?", id="two articles"),
         pytest.param(
             "Cho biết nội dung của Điều 2 Quy chế nhân sự", id="document after"
@@ -283,6 +290,10 @@ def test_a_question_asking_only_for_articles_is_routed_to_quote_them(
         pytest.param("Tóm tắt nội dung Điều 2", id="a summary"),
         pytest.param("Nội dung chính của Điều 9 là gì?", id="its main points"),
         pytest.param("Điều 2 áp dụng cho ai?", id="one point"),
+        pytest.param("Trích khoản 2 Điều 9 cho tôi", id="one khoản"),
+        pytest.param("Trích ý chính Điều 9 cho tôi", id="its main points, extracted"),
+        pytest.param("Liệt kê Điều 9 cho nhà thầu", id="narrowed by cho"),
+        pytest.param("Trích Điều 9 cho tôi và tóm tắt", id="for me, and more"),
         pytest.param(NARROW_ARTICLE_QUESTION, id="one point, document by its title"),
         pytest.param("Liệt kê các điều về mật khẩu", id="no article number"),
         pytest.param("Điều 2", id="no request"),
@@ -386,6 +397,63 @@ def test_a_question_naming_an_article_and_asking_more_is_written_from_both(
     assert answer.text == "… [1][2]"
     # Asking more than the article, it's written whatever the split gives
     assert "route general from ranked search, or both" in caplog.text
+
+
+def test_a_written_answer_found_offensive_is_replaced_and_lists_no_sources(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    publish(hr_docs, group_ids=(hr.id,))
+    judge = FakeLlm(['{"offensive": true}'])
+    service, _ = answer_with_fake_model(
+        search_service, replies=["Đồ ngốc [1]."], judge=judge
+    )
+
+    answer = service.answer(reader, QUESTION)
+
+    assert answer.text == OFFENSIVE_ANSWER
+    assert answer.passages == ()
+    assert "Đồ ngốc [1]." in judge.calls[0].messages[0].text
+
+
+def test_a_quoted_article_is_not_judged(
+    search_index: InMemoryIndex,
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+) -> None:
+    _put_article_2_and_another(search_index, publish(hr_docs, group_ids=(hr.id,)), hr)
+    judge = FakeLlm([])
+    service, _ = answer_with_fake_model(search_service, replies=[], judge=judge)
+
+    service.answer(reader, "Điều 2 có nội dung gì?")
+
+    assert judge.calls == []
+
+
+def test_a_number_no_source_holds_is_logged_and_the_answer_kept(
+    search_service: SearchService,
+    publish: Callable[..., Document],
+    reader: Principal,
+    hr: Group,
+    hr_docs: Collection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Điều 12 is on the source line and 5 in the question: only 99 comes from nowhere
+    publish(hr_docs, group_ids=(hr.id,), headings=("Điều 12. Nghỉ phép năm",))
+    reply = "Theo Điều 12, sau 5 năm được 99 ngày [1]."
+    service, _ = answer_with_fake_model(search_service, replies=[reply])
+
+    with caplog.at_level(logging.WARNING, logger="kb_server.services.answers"):
+        answer = service.answer(reader, f"{QUESTION} Sau 5 năm thì sao?")
+
+    assert answer.text == reply
+    assert "numbers in the answer but not its sources: ('99',)" in caplog.text
 
 
 def test_a_follow_up_is_routed_searched_and_answered_as_the_reworded_question(

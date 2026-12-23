@@ -223,7 +223,7 @@ def build_answer_service(
     Args:
         services: What every process builds; its settings are used.
         search_service: Finds the passages each answer is written from.
-        llm: Writes the answers, from `open_chat_llm`.
+        llm: Writes the answers and checks them, from `open_chat_llm`.
 
     Returns:
         The service, built once, not per request.
@@ -232,6 +232,7 @@ def build_answer_service(
     return AnswerService(
         search=search_service,
         llm=llm,
+        judge=llm,
         max_output_tokens=settings.chat_max_output_tokens,
     )
 

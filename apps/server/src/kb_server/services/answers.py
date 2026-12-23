@@ -11,6 +11,7 @@ from kb_server.domain.credentials import Principal
 from kb_server.domain.errors import AnswerUnavailable
 from kb_server.domain.search import Passage
 from kb_server.search.standalone import standalone_question
+from kb_server.services.guardrails import is_offensive, unsupported_numbers
 from kb_server.services.search import SearchService
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.llms import Llm, LlmMessage
@@ -22,6 +23,12 @@ logger = logging.getLogger(__name__)
 NOTHING_FOUND = (
     "Không tìm thấy nội dung nào trong các tài liệu bạn được xem có thể trả lời "
     "câu hỏi này."
+)
+
+# Shown in place of an answer the judge finds offensive
+OFFENSIVE_ANSWER = (
+    "Không thể hiển thị câu trả lời vì có lời lẽ không phù hợp. Hãy thử hỏi lại theo "
+    "cách khác."
 )
 
 # Search ranks by shared words, so the passages can include sections whose names
@@ -91,15 +98,22 @@ _DOCUMENT = (
 )
 
 # Words a question may end with that ask nothing more
-_ENDING_PARTICLE = r"(?: (?:vậy|ạ|thế|nhỉ))?"
+_ENDING_PARTICLE = r"(?: (?:vậy|ạ|thế|nhỉ|nhé))?"
 
-# The request first: "liệt kê điều 9", "cho biết nội dung của điều 9 quy chế x"
+# Words for all of an article's text: "toàn văn", "nội dung đầy đủ"
+_WHOLE_TEXT = r"(?:toàn văn|nguyên văn|toàn bộ|đầy đủ|nội dung)"
+
+# Who a request is for, at its end: "cho tôi", "giúp mình"
+_FOR_THE_ASKER = r"(?: (?:cho|giúp) (?:chúng )?(?:tôi|mình|em))?"
+
+# The request first: "liệt kê điều 9", "trích toàn văn điều 9 cho tôi", "cho biết nội
+# dung của điều 9 quy chế x"
 _ASKING_FIRST = re.compile(
     r"(?:(?:cho (?:tôi |mình )?biết|hãy|xem) )?"
-    r"(?:liệt kê|nội dung|toàn văn|trích dẫn)"
-    r"(?: (?:toàn bộ|đầy đủ))?(?: nội dung)?(?: của)? "
+    rf"(?:liệt kê|trích|trích dẫn|{_WHOLE_TEXT})(?: {_WHOLE_TEXT})*(?: của)? "
     + _ARTICLES
     + _DOCUMENT
+    + _FOR_THE_ASKER
     + _ENDING_PARTICLE
 )
 
@@ -128,6 +142,7 @@ class AnswerService:
         *,
         search: SearchService,
         llm: Llm,
+        judge: Llm,
         max_output_tokens: int,
     ) -> None:
         """Build the service.
@@ -137,11 +152,14 @@ class AnswerService:
                 its statement for answers sets how many ranked passages an answer is
                 written from (`KB_ANSWER_PASSAGES`).
             llm: Writes the answer from them.
+            judge: Checks a written answer for offensive wording; it may be the same
+                model.
             max_output_tokens: The longest answer, in the model's tokens
                 (`KB_CHAT_MAX_OUTPUT_TOKENS`).
         """
         self._search = search
         self._llm = llm
+        self._judge = judge
         self._max_output_tokens = max_output_tokens
 
     def answer(
@@ -182,7 +200,8 @@ class AnswerService:
             when the answer uses it, and an answer citing nothing (a decline, as a
             rule) lists none. Its citations are renumbered in the order they first
             appear, so `[n]` is the n-th of the passages. When nothing is found, a
-            fixed answer saying so, with no passages, and no model call.
+            fixed answer saying so, with no passages, and no model call. A written
+            answer found offensive is replaced by a fixed one.
 
         Raises:
             InvalidRequest: The search refuses the request.
@@ -208,7 +227,9 @@ class AnswerService:
                 answer = _quote(passages)
             # Without one article to quote, it's answered as any other question
             case "whole_article" | "general":
-                answer = self._write_answer(question, passages)
+                answer = self._checked(
+                    self._write_answer(question, passages), question=question
+                )
             case _:
                 assert_never(route)
 
@@ -263,6 +284,25 @@ class AnswerService:
             passages=tuple(cited),
             was_cut_off=response.reached_output_limit,
         )
+
+    def _checked(self, answer: Answer, *, question: str) -> Answer:
+        """Return a written answer once checked, or `OFFENSIVE_ANSWER` in its place.
+
+        Numbers its sources don't hold are only logged, to learn how often they're
+        real mistakes before acting on them.
+        """
+        sources = [question]
+        for passage in answer.passages:
+            sources += [source_line(passage), passage.text]
+        # Safe to log: these are the numbers no document text given here holds
+        if numbers := unsupported_numbers(answer.text, sources=sources):
+            logger.warning("numbers in the answer but not its sources: %s", numbers)
+
+        if is_offensive(
+            answer.text, judge=self._judge, max_output_tokens=self._max_output_tokens
+        ):
+            return Answer(text=OFFENSIVE_ANSWER, passages=(), was_cut_off=False)
+        return answer
 
 
 def choose_route(question: str) -> Route:
