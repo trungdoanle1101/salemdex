@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import assert_never
 
-from salemdex_retrieval.llms.protocol import LlmMessage, LlmResponse, check_messages
+from salemdex_retrieval.llms.base import Llm, LlmMessage, LlmResponse
 
 # One scripted reply: a text the model finished, a whole response (to set
 # `reached_output_limit` or `seconds`), or an exception to raise, such as `LlmError`
@@ -39,11 +39,11 @@ class LlmCall:
     output_schema: Mapping[str, object] | None
 
 
-class FakeLlm:
+class FakeLlm(Llm):
     """An LLM giving the replies it was handed, one per call, in order.
 
-    Like a real adapter, it checks the messages with `check_messages` before anything
-    else. Tests can rely on:
+    `Llm` checks the messages before the fake sees them, as for a real adapter. Tests
+    can rely on:
 
     - the n-th call gets the n-th reply: a `str` as a finished reply that took 0
       seconds, an `LlmResponse` as it is, an exception raised;
@@ -68,19 +68,19 @@ class FakeLlm:
         self._lock = threading.Lock()
         self.calls: list[LlmCall] = []
 
-    def generate(
+    def _generate(
         self,
         messages: Sequence[LlmMessage],
         *,
         system_prompt: str,
         max_output_tokens: int,
-        temperature: float | None = None,
-        output_schema: Mapping[str, object] | None = None,
+        temperature: float | None,
+        output_schema: Mapping[str, object] | None,
     ) -> LlmResponse:
         """Record the call, then give the next reply.
 
         Args:
-            messages: The conversation, as `Llm.generate` requires.
+            messages: The conversation, already checked.
             system_prompt: The instructions, recorded only.
             max_output_tokens: The token limit, recorded only.
             temperature: The temperature, recorded only.
@@ -91,11 +91,9 @@ class FakeLlm:
             The next reply: a `str` as a finished reply, an `LlmResponse` as it is.
 
         Raises:
-            ValueError: `messages` isn't in the order `check_messages` requires.
             AssertionError: No reply is left.
             Exception: The next reply is an exception, such as `LlmError`.
         """
-        check_messages(messages)
         with self._lock:
             self.calls.append(
                 LlmCall(

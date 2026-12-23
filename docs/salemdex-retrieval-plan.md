@@ -343,7 +343,7 @@ A later package, above the engine. First the pieces, then the two designs they s
 
 | Technique | Framework piece | The app supplies |
 |---|---|---|
-| LLM providers | the LLM protocol, in `salemdex_retrieval/llms/` with adapters behind extras, like the embedders: OpenAI-compatible HTTP for local servers (built), Anthropic for Claude (later) | the model per role, and which roles may use a remote one |
+| LLM providers | the `Llm` base class, in `salemdex_retrieval/llms/` with adapters behind extras, like the embedders: OpenAI-compatible HTTP for local servers (built), Anthropic for Claude (later) | the model per role, and which roles may use a remote one |
 | The controller | loops over acyclic statements, budgets (rounds, time), re-checking the final output ([Loops](#loops)). Its first form: `follow_up` in [Composing an answer](#composing-an-answer) | the budgets |
 | Corrective retrieval (CRAG) | grade → rewrite → retry, or abstain | the grading prompt, thresholds |
 | Checking claims | in code first: every statement cited, its numbers found in the evidence, one rewrite, then the passages instead. Later a judge: each claim tied to a passage handle, unsupported ones marked. Its caller: [Composing an answer](#composing-an-answer) | the patterns for its references ("Điều 9"), the judge, a local model |
@@ -621,7 +621,7 @@ The framework gives the mechanism, the app the knowledge.
 | Following links | expand over a field of ids | finding references in text; the kinds (amends, replaces) |
 | Coarse to fine | narrowing one search by another | what the coarse entries are |
 | Time scope | nothing new: a filter on date fields | effective dates, what "in force" means |
-| LLM rerank | a reranker over the LLM protocol | the model |
+| LLM rerank | a reranker over `Llm` | the model |
 
 ## Evaluation
 

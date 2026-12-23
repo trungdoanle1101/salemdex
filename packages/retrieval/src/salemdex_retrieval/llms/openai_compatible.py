@@ -25,12 +25,12 @@ from salemdex_retrieval.checks import (
 )
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.llms import LlmMessage, LlmResponse
-from salemdex_retrieval.llms.protocol import check_messages
+from salemdex_retrieval.llms.base import Llm
 
 _CHAT_COMPLETIONS = "/chat/completions"
 
 
-class OpenAICompatibleLlm:
+class OpenAICompatibleLlm(Llm):
     """An LLM served over OpenAI's chat completions endpoint, by a local server or a
     hosted one.
 
@@ -120,37 +120,35 @@ class OpenAICompatibleLlm:
             else {},
         )
 
-    def generate(
+    def _generate(
         self,
         messages: Sequence[LlmMessage],
         *,
         system_prompt: str,
         max_output_tokens: int,
-        temperature: float | None = None,
-        output_schema: Mapping[str, object] | None = None,
+        temperature: float | None,
+        output_schema: Mapping[str, object] | None,
     ) -> LlmResponse:
         """Return the model's reply to `messages`, following `system_prompt`.
 
         Args:
-            messages: The conversation, in the order `check_messages` requires.
+            messages: The conversation, already checked.
             system_prompt: The instructions, sent as a first `system` message.
             max_output_tokens: The longest reply, sent as `max_tokens`.
             temperature: Sent when given; left out for the model's default.
             output_schema: Sent as a strict `json_schema` response format when
-                given; a server may ignore it, so the caller checks the reply.
+                given; None for free text. A server may ignore it.
 
         Returns:
             The reply's text, unparsed, whether it stopped at the token limit, and how
             long the request took.
 
         Raises:
-            ValueError: `messages` isn't in the order `check_messages` requires.
             LlmError: The request failed or timed out, the server answered with an
                 error status or a response that isn't a chat completion, or the
                 model refused or was stopped by a content filter.
             RuntimeError: The LLM is closed.
         """
-        check_messages(messages)
         body = _request_body(
             messages,
             model=self._model,

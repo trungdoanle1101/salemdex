@@ -13,13 +13,14 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import httpx
 import pytest
 
 from salemdex_retrieval.errors import LlmError
+from salemdex_retrieval.llms.base import Llm, LlmMessage, LlmResponse
 from salemdex_retrieval.llms.openai_compatible import OpenAICompatibleLlm
-from salemdex_retrieval.llms.protocol import Llm, LlmMessage, LlmResponse
 from salemdex_retrieval.rewriters.llm import LlmQueryRewriter
 
 BASE_URL = "http://localhost:11434/v1"
@@ -31,6 +32,14 @@ SCHEMA = {
     "required": ["queries"],
     "additionalProperties": False,
 }
+
+
+@dataclass(frozen=True, kw_only=True)
+class Queries:
+    """What `SCHEMA` describes."""
+
+    queries: list[str]
+
 
 type Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -92,7 +101,7 @@ def llm_on(
 
 
 def ask(llm: Llm, **settings: object) -> LlmResponse:
-    """Send `QUESTION` to `llm`: typed as the protocol, so mypy checks the adapter fits."""
+    """Send `QUESTION` to `llm`: typed as `Llm`, so mypy checks the adapter fits."""
     return llm.generate(
         QUESTION,
         system_prompt="Reword it.",
@@ -164,7 +173,10 @@ def test_a_temperature_is_sent_when_given() -> None:
 def test_a_schema_is_sent_as_a_strict_json_schema_response_format() -> None:
     server = RecordingServer()
 
-    ask(llm_on(server), output_schema=SCHEMA)
+    server.handler = answering(completion('{"queries": ["hạn chót"]}'))
+    llm_on(server).generate_structured(
+        QUESTION, output_type=Queries, system_prompt="Reword it.", max_output_tokens=100
+    )
 
     assert server.bodies[0]["response_format"] == {
         "type": "json_schema",
@@ -572,17 +584,16 @@ def test_a_real_server_says_when_a_reply_reaches_the_token_limit(
 @needs_server
 def test_a_real_server_keeps_to_the_schema(live_llm: OpenAICompatibleLlm) -> None:
     with live_llm:
-        reply = live_llm.generate(
+        reply = live_llm.generate_structured(
             [LlmMessage(role="user", text="how to renew a driving licence")],
+            output_type=Queries,
             system_prompt="Give three rewordings of the question.",
             max_output_tokens=300,
             temperature=0.0,
-            output_schema=SCHEMA,
         )
 
-    parsed = json.loads(reply.text)
-    assert set(parsed) == {"queries"}
-    assert all(isinstance(query, str) for query in parsed["queries"])
+    # A reply that didn't fit would have raised `LlmOutputError`
+    assert reply.value.queries
 
 
 @needs_server

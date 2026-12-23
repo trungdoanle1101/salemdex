@@ -7,8 +7,6 @@ other error is a bug and passes through. The prompts are the app's, in its own
 language; nothing here knows the domain.
 """
 
-import json
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
@@ -20,12 +18,12 @@ from salemdex_retrieval.checks import (
 from salemdex_retrieval.errors import LlmError, RewriteError
 from salemdex_retrieval.llms import Llm, LlmMessage
 
-_MULTI_QUERIES_SCHEMA: Final = {
-    "type": "object",
-    "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
-    "required": ["queries"],
-    "additionalProperties": False,
-}
+
+@dataclass(frozen=True, kw_only=True)
+class _Rewrites:
+    """The reply asked for, whatever the role: `{"queries": [text, …]}`."""
+
+    queries: list[str]
 
 
 class LlmQueryRewriter:
@@ -34,8 +32,7 @@ class LlmQueryRewriter:
 
     The system prompt says which: the same class fills each role, built once per role
     with its own prompt and `max_queries`. It always asks for `{"queries": [text, …]}`
-    by schema, which a backend constraining its output keeps to, and checks the reply
-    anyway, since a server may ignore the schema. The query is sent as the only
+    (`Llm.generate_structured`), and a reply of another shape fails the rewrite. The query is sent as the only
     message, so the prompt must say everything else: what to write, how many texts,
     and the JSON shape, since the schema forces the shape, not good texts within it.
 
@@ -114,17 +111,21 @@ class LlmQueryRewriter:
             then keeps the first `max_queries`.
 
         Raises:
-            RewriteError: The model gave no reply (`LlmError`, chained as the cause),
-                an empty one or one cut off at `max_output_tokens`, or one that isn't
-                JSON of the schema's shape.
+            RewriteError: The model gave no reply, one cut off at
+                `max_output_tokens`, or one that isn't JSON of the shape asked for.
+                The message says which; the `LlmError` is chained as the cause.
         """
-        text = _response_text(
-            query,
-            llm=self._llm,
-            call_settings=self._call_settings,
-            output_schema=_MULTI_QUERIES_SCHEMA,
-        )
-        return _parsed_queries(text)
+        try:
+            response = self._llm.generate_structured(
+                [LlmMessage(role="user", text=query)],
+                output_type=_Rewrites,
+                system_prompt=self._call_settings.system_prompt,
+                max_output_tokens=self._call_settings.max_output_tokens,
+                temperature=self._call_settings.temperature,
+            )
+        except LlmError as error:
+            raise RewriteError(f"the LLM gave no usable reply: {error}") from error
+        return response.value.queries
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -156,71 +157,3 @@ class _CallSettings:
             if not (0 <= temperature <= 1):
                 raise ValueError(f"temperature is {temperature!r}; expected 0.0 to 1.0")
             object.__setattr__(self, "temperature", temperature)
-
-
-def _response_text(
-    query: str,
-    *,
-    llm: Llm,
-    call_settings: _CallSettings,
-    output_schema: Mapping[str, object] | None,
-) -> str:
-    """Return the text of the model's reply to `query`, without whitespace at either
-    end.
-
-    Raises:
-        RewriteError: The model gave no reply (`LlmError`, chained as the cause), one
-            cut off at the token limit, or an empty one.
-    """
-    try:
-        response = llm.generate(
-            [LlmMessage(role="user", text=query)],
-            system_prompt=call_settings.system_prompt,
-            max_output_tokens=call_settings.max_output_tokens,
-            temperature=call_settings.temperature,
-            output_schema=output_schema,
-        )
-    except LlmError as error:
-        raise RewriteError("the LLM gave no reply") from error
-
-    if response.reached_output_limit:
-        raise RewriteError(
-            f"the reply was cut off at {call_settings.max_output_tokens} tokens"
-        )
-
-    text = response.text.strip()
-    if not text:
-        raise RewriteError("the reply is empty")
-
-    return text
-
-
-def _parsed_queries(text: str) -> list[str]:
-    """Return the queries in a reply of the schema's shape, `{"queries": [text, …]}`,
-    unstripped.
-
-    Raises:
-        RewriteError: `text` isn't JSON, or isn't of that shape.
-    """
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise RewriteError("the reply isn't JSON") from error
-
-    if not isinstance(parsed, dict):
-        raise RewriteError(
-            f'expected {{"queries": [text, …]}}, got {type(parsed).__name__}'
-        )
-    if "queries" not in parsed:
-        raise RewriteError('the reply has no "queries"')
-    queries = parsed["queries"]
-    if not isinstance(queries, list):
-        raise RewriteError(
-            f'expected "queries" to be a list of texts, got {type(queries).__name__}'
-        )
-    for position, item in enumerate(queries):
-        if not isinstance(item, str):
-            raise RewriteError(
-                f"queries[{position}] isn't text, got {type(item).__name__}"
-            )
-    return queries

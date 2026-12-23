@@ -1,13 +1,13 @@
 """The messages sent to an LLM: each message's checks, and the order every backend
-accepts (`check_messages`); and what makes two of its replies equal."""
+accepts (`_check_messages`); and what makes two of its replies equal."""
 
 import pytest
 
-from salemdex_retrieval.llms.protocol import (
+from salemdex_retrieval.llms.base import (
     LlmMessage,
     LlmResponse,
     MessageRole,
-    check_messages,
+    _check_messages,
 )
 
 
@@ -63,28 +63,28 @@ def test_a_message_with_a_role_other_than_user_or_assistant_is_refused(
 def test_a_conversation_alternating_from_a_user_message_to_a_user_message_passes(
     roles: tuple[MessageRole, ...],
 ) -> None:
-    check_messages(conversation(*roles))
+    _check_messages(conversation(*roles))
 
 
 def test_a_conversation_can_be_any_sequence() -> None:
-    check_messages(tuple(conversation("user", "assistant", "user")))
+    _check_messages(tuple(conversation("user", "assistant", "user")))
 
 
 def test_an_empty_conversation_is_refused() -> None:
     with pytest.raises(ValueError, match="at least one message"):
-        check_messages([])
+        _check_messages([])
 
 
 def test_a_conversation_starting_with_the_model_is_refused() -> None:
     with pytest.raises(ValueError, match="start with a 'user' message"):
-        check_messages(conversation("assistant", "user"))
+        _check_messages(conversation("assistant", "user"))
 
 
 def test_a_conversation_ending_with_the_model_is_refused_since_it_would_be_prefill() -> (
     None
 ):
     with pytest.raises(ValueError, match="end with a 'user' message"):
-        check_messages(conversation("user", "assistant"))
+        _check_messages(conversation("user", "assistant"))
 
 
 @pytest.mark.parametrize(
@@ -102,7 +102,7 @@ def test_a_conversation_with_two_messages_of_one_role_in_a_row_is_refused(
     roles: tuple[MessageRole, ...],
 ) -> None:
     with pytest.raises(ValueError, match="alternate"):
-        check_messages(conversation(*roles))
+        _check_messages(conversation(*roles))
 
 
 # A reply

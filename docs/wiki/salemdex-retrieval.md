@@ -773,13 +773,39 @@ response = llm.generate(
 print(response.text, response.reached_output_limit, response.seconds)
 ```
 
+To get data instead of text, say what you want as a dataclass:
+
+```python
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, kw_only=True)
+class Verdict:
+    offensive: bool
+
+
+response = llm.generate_structured(
+    [LlmMessage(role="user", text="Have a nice day.")],
+    output_type=Verdict,
+    system_prompt='Say whether the text is offensive: {"offensive": true} or false.',
+    max_output_tokens=50,
+)
+print(response.value.offensive, response.seconds)
+```
+
+Fields can be `str`, `int`, `bool`, a `Literal` of strings, another such dataclass, or a
+`list[X]` or `tuple[X, ...]` of any of these. A reply that is cut off or doesn't fit raises
+`LlmOutputError`, a kind of `LlmError`. Always show the JSON form in the prompt: Ollama, for
+one, holds the model to your fields without telling it what they are.
+
 Close the engine before the LLM: `llm.close()` comes last.
 
 > **An LLM sees whatever you send it.** Keep it local if your documents are restricted.
 
 ### Your own
 
-Any class with the right methods works. There's nothing to inherit from.
+Any class with the right methods works, with nothing to inherit from. Only an LLM is
+different: it inherits from `Llm`, which adds `generate` and `generate_structured`.
 
 | To add | Write | Return |
 |---|---|---|
@@ -787,7 +813,7 @@ Any class with the right methods works. There's nothing to inherit from.
 | a sparse embedder | the same two methods | an id-to-weight mapping per text |
 | a reranker | `score(query, texts)` | a number per text, higher is better |
 | a rewriter | `rewrite(query)`, and a `max_queries` attribute | a list of texts, the best first |
-| an LLM | `generate(messages, …)` | an `LlmResponse` |
+| an LLM | `class MyLlm(Llm)` with `_generate(messages, …, output_schema)` | an `LlmResponse` |
 
 ```python
 class ShoutingRewriter:

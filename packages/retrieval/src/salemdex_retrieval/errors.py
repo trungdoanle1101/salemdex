@@ -60,8 +60,17 @@ class LlmError(Exception):
     The backend couldn't be reached or answered with an error, the call took longer
     than the adapter's timeout, the model refused, or the prompt is longer than the
     model's window. They share one error so a caller catches one; the backend's own
-    error is chained as the cause and tells them apart. A reply that comes but doesn't
-    serve (output that doesn't parse, or is cut off) isn't one: the caller judges it.
+    error is chained as the cause and tells them apart. A reply that comes but can't be
+    read as the type asked for is one too, an `LlmOutputError`. Free text always comes
+    back, even empty or cut off: the caller judges whether it serves.
     A role adapter turns it into its own error, such as `RewriteError`, so it never
     reaches the engine.
+    """
+
+
+class LlmOutputError(LlmError):
+    """Raised when an LLM's reply can't be read as the type asked for.
+
+    It was cut off at the output limit, isn't JSON, or doesn't fit the type. The
+    message says which, and never quotes the reply, which may hold document text.
     """

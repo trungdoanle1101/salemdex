@@ -9,9 +9,9 @@ import pytest
 
 from salemdex_retrieval.engine.stages import Rrf
 from salemdex_retrieval.engine.statements import union
-from salemdex_retrieval.errors import LlmError, RewriteError
+from salemdex_retrieval.errors import LlmError, LlmOutputError, RewriteError
+from salemdex_retrieval.llms.base import LlmMessage, LlmResponse
 from salemdex_retrieval.llms.fake import FakeLlm, LlmCall, ScriptedReply
-from salemdex_retrieval.llms.protocol import LlmMessage, LlmResponse
 from salemdex_retrieval.rewriters.llm import LlmQueryRewriter
 from tests.engine.test_engine import PUBLIC
 from tests.engine.test_rewrites import (
@@ -129,8 +129,8 @@ def test_the_rewriter_declares_the_max_queries_it_was_built_with() -> None:
 # How the model fails
 
 FAILED_REPLIES = [
-    pytest.param(LlmError("timed out"), "no reply", id="no reply"),
-    pytest.param("  ", "empty", id="an empty reply"),
+    pytest.param(LlmError("timed out"), "timed out", id="no reply"),
+    pytest.param("  ", "is empty", id="an empty reply"),
     pytest.param(
         LlmResponse(
             text='{"queries": ["cấp lại', reached_output_limit=True, seconds=0.0
@@ -142,11 +142,13 @@ FAILED_REPLIES = [
     pytest.param('```json\n{"queries": ["a"]}\n```', "isn't JSON", id="fenced"),
     pytest.param('["a", "b"]', "got list", id="a list, not an object"),
     pytest.param('"a"', "got str", id="a str, not an object"),
-    pytest.param('{"rewordings": ["a"]}', 'no "queries"', id="another key"),
-    pytest.param('{"queries": "a"}', "a list of texts, got str", id="a str"),
-    pytest.param('{"queries": 3}', "a list of texts, got int", id="a number"),
+    pytest.param('{"rewordings": ["a"]}', r"missing \['queries'\]", id="another key"),
+    pytest.param('{"queries": "a"}', "queries isn't a list, got str", id="a str"),
+    pytest.param('{"queries": 3}', "queries isn't a list, got int", id="a number"),
     pytest.param(
-        '{"queries": ["a", 3]}', r"queries\[1\] isn't text", id="a number among"
+        '{"queries": ["a", 3]}',
+        r"queries\[1\] has the wrong type: int",
+        id="a number among",
     ),
 ]
 
@@ -162,17 +164,17 @@ def test_a_reply_without_the_schemas_shape_fails_the_rewrite(
 def test_no_reply_from_the_model_fails_the_rewrite_with_the_cause_chained() -> None:
     unreachable = LlmError("the server can't be reached")
 
-    with pytest.raises(RewriteError, match="no reply") as raised:
+    with pytest.raises(RewriteError, match="can't be reached") as raised:
         hyde(FakeLlm([unreachable])).rewrite(QUERY)
 
     assert raised.value.__cause__ is unreachable
 
 
-def test_a_reply_that_isnt_json_is_chained_as_the_cause() -> None:
+def test_a_reply_that_doesnt_fit_is_chained_as_the_cause() -> None:
     with pytest.raises(RewriteError) as raised:
         rewordings(FakeLlm(["not json"])).rewrite(QUERY)
 
-    assert isinstance(raised.value.__cause__, json.JSONDecodeError)
+    assert isinstance(raised.value.__cause__, LlmOutputError)
 
 
 def test_an_empty_reply_cut_off_at_the_token_limit_is_reported_as_cut_off() -> None:

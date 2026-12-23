@@ -2,19 +2,24 @@
 adapter makes."""
 
 import threading
+from dataclasses import dataclass
 
 import pytest
 
 from salemdex_retrieval.errors import LlmError
+from salemdex_retrieval.llms.base import Llm, LlmMessage, LlmResponse
 from salemdex_retrieval.llms.fake import FakeLlm, LlmCall
-from salemdex_retrieval.llms.protocol import Llm, LlmMessage, LlmResponse
 
 QUESTION = [LlmMessage(role="user", text="thời hạn nộp hồ sơ")]
-SCHEMA = {"type": "object", "properties": {"queries": {"type": "array"}}}
+
+
+@dataclass(frozen=True, kw_only=True)
+class Verdict:
+    offensive: bool
 
 
 def ask(llm: Llm) -> LlmResponse:
-    """Send `QUESTION` to `llm`: typed as the protocol, so mypy checks the fake fits."""
+    """Send `QUESTION` to `llm`: typed as `Llm`, so mypy checks the fake fits."""
     return llm.generate(QUESTION, system_prompt="Reword it.", max_output_tokens=100)
 
 
@@ -55,7 +60,7 @@ def test_an_exception_reply_is_raised() -> None:
 
 
 def test_every_call_is_recorded_with_its_arguments_as_given() -> None:
-    llm = FakeLlm(["one", "two"])
+    llm = FakeLlm(["one", '{"offensive": true}'])
     few_shot = [
         LlmMessage(role="user", text="example"),
         LlmMessage(role="assistant", text="reworded example"),
@@ -63,12 +68,12 @@ def test_every_call_is_recorded_with_its_arguments_as_given() -> None:
     ]
 
     ask(llm)
-    llm.generate(
+    llm.generate_structured(
         few_shot,
+        output_type=Verdict,
         system_prompt="Give rewordings.",
         max_output_tokens=200,
         temperature=0.0,
-        output_schema=SCHEMA,
     )
 
     assert llm.calls == [
@@ -84,7 +89,12 @@ def test_every_call_is_recorded_with_its_arguments_as_given() -> None:
             system_prompt="Give rewordings.",
             max_output_tokens=200,
             temperature=0.0,
-            output_schema=SCHEMA,
+            output_schema={
+                "type": "object",
+                "properties": {"offensive": {"type": "boolean"}},
+                "required": ["offensive"],
+                "additionalProperties": False,
+            },
         ),
     ]
 

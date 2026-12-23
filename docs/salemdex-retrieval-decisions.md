@@ -2232,13 +2232,13 @@ several, and the reranker reads every chunk too.
   decides how many passages fit its context when an answer is assembled, not how long a
   chunk is.
 
-### The LLM protocol and the rewriters over it
+### `Llm` and the rewriters over it
 
-- **The rewriter protocol and the LLM protocol under it** (built 2026-12-03 and
-  2026-12-04):
+- **The rewriter protocol and `Llm` under it** (built 2026-12-03 and 2026-12-04; `Llm` a
+  base class since 2026-12-23):
   - **Two layers.** The engine calls only role protocols, named by what they do
-    (`QueryRewriter`, which decomposes too, and `Reranker`); the LLM
-    protocol is one way to fill a role, which the engine never sees. Role adapters
+    (`QueryRewriter`, which decomposes too, and `Reranker`); an
+    `Llm` is one way to fill a role, which the engine never sees. Role adapters
     (`LlmQueryRewriter`) pair an `Llm` with the app's prompt, so prompts in the domain's
     language never enter the engine. It covers every call where a model writes text:
     rewrites, decomposition, a generative rerank, judges, answers. Not embeddings (text
@@ -2246,22 +2246,42 @@ several, and the reranker reads every chunk too.
     probabilities (a local cross-encoder; chat APIs don't give them).
   - **Where it lives: `salemdex_retrieval/llms/`**, as the embedders' protocols do, with
     adapters behind extras. The rewriters and the LLM judges both need it, and an agents
-    package will import retrieval anyway. It's a `Protocol`, so adapters fit it by shape
-    without importing it: moving it to a shared package when agents arrive breaks none.
+    package will import retrieval anyway.
     `llms/` imports no role; the roles' adapters live with their roles
     (`rewriters/llm.py`), as `rerankers/huggingface.py` does.
-  - **The call:** `generate(messages, *, system_prompt, max_output_tokens, temperature,
-    output_schema) -> LlmResponse(text, reached_output_limit, seconds)`.
+  - **A base class, not a `Protocol`** (2026-12-23): callers use `generate` for text and
+    `generate_structured` for data, and an adapter writes only `_generate` (the template
+    method pattern). Why: a schema written by hand came with a parser written by hand,
+    in the rewriter and again in the server, and nothing made the two agree. Turning a
+    dataclass into a schema and a reply into its value is the same for every backend, so
+    it belongs with `Llm`, where a caller finds it, as does checking the messages, which
+    each adapter had to remember. The price: an adapter must inherit. The other roles
+    stay protocols, having nothing to share. Rejected: a function beside the protocol
+    (harder to find, and `output_schema` stays in the caller's API); one `generate` for
+    both (a cut-off text still serves, a cut-off value never does).
+  - **The calls:** `generate(messages, *, system_prompt, max_output_tokens, temperature)
+    -> LlmResponse(text, reached_output_limit, seconds)`, and `generate_structured(…,
+    output_type) -> StructuredResponse(value, seconds)`.
     - Messages are `user` and `assistant` turns, so few-shot answers and, later,
-      conversations are real turns; `check_messages` holds the order every backend
-      takes (from a user turn to a user turn, alternating). The system prompt is its own
+      conversations are real turns; `Llm` checks the order every backend takes
+      (from a user turn to a user turn, alternating) before the adapter is called. The system prompt is its own
       argument: backends place it differently, and it comes once.
     - `max_output_tokens` is required, so every call bounds its own work and a
       generation can't run until the deadline and hold its pool thread.
-    - `output_schema` is a plain JSON Schema, in the subset every backend takes; each
-      adapter wraps it as its backend expects. The reply comes back as text: the role
-      parses and checks it, since only the role knows what a usable reply is, and a
-      server may ignore the schema.
+    - `output_type` is a dataclass of `str`, `int`, `bool`, `Literal` strings, nested
+      dataclasses, lists and `tuple[X, ...]`, which become a JSON Schema in the subset every backend takes. Not Pydantic: the
+      package has no required dependency, and these types cover its uses; needing more
+      is the time to switch, not to grow this. A type it can't take is a `TypeError`
+      before the call. The reply is checked, since a server may ignore the schema, and
+      never converted ("false" would become true).
+    - A reply that is cut off or doesn't fit raises `LlmOutputError`, an `LlmError`, so
+      a caller catches one error. It never quotes the reply. `StructuredResponse` has no
+      `reached_output_limit`, which would always be false.
+    - The form isn't added to the prompt. Ollama constrains the output without showing
+      the model the schema (checked 2026-12-23: the prompt's token count doesn't
+      change), so the prompt must show the form itself. Without it `qwen3:4b-instruct`
+      took a request for a whole article for a general question, and with a prompt
+      unrelated to the field wrote only spaces up to the limit.
     - `seconds` (2026-12-17) is how long the caller waited, loading and queueing
       included. Each adapter measures it and it has no default, so none can forget, and
       callers time nothing themselves. A failed call raises, so it has no time.

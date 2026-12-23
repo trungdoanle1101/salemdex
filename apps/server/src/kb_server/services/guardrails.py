@@ -4,12 +4,12 @@ Each looks for one thing: a number the sources don't hold, or offensive wording.
 quoted article needs neither: its words are the document's own.
 """
 
-import json
 import logging
 import re
 import time
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from salemdex_retrieval.errors import LlmError
 from salemdex_retrieval.llms import Llm, LlmMessage
@@ -98,12 +98,12 @@ Câu trả lời: Hỏi thế mà cũng hỏi, đúng là đồ đần độn.
 {"offensive": true}
 """
 
-_OFFENSIVE_SCHEMA = {
-    "type": "object",
-    "properties": {"offensive": {"type": "boolean"}},
-    "required": ["offensive"],
-    "additionalProperties": False,
-}
+
+@dataclass(frozen=True, kw_only=True)
+class _OffensiveVerdict:
+    """The judge's reply: the JSON form `OFFENSIVE_PROMPT` describes."""
+
+    offensive: bool
 
 
 def is_offensive(text: str, *, judge: Llm, max_output_tokens: int) -> bool:
@@ -121,12 +121,12 @@ def is_offensive(text: str, *, judge: Llm, max_output_tokens: int) -> bool:
     """
     started = time.monotonic()
     try:
-        response = judge.generate(
+        response = judge.generate_structured(
             [LlmMessage(role="user", text=f"Câu trả lời: {text}")],
+            output_type=_OffensiveVerdict,
             system_prompt=OFFENSIVE_PROMPT,
             max_output_tokens=max_output_tokens,
             temperature=0.0,
-            output_schema=_OFFENSIVE_SCHEMA,
         )
     except LlmError as error:
         # The type only: the cause's message could quote the answer
@@ -136,22 +136,6 @@ def is_offensive(text: str, *, judge: Llm, max_output_tokens: int) -> bool:
             time.monotonic() - started,
         )
         return False
-    verdict = _verdict(response.text)
-    if verdict is None:
-        logger.warning(
-            "the offensive check gave no verdict, the answer is shown, in %.1f s",
-            response.seconds,
-        )
-        return False
-    logger.info("the offensive check said %s in %.1f s", verdict, response.seconds)
-    return verdict
-
-
-def _verdict(reply: str) -> bool | None:
-    """Return the verdict in the judge's reply, or None when it holds none."""
-    try:
-        parsed = json.loads(reply)
-    except json.JSONDecodeError:
-        return None
-    verdict = parsed.get("offensive") if isinstance(parsed, dict) else None
-    return verdict if isinstance(verdict, bool) else None
+    offensive = response.value.offensive
+    logger.info("the offensive check said %s in %.1f s", offensive, response.seconds)
+    return offensive
