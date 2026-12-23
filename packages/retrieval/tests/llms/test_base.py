@@ -1,5 +1,7 @@
 """The messages sent to an LLM: each message's checks, and the order every backend
-accepts (`_check_messages`); and what makes two of its replies equal."""
+accepts (`_check_messages`); the token limit; and what makes two of its replies equal."""
+
+from dataclasses import dataclass
 
 import pytest
 
@@ -9,6 +11,7 @@ from salemdex_retrieval.llms.base import (
     MessageRole,
     _check_messages,
 )
+from salemdex_retrieval.llms.fake import FakeLlm
 
 
 def conversation(*roles: MessageRole) -> list[LlmMessage]:
@@ -103,6 +106,35 @@ def test_a_conversation_with_two_messages_of_one_role_in_a_row_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match="alternate"):
         _check_messages(conversation(*roles))
+
+
+# The token limit
+
+
+@dataclass(frozen=True, kw_only=True)
+class Verdict:
+    offensive: bool
+
+
+@pytest.mark.parametrize("tokens", [0, -1, True, 2.5, "20"])
+def test_a_token_limit_that_isnt_a_positive_int_is_refused_before_the_call(
+    tokens: int,
+) -> None:
+    # Ollama takes -1 for no limit at all, and a server's refusal would be an
+    # `LlmError`, which callers fall back on: a mistake in their code would stay hidden
+    llm = FakeLlm(["never given"])
+
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        llm.generate(conversation("user"), system_prompt="", max_output_tokens=tokens)
+    with pytest.raises(ValueError, match="max_output_tokens"):
+        llm.generate_structured(
+            conversation("user"),
+            output_type=Verdict,
+            system_prompt="",
+            max_output_tokens=tokens,
+        )
+
+    assert llm.calls == []
 
 
 # A reply

@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from salemdex_retrieval.checks import to_stripped_str
+from salemdex_retrieval.checks import check_positive_int, to_stripped_str
 from salemdex_retrieval.errors import LlmOutputError
 from salemdex_retrieval.llms._structured import json_schema_of, parse_text
 
@@ -157,13 +157,15 @@ class Llm(ABC):
             The reply: its text, whether it was cut off, and how long it took.
 
         Raises:
-            ValueError: `messages` isn't in the order above.
+            ValueError: `messages` isn't in the order above, or `max_output_tokens`
+                isn't a positive `int`.
             LlmError: The backend gave no usable reply: it couldn't be reached,
                 answered with an error, took longer than the adapter's timeout or
                 refused, or the prompt is longer than the model's window. The
                 backend's own error is chained as the cause.
         """
         _check_messages(messages)
+        check_positive_int(max_output_tokens, name="max_output_tokens")
         return self._generate(
             messages,
             system_prompt=system_prompt,
@@ -206,7 +208,8 @@ class Llm(ABC):
             The value and how long it took.
 
         Raises:
-            ValueError: `messages` isn't in the order `generate` requires.
+            ValueError: `messages` isn't in the order `generate` requires, or
+                `max_output_tokens` isn't a positive `int`.
             TypeError: `output_type` isn't a dataclass, or has a field of another
                 type; raised before the model is called.
             LlmOutputError: The reply was cut off, isn't JSON or doesn't fit the type.
@@ -214,6 +217,7 @@ class Llm(ABC):
             LlmError: The backend gave no usable reply, as for `generate`.
         """
         _check_messages(messages)
+        check_positive_int(max_output_tokens, name="max_output_tokens")
         llm_response = self._generate(
             messages,
             system_prompt=system_prompt,
@@ -244,7 +248,8 @@ class Llm(ABC):
             messages: The conversation, already checked: it starts and ends with a
                 `"user"` message, the roles alternating.
             system_prompt: The instructions, placed where the backend expects them.
-            max_output_tokens: The limit the backend must stop the model at.
+            max_output_tokens: The limit the backend must stop the model at, already
+                checked: at least 1.
             temperature: Sent when given; None leaves the model's default.
             output_schema: A JSON Schema to constrain the output to, wrapped as the
                 backend expects; None for free text. It uses `object`, `array`,
