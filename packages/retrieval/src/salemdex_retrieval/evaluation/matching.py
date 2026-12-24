@@ -1,10 +1,4 @@
-"""What "a chunk holds a quote" means, in one place.
-
-A chunk holds a quote when it matches the quote's `where` and its text, never its
-embedded text, contains the quote's once both are normalised (`normalize_text`). The
-quote judge and the quote occurrences both match through `QuoteMatcher`, so they can't
-disagree about whether a chunk holds a quote.
-"""
+"""Checking whether a chunk holds a quote."""
 
 import unicodedata
 from collections.abc import Callable
@@ -18,13 +12,11 @@ from salemdex_retrieval.filters import build_chunk_matcher
 
 @dataclass(frozen=True, kw_only=True)
 class QuoteMatcher:
-    """A quote prepared once for matching many chunks.
-
-    Its text is normalised and its `where` built into a matcher once, not for every chunk.
+    """A quote, ready to be looked for in many chunks.
 
     Attributes:
         text: The quote's text, normalised.
-        chunk_matcher: Tells whether a chunk sits where the quote may (its `where`).
+        chunk_matcher: Returns whether a chunk is one that may hold the quote.
 
     Example:
         matcher = QuoteMatcher.from_quote(quote)
@@ -36,13 +28,13 @@ class QuoteMatcher:
 
     @classmethod
     def from_quote(cls, quote: Quote) -> Self:
-        """Return the matcher for `quote`.
+        """Return the matcher of a quote.
 
         Args:
-            quote: The quote, its `where` already checked against the chunks' schema.
+            quote: The quote.
 
         Returns:
-            The matcher, ready for any number of chunks.
+            The matcher.
         """
         return cls(
             text=normalize_text(quote.text),
@@ -50,20 +42,17 @@ class QuoteMatcher:
         )
 
     def found_in_chunk(self, chunk: Chunk, *, normalized_text: str) -> bool:
-        """Return whether `chunk` holds the quote: in its place, and in its text.
+        """Return whether a chunk holds the quote.
 
         Args:
-            chunk: The chunk to look in.
-            normalized_text: The chunk's text, normalised with `normalize_text` once by
-                the caller, so it isn't repeated for every quote.
+            chunk: The chunk.
+            normalized_text: The chunk's text, from `normalize_text`.
 
         Returns:
-            Whether the chunk matches the quote's `where` and its text contains the
-            quote's.
+            True if the chunk is one that may hold the quote, and its text does.
 
         Raises:
-            SchemaMismatchError: The quote's `where` names a field the chunk holds no
-                value for.
+            SchemaMismatchError: The quote's filter uses a field the chunk doesn't have.
         """
         # The place first: reading a field is cheaper than searching the text
         chunk_matched = self.chunk_matcher(chunk)
@@ -71,17 +60,16 @@ class QuoteMatcher:
 
 
 def normalize_text(text: str) -> str:
-    """Return `text` as quotes and chunks are compared: composed, folded, spaced.
+    """Return a text in the form used to compare quotes with chunks.
 
-    Composed into NFC, case-folded, and every run of whitespace a single space, so a
-    quote typed with decomposed accents, in another case, or across a line break still
-    matches. Diacritics and punctuation are kept: they change meaning.
+    Case, spacing and line breaks no longer matter, nor does how accents are encoded.
+    Accents and punctuation are kept, because they change the meaning.
 
     Args:
-        text: A quote's or a chunk's text.
+        text: The text of a quote or a chunk.
 
     Returns:
-        The text, normalised.
+        The normalised text.
 
     Example:
         normalize_text("Được  CHO   phép")   # "được cho phép"

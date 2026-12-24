@@ -1,19 +1,4 @@
-"""Where each gold quote occurs in the corpus, found before any statement runs.
-
-A quote that no chunk holds makes its question's score meaningless: every passage would
-be judged unrelated, and a label problem would count as a retrieval miss. So each quote
-is looked for in every chunk first, in its place and elsewhere:
-
-- found in place: fine;
-- found only elsewhere: its `where` is wrong, most likely the app's mapping from its
-  documents to their ids;
-- found nowhere: its text isn't the document's, it's split across two chunks, or its
-  document isn't in the corpus.
-
-A record is per quote, not per chunk, so it says which alternative of a key point is
-broken; a judgment can't. Records hold ids and positions, never text, so they can be
-logged.
-"""
+"""Finding where each quote is in the documents."""
 
 import uuid
 from collections.abc import Iterable
@@ -26,20 +11,18 @@ from salemdex_retrieval.evaluation.questions import Question
 
 @dataclass(frozen=True, kw_only=True)
 class QuoteOccurrences:
-    """Where one gold quote occurs among the corpus's chunks.
+    """Where one quote was found.
 
-    The quote is named by its question and its positions, not held, since its text is
-    the document's.
+    It holds ids and positions, never text, so it's safe to log.
 
     Attributes:
-        question_id: The id of the question the quote belongs to.
-        key_point: The position of the quote's key point in the question's
-            `key_points`.
-        quote: The quote's position in that key point's `quotes`.
-        chunk_ids_in_place: The chunks matching the quote's `where` whose text holds
-            it, in corpus order; empty when it isn't found.
-        chunk_ids_elsewhere: The chunks outside its `where` whose text holds it, in
-            corpus order: copies of the text elsewhere, or a sign the `where` is wrong.
+        question_id: The id of the quote's question.
+        key_point: The position of the quote's key point in the question.
+        quote: The position of the quote in the key point.
+        chunk_ids_in_place: The chunks that hold the quote, among those its filter
+            allows.
+        chunk_ids_elsewhere: Other chunks that hold it. If it's found only there, its
+            filter is probably wrong.
     """
 
     question_id: str
@@ -50,34 +33,30 @@ class QuoteOccurrences:
 
     @property
     def is_found(self) -> bool:
-        """Whether some chunk in the quote's place holds it."""
+        """Whether the quote was found where its filter allows."""
         return bool(self.chunk_ids_in_place)
 
 
 def find_quote_occurrences(
     questions: Iterable[Question], *, chunks: Iterable[Chunk]
 ) -> list[QuoteOccurrences]:
-    """Return where every quote of `questions` occurs among `chunks`.
+    """Look for every quote of a question set in the chunks.
 
-    Each quote is prepared once and each chunk's text normalised once, then every quote
-    is looked for in every chunk. It trusts the evaluator's checks: question ids are
-    unique (a second question with an id would replace the first's quotes), and each
-    quote's `where` fits the chunks' schema.
+    A quote found nowhere was copied wrongly, is split between two chunks, or comes from
+    a document that isn't there.
 
     Args:
-        questions: The questions whose quotes to look for; an unanswerable question has
-            none.
-        chunks: The corpus, e.g. `index.find(where=Everything())`.
+        questions: The questions. Their ids must be unique.
+        chunks: The chunks to look in.
 
     Returns:
-        One record per quote, in question order, then key point, then quote.
+        One record per quote, in the order of the questions.
 
     Raises:
-        SchemaMismatchError: A quote's `where` names a field a chunk holding its text
-            has no value for: it wasn't checked against the chunks' schema.
+        SchemaMismatchError: A quote's filter uses a field that a chunk doesn't have.
 
     Example:
-        occurrences = find_quote_occurrences(questions, chunks=index.find(where=Everything()))
+        occurrences = find_quote_occurrences(questions, chunks=chunks)
         broken = [found for found in occurrences if not found.is_found]
     """
     quote_matchers = {

@@ -1,17 +1,4 @@
-"""Two runs compared question by question: which questions a change helped or hurt.
-
-A scorecard says how well one run did overall; a comparison says where two runs
-differ, so a developer can look at the questions a change moved. Each question's
-outcome is its first evidence rank within a cut-off `k`, the rank every scorecard
-metric reads, graded by one `GradedUnit` on both cards: a window that holds evidence
-and a ranked chunk that holds it are different outcomes, so a comparison never pairs
-one with the other. The questions improved and worsened at `k` are exactly the ones
-that make up the difference in the two cards' mean reciprocal rank at `k`, graded by
-the same unit.
-
-Both cards come from one assessment, so the two runs are graded alike: the same judge,
-the same judged depth, and the same questions.
-"""
+"""Comparing two runs, question by question."""
 
 from __future__ import annotations
 
@@ -23,17 +10,14 @@ from salemdex_retrieval.evaluation.scorecard import GradedUnit, Scorecard
 
 @dataclass(frozen=True, kw_only=True)
 class RankChange:
-    """Where one question's first evidence ranked in each run, within a cut-off.
-
-    A smaller rank is better, and None, no evidence within the cut-off, is
-    worst.
+    """Where the first evidence for a question ranked in two runs.
 
     Attributes:
-        question: The question, whole.
-        baseline_rank: The baseline's first evidence rank, from 1; None if no
-            passage held evidence within the cut-off.
-        candidate_rank: The candidate's first evidence rank, from 1; None if no
-            passage held evidence within the cut-off.
+        question: The question.
+        baseline_rank: The rank in the baseline, from 1, or None if there was no
+            evidence.
+        candidate_rank: The rank in the candidate, from 1, or None if there was no
+            evidence.
 
     Example:
         for change in comparison.questions_worsened_at(5, graded_unit="window"):
@@ -46,14 +30,14 @@ class RankChange:
 
     @property
     def is_improvement(self) -> bool:
-        """Whether the candidate ranks evidence higher, or alone finds some."""
+        """Whether the candidate ranks the evidence higher, or alone finds it."""
         if self.candidate_rank is None:
             return False
         return self.baseline_rank is None or self.candidate_rank < self.baseline_rank
 
     @property
     def is_regression(self) -> bool:
-        """Whether the candidate ranks evidence lower, or alone misses it."""
+        """Whether the candidate ranks the evidence lower, or alone misses it."""
         if self.baseline_rank is None:
             return False
         return self.candidate_rank is None or self.baseline_rank < self.candidate_rank
@@ -61,18 +45,14 @@ class RankChange:
 
 @dataclass(frozen=True, kw_only=True)
 class Comparison:
-    """Two runs' scorecards, compared question by question.
+    """Two runs compared, question by question.
 
-    Build it with `Evaluator.compare`, which scores both runs on one assessment; built
-    directly, nothing checks that the two cards can be compared.
-
-    Every method with a cut-off `k` lists the answerable questions only, in question
-    order, and refuses a `k` either card refuses: one that isn't a positive `int` or
-    is past the judged depth, or a card with no answerable question.
+    Build one with `Evaluator.compare`. It counts only the questions that the documents
+    can answer.
 
     Attributes:
-        candidate: The card of the run being tried, e.g. with a rerank.
-        baseline: The card of the run it's measured against.
+        candidate: The scores of the run being tried.
+        baseline: The scores of the run it's compared with.
 
     Example:
         comparison = evaluator.compare(reranked, baseline=dense, assessment=assessment)
@@ -86,19 +66,22 @@ class Comparison:
     def questions_improved_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[RankChange, ...]:
-        """Return the questions whose evidence the candidate ranks higher within `k`.
+        """Return the questions that the candidate does better on.
 
-        Found by the candidate and missed by the baseline counts, and so does any move
-        up within `k`: 3 → 1 at `k=1` and at `k=3`, but 3 → 2 only at `k=3`.
+        Its first evidence in the top `k` ranks higher than the baseline's, or only the
+        candidate has any.
 
         Args:
-            k: The cut-off: how many of each question's top passages to read.
-            graded_unit: What is graded at each rank, on both cards alike: `"window"`
-                or `"chunk"` (see `GradedUnit`).
+            k: How many of the top passages to look at.
+            graded_unit: What to look at in each passage: `"window"` for all its chunks,
+                or `"chunk"` for the ranked chunk only.
+
+        Returns:
+            The questions, with both ranks.
 
         Raises:
-            ValueError: `k` isn't a positive `int` or is past the judged depth, or the
-                cards have no answerable question.
+            ValueError: `k` isn't a positive `int` or is above the judged depth, or
+                there is no answerable question.
         """
         return tuple(
             change
@@ -109,19 +92,22 @@ class Comparison:
     def questions_worsened_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[RankChange, ...]:
-        """Return the questions whose evidence the candidate ranks lower within `k`.
+        """Return the questions that the candidate does worse on.
 
-        Found by the baseline and missed by the candidate counts, and so does any
-        move down within `k`.
+        Its first evidence in the top `k` ranks lower than the baseline's, or only the
+        baseline has any.
 
         Args:
-            k: The cut-off: how many of each question's top passages to read.
-            graded_unit: What is graded at each rank, on both cards alike: `"window"`
-                or `"chunk"` (see `GradedUnit`).
+            k: How many of the top passages to look at.
+            graded_unit: What to look at in each passage: `"window"` for all its chunks,
+                or `"chunk"` for the ranked chunk only.
+
+        Returns:
+            The questions, with both ranks.
 
         Raises:
-            ValueError: `k` isn't a positive `int` or is past the judged depth, or the
-                cards have no answerable question.
+            ValueError: `k` isn't a positive `int` or is above the judged depth, or
+                there is no answerable question.
         """
         return tuple(
             change
@@ -132,19 +118,21 @@ class Comparison:
     def questions_unchanged_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[RankChange, ...]:
-        """Return the questions both runs rank alike within the top `k`.
+        """Return the questions that both runs do equally well on.
 
-        The same rank, or missed by both: a question missed by both is listed here,
-        so the three lists together hold every answerable question once.
+        Their first evidence in the top `k` has the same rank, or neither has any.
 
         Args:
-            k: The cut-off: how many of each question's top passages to read.
-            graded_unit: What is graded at each rank, on both cards alike: `"window"`
-                or `"chunk"` (see `GradedUnit`).
+            k: How many of the top passages to look at.
+            graded_unit: What to look at in each passage: `"window"` for all its chunks,
+                or `"chunk"` for the ranked chunk only.
+
+        Returns:
+            The questions, with both ranks.
 
         Raises:
-            ValueError: `k` isn't a positive `int` or is past the judged depth, or the
-                cards have no answerable question.
+            ValueError: `k` isn't a positive `int` or is above the judged depth, or
+                there is no answerable question.
         """
         return tuple(
             change
@@ -153,12 +141,16 @@ class Comparison:
         )
 
     def for_tag(self, tag: str) -> Comparison:
-        """Return the comparison over only the questions tagged `tag`.
+        """Return the comparison for the questions with a tag.
 
-        Every method then works per tag, through each card's `for_tag`.
+        Args:
+            tag: The tag.
+
+        Returns:
+            A comparison of those questions only.
 
         Raises:
-            ValueError: No question on the cards, scored or left out, has the tag.
+            ValueError: No question has the tag.
         """
         return Comparison(
             candidate=self.candidate.for_tag(tag), baseline=self.baseline.for_tag(tag)
@@ -167,10 +159,11 @@ class Comparison:
     def _rank_changes_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[RankChange, ...]:
-        """Return every answerable question's two ranks within `k`, in question order.
+        """Return both ranks of every answerable question.
 
         Raises:
-            ValueError: Either card refuses `k`, or has no answerable question.
+            ValueError: `k` isn't a positive `int` or is above the judged depth, or
+                there is no answerable question.
         """
         candidate_ranks = self.candidate.first_evidence_ranks_within(
             k, graded_unit=graded_unit

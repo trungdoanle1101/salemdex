@@ -1,19 +1,7 @@
-"""Questions with known answers, for measuring how well a statement finds them.
+"""Questions with known answers.
 
-A question needs all its key points; a key point needs any one of its quotes. A key
-point is one thing a full answer says, a rule or its exception, say; its quotes are the
-places stating it, alternatives to one another. (TREC calls key points nuggets.) A
-question with no key points is one the documents can't answer, judged for abstention
-rather than for ranks.
-
-Answers are found by quote, never by article or section: a quote survives re-chunking
-and a new outline, where a section label doesn't. Each quote says where it may sit with a
-filter over the chunks' fields, so the app decides what a document is, and one question
-may draw on several documents.
-
-Build them in code, or load them from a file with `files.load_questions`, which also
-maps the file's document names to filters. They hold no location or other description of where an answer sits, since that would be
-document text; a miss is explained by the ids of the chunks holding its quotes.
+A question has key points, the things a full answer must say. Each key point has quotes,
+the places in the documents that say it. Any one of its quotes is enough.
 """
 
 from __future__ import annotations
@@ -26,18 +14,14 @@ from salemdex_retrieval.filters import Filter, check_is_filter
 
 @dataclass(frozen=True, kw_only=True)
 class Question:
-    """A question, and the key points a full answer to it makes.
+    """A question, and what a full answer to it must say.
 
     Attributes:
-        id: Names the question in runs, judgments and reports, e.g. "kt-07"; stripped
-            of whitespace at either end. Unique within a question set.
-        text: The question as a person would ask it; stripped of whitespace at either
-            end.
-        tags: The kinds of question it belongs to, e.g. "paraphrase", so a report can
-            show which kinds a change helped; each stripped, no two alike, kept sorted
-            so the order they're given in doesn't matter.
-        key_points: Every key point the answer needs, all of them, in order; empty
-            when the documents can't answer it.
+        id: The question's id, e.g. "kt-07". It must be unique in a question set.
+        text: The question, as a person would ask it.
+        tags: The kinds of question it belongs to, e.g. "paraphrase". Sorted.
+        key_points: Everything a full answer must say. Empty if the documents can't
+            answer the question.
 
     Example:
         Question(
@@ -57,12 +41,11 @@ class Question:
     key_points: tuple[KeyPoint, ...]
 
     def __post_init__(self) -> None:
-        """Strip the id, the text and the tags, check them, and sort the tags.
+        """Check the id, the text and the tags, and strip the spaces at their ends.
 
         Raises:
-            TypeError: The id, the text or a tag isn't a `str`.
-            ValueError: The id, the text or a tag is empty or only whitespace, or two
-                tags are alike once stripped.
+            TypeError: One of them isn't a `str`.
+            ValueError: One of them is empty, or two tags are the same.
         """
         # The dataclass is frozen; this is the one place its fields are set
         object.__setattr__(self, "id", to_stripped_str(self.id, name="id"))
@@ -83,28 +66,25 @@ class Question:
 
     @property
     def is_answerable(self) -> bool:
-        """Whether the documents hold an answer: the question names some key point."""
+        """Whether the documents can answer the question."""
         return bool(self.key_points)
 
 
 @dataclass(frozen=True, kw_only=True)
 class KeyPoint:
-    """One thing a full answer says, and the quotes that would each supply it.
-
-    The same point may be stated in several places, a regulation and its guidance, say:
-    its quotes are alternatives, and a chunk holding any one of them supplies it.
+    """One thing a full answer must say, and the quotes that say it.
 
     Attributes:
-        quotes: The quotes supplying it; at least one.
+        quotes: The quotes, at least one. Any one of them is enough.
     """
 
     quotes: tuple[Quote, ...]
 
     def __post_init__(self) -> None:
-        """Check there's a quote.
+        """Check that there is a quote.
 
         Raises:
-            ValueError: There are no quotes, so the key point could never be found.
+            ValueError: There are no quotes.
         """
         if not self.quotes:
             raise ValueError("KeyPoint must have at least one Quote")
@@ -112,27 +92,26 @@ class KeyPoint:
 
 @dataclass(frozen=True, kw_only=True)
 class Quote:
-    """A short verbatim passage of a document, and which chunks may hold it.
+    """A few words copied from a document, and which chunks may hold them.
 
-    A chunk holds the quote when it matches `where` and its text contains the quote's,
-    compared after normalising both.
+    Case and spacing don't matter when looking for the words. Accents and punctuation
+    do.
 
     Attributes:
-        text: Words copied from the document, as a passage would show them; stripped
-            of whitespace at either end.
-        where: The chunks that may hold it, e.g. one document's; `Everything()` for
-            anywhere, though a short quote may then match more chunks than meant.
+        text: The words, exactly as the document has them.
+        where: The chunks that may hold them, e.g. those of one document. With
+            `Everything()`, a short quote may be found in unrelated places.
     """
 
     text: str
     where: Filter
 
     def __post_init__(self) -> None:
-        """Check the filter, and strip the text and check it.
+        """Check the filter and the text, and strip the spaces at the text's ends.
 
         Raises:
             TypeError: `where` isn't a filter, or `text` isn't a `str`.
-            ValueError: `text` is empty or only whitespace.
+            ValueError: `text` is empty.
         """
         check_is_filter(self.where, owner="Quote")
         # The dataclass is frozen; this is the one place its text is set

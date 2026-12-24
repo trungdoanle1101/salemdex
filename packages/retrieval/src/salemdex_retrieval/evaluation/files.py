@@ -1,6 +1,6 @@
-"""Question sets read from JSON Lines files, so people write questions as text, not code.
+"""Reading questions from a JSON Lines file.
 
-One question per line; blank lines are skipped:
+Each line is one question. Blank lines are skipped:
 
     {"id": "q-01", "question": "Can staff work from home?", "document": "handbook",
      "key_points": ["staff may work from home"], "tags": ["lookup"]}
@@ -9,18 +9,17 @@ One question per line; blank lines are skipped:
     {"id": "q-03", "question": "Who chairs the board?", "key_points": [],
      "note": "the handbook names the role, never the person"}
 
-- `id`, `question`, `key_points`: required.
-- `key_points`: every key point the answer needs, all of them. Each is a quote, or a list
-  of quotes that are alternatives, any one of which will do. Empty when the documents
-  can't answer the question.
-- `document`: the name of the document the quotes come from, required when there are key
-  points. The caller maps each name to the chunks it stands for, so a file names
-  documents as people know them and survives the documents being uploaded again.
-- `tags`: optional, a list of names.
-- `note`: optional, for people reading the file; never read.
+- `id`, `question` and `key_points` are required.
+- `key_points` lists everything a full answer must say. Each is a quote, or a list of
+  quotes of which any one is enough. It's empty if the documents can't answer the
+  question.
+- `document` is the name of the document the quotes come from. It's required if there
+are
+  key points.
+- `tags` is an optional list of names.
+- `note` is optional and ignored. It's for people reading the file.
 
-Any other key is refused, so a misspelt key fails instead of being dropped. Every error
-names the file and the line.
+Any other key is refused.
 """
 
 import json
@@ -38,34 +37,29 @@ _OPTIONAL_KEYS = frozenset({"document", "tags", "note"})
 def load_questions(
     path: str | Path, *, documents: Mapping[str, Filter]
 ) -> list[Question]:
-    """Return the questions of a JSON Lines file, in file order.
+    """Read the questions of a JSON Lines file.
 
-    The questions are checked as they're read: each line's keys, the shape of its key
-    points, its document's name, and the checks `Question`, `KeyPoint` and `Quote` make.
-    The first error stops the load. Whether each quote is in the corpus is checked
-    later, by the evaluator, which reads the chunks.
+    It doesn't check that the quotes are in the documents.
 
     Args:
-        path: The file, UTF-8, with or without a byte order mark.
-        documents: Each document name the file may use, mapped to the chunks it stands
-            for, e.g. `{"handbook": Chunks.document_id.eq(handbook_id)}`; the `where` of
-            every quote from that document.
+        path: The file, in UTF-8.
+        documents: The chunks of each document, by the name the file uses, e.g.
+            `{"handbook": Chunks.document_id.eq(handbook_id)}`.
 
     Returns:
-        The questions, ids unique.
+        The questions, in the order of the file.
 
     Raises:
         OSError: The file can't be read.
         TypeError: A value of `documents` isn't a filter.
-        ValueError: A line isn't a JSON object of the format above, names a document
-            `documents` doesn't have, or reuses an id; the message names the line.
+        ValueError: A line doesn't follow the format, names an unknown document or
+            repeats an id. The message names the line.
 
     Example:
         questions = load_questions(
             "data/questions.jsonl",
             documents={"handbook": Chunks.document_id.eq(handbook_id)},
         )
-        evaluator = Evaluator.from_index(questions, index=index)
     """
     for name, where in documents.items():
         check_is_filter(where, owner=f"documents[{name!r}]")
@@ -91,7 +85,7 @@ def load_questions(
 
 
 def _numbered_lines(path: Path) -> Iterator[tuple[int, str]]:
-    """Yield each line of the file that holds text, with its number from 1."""
+    """Yield each line that has text, with its number from 1."""
     # utf-8-sig drops the byte order mark some editors write, and reads plain UTF-8 too
     with path.open(encoding="utf-8-sig") as file:
         for line_number, line in enumerate(file, start=1):
@@ -100,12 +94,11 @@ def _numbered_lines(path: Path) -> Iterator[tuple[int, str]]:
 
 
 def _parse_question(line: str, *, documents: Mapping[str, Filter]) -> Question:
-    """Return the question one line of the file holds.
+    """Return the question on a line.
 
     Raises:
-        TypeError: A value has the wrong type, e.g. a number for the question's text.
-        ValueError: The line isn't a JSON object of the format, or names an unknown
-            document.
+        TypeError: A value has the wrong type.
+        ValueError: The line doesn't follow the format, or names an unknown document.
     """
     row = _parse_object(line)
     _check_keys(row)
@@ -121,11 +114,11 @@ def _parse_question(line: str, *, documents: Mapping[str, Filter]) -> Question:
 
 
 def _parse_object(line: str) -> dict[str, object]:
-    """Return the JSON object `line` holds.
+    """Return the JSON object on a line.
 
     Raises:
         ValueError: The line isn't valid JSON.
-        TypeError: It holds something other than an object.
+        TypeError: It isn't an object.
     """
     try:
         value = json.loads(line)
@@ -140,10 +133,10 @@ def _parse_object(line: str) -> dict[str, object]:
 
 
 def _check_keys(row: Mapping[str, object]) -> None:
-    """Check the row has every required key and no unknown one.
+    """Check that a line has every required key and no unknown one.
 
     Raises:
-        ValueError: A required key is missing, or a key isn't one of the format's.
+        ValueError: A key is missing or unknown.
     """
     # Both in one message: a misspelt key is usually missing under its right name too
     problems: list[str] = []
@@ -164,12 +157,12 @@ def _check_keys(row: Mapping[str, object]) -> None:
 def _parse_key_points(
     value: object, *, document: object, documents: Mapping[str, Filter]
 ) -> tuple[KeyPoint, ...]:
-    """Return the key points, each quote placed in `document`'s chunks.
+    """Return the key points, with their quotes in the chunks of `document`.
 
     Raises:
         TypeError: `key_points` isn't a list, or `document` isn't a `str`.
-        ValueError: A key point isn't a quote or a list of quotes, there are key points
-            but no document, or the document isn't in `documents`.
+        ValueError: A key point has the wrong form, or the document is missing or
+            unknown.
     """
     quotes_per_key_point = [
         _parse_quotes(item, position=position)
@@ -190,11 +183,11 @@ def _parse_key_points(
 
 
 def _parse_quotes(item: object, *, position: int) -> list[str]:
-    """Return one key point's quotes: a quote alone, or a list of alternatives.
+    """Return the quotes of one key point.
 
     Raises:
-        TypeError: An alternative isn't a `str`.
-        ValueError: The item is neither a quote nor a non-empty list.
+        TypeError: A quote in the list isn't a `str`.
+        ValueError: The key point is neither a quote nor a list with at least one.
     """
     match item:
         case str(quote):
@@ -209,7 +202,7 @@ def _parse_quotes(item: object, *, position: int) -> list[str]:
 
 
 def _document_filter(document: object, documents: Mapping[str, Filter]) -> Filter:
-    """Return the filter `documents` maps the document's name to.
+    """Return the filter for the chunks of a document.
 
     Raises:
         TypeError: The name isn't a `str`.
@@ -224,11 +217,11 @@ def _document_filter(document: object, documents: Mapping[str, Filter]) -> Filte
 
 
 def _parse_strings(value: object, *, name: str) -> list[str]:
-    """Return `value`, checked to be a JSON list of texts, each stripped.
+    """Return a list of texts, without the spaces at their ends.
 
     Raises:
         TypeError: `value` isn't a list, or an item isn't a `str`.
-        ValueError: An item is empty or only whitespace.
+        ValueError: An item is empty.
     """
     return [
         to_stripped_str(item, name=f"{name}[{position}]")
@@ -237,10 +230,10 @@ def _parse_strings(value: object, *, name: str) -> list[str]:
 
 
 def _parse_list(value: object, *, name: str) -> list[object]:
-    """Return `value`, checked to be a JSON list.
+    """Return `value` if it is a list.
 
     Raises:
-        TypeError: `value` isn't a list.
+        TypeError: It isn't a list.
     """
     if not isinstance(value, list):
         raise TypeError(f"{name} is {value!r}; expected a list")

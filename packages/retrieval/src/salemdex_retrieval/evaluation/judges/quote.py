@@ -1,14 +1,4 @@
-"""The quote judge: a chunk is evidence when it holds one of a key point's quotes.
-
-It reads no model and gives the same grades every time, in microseconds, so it judges
-everything it's given. A chunk holds a quote when it matches the quote's `where` and its
-text, never its embedded text, contains the quote's once both are normalised
-(`normalize_text`). It misses a point stated in other words, or in a place no quote
-names: it can undercount but never overcount, which makes it the floor, and what an LLM
-judge is checked against.
-
-What a match is lives in `matching`, shared with the quote occurrences.
-"""
+"""A judge that looks for quotes, which needs no model."""
 
 from collections.abc import Iterable
 
@@ -19,10 +9,10 @@ from salemdex_retrieval.evaluation.questions import Question
 
 
 class QuoteJudge:
-    """A judge grading a chunk "evidence" when it holds a quote of some key point.
+    """A judge that grades a chunk "evidence" if it holds a quote of the question.
 
-    A key point's quotes are alternatives, so any one supplies it; a chunk is evidence
-    when it supplies any key point, and "unrelated" otherwise. It never gives "related".
+    Any other chunk is "unrelated"; it never says "related". It misses an answer given
+    in other words, so scores from it may be too low.
 
     Example:
         judgments = QuoteJudge().judge(question, chunks)
@@ -30,27 +20,22 @@ class QuoteJudge:
 
     @property
     def name(self) -> str:
-        """The judge's name on its judgments: "quote"."""
+        """The judge's name, "quote"."""
         return "quote"
 
     def judge(self, question: Question, chunks: Iterable[Chunk]) -> list[Judgment]:
-        """Return one judgment for each chunk, naming the key points it supplies.
-
-        Each quote is prepared once, and each chunk's text normalised once, however many
-        quotes it's checked against. An unanswerable question has no key points, so
-        every chunk is "unrelated" to it.
+        """Judge every chunk for a question.
 
         Args:
-            question: The question the chunks were returned for; each quote's `where`
-                already checked against the chunks' schema.
-            chunks: The chunks to grade.
+            question: The question.
+            chunks: The chunks to judge.
 
         Returns:
-            The judgments, one per chunk, in the order given.
+            One judgment per chunk, in the same order, with the key points it supplies.
 
         Raises:
-            SchemaMismatchError: A quote's `where` names a field a chunk holds no value
-                for: it wasn't checked against the chunks' schema.
+            SchemaMismatchError: A quote's filter uses a field that a chunk doesn't
+                have.
         """
         # Shaped like the question, so each position is the key point's in the question
         quote_matchers_per_key_points = tuple(
