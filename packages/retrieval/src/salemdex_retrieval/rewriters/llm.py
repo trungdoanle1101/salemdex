@@ -1,10 +1,6 @@
-"""Rewriters over an LLM: the app's prompt and the query in, the model's reply out.
+"""A query rewriter that asks an LLM.
 
-They fill the rewriter roles with any `Llm`, local or hosted, and keep the rewriter
-contract whatever the model does: each way the model fails, from no reply to a reply
-cut off, becomes a `RewriteError`, so the search goes on with the query as asked. Any
-other error is a bug and passes through. The prompts are the app's, in its own
-language; nothing here knows the domain.
+The app supplies the model and the prompt.
 """
 
 from dataclasses import dataclass
@@ -21,20 +17,19 @@ from salemdex_retrieval.llms import Llm, LlmMessage
 
 @dataclass(frozen=True, kw_only=True)
 class _Rewrites:
-    """The reply asked for, whatever the role: `{"queries": [text, …]}`."""
+    """The reply asked for: `{"queries": [text, …]}`."""
 
     queries: list[str]
 
 
 class LlmQueryRewriter:
-    """A query rewriter asking an LLM for its texts as JSON, such as a clearer query,
-    a passage in the corpus's style (HyDE) or several rewordings.
+    """A query rewriter that asks an LLM for its texts.
 
-    The system prompt says which: the same class fills each role, built once per role
-    with its own prompt and `max_queries`. It always asks for `{"queries": [text, …]}`
-    (`Llm.generate_structured`), and a reply of another shape fails the rewrite. The query is sent as the only
-    message, so the prompt must say everything else: what to write, how many texts,
-    and the JSON shape, since the schema forces the shape, not good texts within it.
+    The system prompt decides what the texts are: a clearer query, a passage that could
+    answer it (HyDE), or several rewordings. Build one rewriter for each use.
+
+    The query is sent as the only message, so the prompt must say what to write, how
+    many texts, and the JSON form of the reply: `{"queries": [text, …]}`.
 
     Example:
         hyde = LlmQueryRewriter(
@@ -58,32 +53,23 @@ class LlmQueryRewriter:
         max_queries: int,
         temperature: float | None = 0.0,
     ) -> None:
-        """Check the settings, so a wrong one stops the app at startup.
-
-        Unchecked, a setting the backend refuses would fail every rewrite, and each
-        search would quietly go on without it.
+        """Build the rewriter.
 
         Args:
-            llm: The model writing the rewrites.
-            system_prompt: What to write, and in what form, in the app's language.
-            max_output_tokens: The longest reply, in the model's tokens. Set it
-                above the longest reply the prompt asks for: a reply reaching it is
-                cut off mid-JSON, and refused.
-            max_queries: The most texts the engine keeps from a reply, the first the
-                model gave. Every text kept costs a search of each scan after
-                `with_multi_query`; 1 for a role read as one text, such as HyDE.
-            temperature: How varied the rewrites are, from 0 to 1. 0 by default, so a
-                query is rewritten the same way each time and a search can be
-                repeated; None for the model's default, which a model refusing the
-                setting needs: current Claude models refuse any temperature, so a
-                rewriter over one would fail every call.
+            llm: The model that writes the texts.
+            system_prompt: What to write, and in what form.
+            max_output_tokens: The longest reply, in the model's tokens. A reply that
+                reaches it is cut off and can't be used, so leave some room.
+            max_queries: The most texts to use from one reply. The model isn't told, so
+                say it in the prompt too.
+            temperature: How varied the texts are, from 0 to 1. At 0, the default, a
+                query is rewritten much the same way each time. Use None for a model
+                that doesn't accept a temperature.
 
         Raises:
             ValueError: `max_output_tokens` or `max_queries` isn't a positive `int`,
-                `system_prompt` is empty or only whitespace, or `temperature` is
-                outside 0–1.
-            TypeError: `system_prompt` isn't a `str`, or `temperature` isn't a real
-                number.
+                `system_prompt` is blank, or `temperature` is outside 0–1.
+            TypeError: `system_prompt` isn't a `str`, or `temperature` isn't a number.
         """
         check_positive_int(max_queries, name="max_queries")
         self._llm: Final = llm
@@ -96,24 +82,21 @@ class LlmQueryRewriter:
 
     @property
     def max_queries(self) -> int:
-        """The most texts the engine keeps from a reply, as given when built."""
+        """The most texts to use from one reply."""
         return self._max_queries
 
     def rewrite(self, query: str) -> list[str]:
-        """Return the model's rewrites of `query`.
+        """Return the texts the model writes for `query`.
 
         Args:
             query: The query, as asked.
 
         Returns:
-            The texts in the reply, in the model's order, as many as it gave. Not
-            cleaned or cut: the engine strips them, drops empty ones and repeats,
-            then keeps the first `max_queries`.
+            Every text in the reply, in the model's order. It may hold empty texts,
+            repeats, or more texts than `max_queries`.
 
         Raises:
-            RewriteError: The model gave no reply, one cut off at
-                `max_output_tokens`, or one that isn't JSON of the shape asked for.
-                The message says which; the `LlmError` is chained as the cause.
+            RewriteError: The model gave no reply, or one that can't be used.
         """
         try:
             response = self._llm.generate_structured(
@@ -130,7 +113,7 @@ class LlmQueryRewriter:
 
 @dataclass(frozen=True, kw_only=True)
 class _CallSettings:
-    """The settings of every call a rewriter makes, checked once when it's built."""
+    """The settings sent with every call."""
 
     system_prompt: str
     max_output_tokens: int
@@ -140,11 +123,9 @@ class _CallSettings:
         """Strip the system prompt and check the settings.
 
         Raises:
-            ValueError: `system_prompt` is empty or only whitespace,
-                `max_output_tokens` isn't a positive `int`, or `temperature` is
-                outside 0–1.
-            TypeError: `system_prompt` isn't a `str`, or `temperature` isn't a real
-                number.
+            ValueError: `system_prompt` is blank, `max_output_tokens` isn't a positive
+                `int`, or `temperature` is outside 0–1.
+            TypeError: `system_prompt` isn't a `str`, or `temperature` isn't a number.
         """
         object.__setattr__(
             self,

@@ -1,24 +1,18 @@
-"""Search statements, built step by step: `search(index)`, then the stages in order.
+"""Search statements, built step by step.
 
-A statement describes how to search, for any query: it holds no query and no
-filter, which are given each time it runs, so one statement serves every search, and
-can be named, logged and compared. How many passages it returns is its own, set by
-`take(limit=…)`. It names the one index its candidates come from,
-like SQL's FROM, and every scan it runs is one of that index's. Each step
-returns a new statement in a new state, and each state offers only the steps allowed
-next, so mypy checks the order:
+A statement says how to search, for any query. It holds no query and no filter, so one
+statement serves every search. It searches one index.
+
+Each step returns a new statement and leaves the old one unchanged. The type a step
+returns offers only the steps allowed next, so mypy checks their order:
 
     search(index)               → Query
     Query.retrieve(scan)        → Candidates
     Query.retrieve(a, b, …)     → CandidateLists   (several lists: merge them)
     CandidateLists.merge(…)     → Candidates
     Candidates.rerank(…)        → Candidates
-    Candidates.take(…)          → Statement        (complete: what the engine prepares)
-    union(a, b, …)              → CandidateLists   (branches' lists side by side)
-
-Statements are immutable data: a step never changes the statement it starts from, so
-one statement can branch into several. A statement built at run time, without these
-steps, is checked by `replay`, which takes the steps for it.
+    Candidates.take(…)          → Statement        (complete)
+    union(a, b, …)              → CandidateLists   (every branch's lists)
 
 Example:
     statement = (
@@ -55,15 +49,13 @@ from salemdex_retrieval.errors import StatementError
 
 @dataclass(frozen=True, kw_only=True)
 class _State:
-    """What every state holds: the index searched, and the stages added so far.
+    """A statement being built: the index it searches and its stages so far.
 
-    Private, so that no signature can accept any state: only a complete `Statement`
-    can be prepared. The states subclass it side by side, never one another, or a
-    later state would be accepted where an earlier one is expected.
+    Subclasses must inherit from it directly, never from one another. Otherwise mypy
+    would accept a later state where an earlier one is expected.
 
     Attributes:
-        index: The name of the index the candidates come from, as the engine
-            registered it; stripped of whitespace at either end.
+        index: The name of the index, stripped.
         stages: The stages so far, in the order they run.
     """
 
@@ -71,28 +63,22 @@ class _State:
     stages: tuple[Stage, ...]
 
     def __str__(self) -> str:
-        """The statement written as the steps that build it, e.g. for a log line.
-
-        Fields print by name, so a window reads `order_by=position`. A statement
-        starting with a union is written from `union(…)`, each branch from its own
-        `search(…)`. The dataclass `repr` stays the exact form, for debugging.
+        """The statement, written as the steps that build it.
 
         Example:
             search('chunks').retrieve(scan('dense', depth=50)).rerank('bge').take()
-            union(search('chunks').retrieve(scan('dense', depth=50)),
-                search('chunks').retrieve(scan('sparse', depth=50))).merge(Rrf(k=60)).take()
         """
         return _written_as_chain(self.stages, index=self.index)
 
     def _add_stage[S: _State](self, stage: Stage, *, becomes: type[S]) -> S:
-        """Return this statement with `stage` added, as the state `becomes`."""
+        """Return this statement with `stage` added, as a `becomes`."""
         return becomes(index=self.index, stages=(*self.stages, stage))
 
     def _check_no_text_chosen(self) -> None:
-        """Check that this chain hasn't chosen its text yet: one rewrite per chain.
+        """Check that this chain doesn't search with a rewrite yet.
 
         Raises:
-            StatementError: A stage came before: the chain already chose its text.
+            StatementError: It already does.
         """
         # Only a text chosen before can come before it: nothing else stays a Query
         if self.stages:
@@ -103,31 +89,24 @@ class _State:
 
 
 def search(index: str) -> Query:
-    """Start a statement searching the index registered as `index`.
-
-    Every candidate the statement finds is a chunk of this index, as SQL's FROM names
-    the table rows come from, and every scan it runs is one of its scans.
+    """Start a statement that searches one index.
 
     Args:
-        index: The index's name in the engine, e.g. "chunks".
+        index: The name the index is registered under, e.g. "chunks".
 
     Returns:
-        A statement with no stages yet, ready to retrieve.
+        A statement with no stages yet.
 
     Raises:
         TypeError: `index` isn't a `str`.
-        ValueError: `index` is empty or only whitespace.
+        ValueError: `index` is blank.
     """
     return Query(index=to_stripped_str(index, name="index"), stages=())
 
 
 @dataclass(frozen=True, kw_only=True)
 class Query(_State):
-    """A statement where exactly one query flows, with nothing retrieved yet.
-
-    One query is what makes a single scan give a single list. It is the query as asked,
-    or the main text one rewriter gives for it (`with_single_query`).
-    """
+    """A statement that searches with one text and has retrieved nothing yet."""
 
     @overload
     def retrieve(self, scan: Scan, /) -> Candidates: ...
@@ -136,20 +115,18 @@ class Query(_State):
     def retrieve(self, first: Scan, second: Scan, /, *more: Scan) -> CandidateLists: ...
 
     def retrieve(self, *scans: Scan) -> Candidates | CandidateLists:
-        """Return the statement with a stage running `scans`.
-
-        One scan gives one ranked list, ready for the next stages. Several give one
-        list each, which must be merged first.
+        """Add a stage that runs one or more scans.
 
         Args:
-            scans: The scans to run, each by its name on the statement's index (a
-                vector's or a lookup's); at least one, no two with the same name.
+            scans: The scans to run on the statement's index; at least one, each with
+                its own name.
 
         Returns:
-            `Candidates` for one scan, `CandidateLists` for several.
+            `Candidates` for one scan. `CandidateLists` for several, one list each,
+            which must be merged next.
 
         Raises:
-            ValueError: There are no scans, or two share a name (see `Retrieve`).
+            ValueError: There are no scans, or two have the same name.
             TypeError: An argument isn't a `Scan`.
         """
         stage = Retrieve(scans=scans)
@@ -158,29 +135,21 @@ class Query(_State):
         return self._add_stage(stage, becomes=CandidateLists)
 
     def with_single_query(self, *, rewritten_by: str) -> Query:
-        """Return the statement with its retrieves searching with one rewritten query.
+        """Search with a rewrite of the query instead of the query as asked.
 
-        "With" as in a copy with one thing changed (`Path.with_name`): the chain's
-        scans read the main text, the first, of the rewriter registered as
-        `rewritten_by`, instead of the query as asked. Any rewriter fits; one giving
-        several texts still gives this chain only its first, which is what "single"
-        says: search with all of them with `with_multi_query`. A chain without this step reads the query as asked.
-        A rerank later in the chain still judges against the query as asked: name
-        the rewrite on the rerank for that. The rewriter runs once per search, however
-        many branches name it; if it fails, this chain finds nothing, and a union's
-        other branches still run.
+        Every scan of this chain searches with the first text the rewriter gives. If the
+        rewriter fails, the chain finds nothing.
 
         Args:
-            rewritten_by: The name a rewriter is registered under, e.g. "hyde";
-                stripped of whitespace at either end.
+            rewritten_by: The name the rewriter is registered under, e.g. "hyde".
 
         Returns:
-            The statement, its chain now reading the rewrite.
+            The statement, now searching with the rewrite.
 
         Raises:
-            StatementError: The chain already chose its text: one rewrite per chain.
+            StatementError: The chain already searches with a rewrite.
             TypeError: `rewritten_by` isn't a `str`.
-            ValueError: `rewritten_by` is empty or only whitespace.
+            ValueError: `rewritten_by` is blank.
 
         Example:
             chunks = search("chunks")
@@ -199,31 +168,25 @@ class Query(_State):
         )
 
     def with_multi_query(self, *, rewritten_by: str) -> MultiQuery:
-        """Return the statement with its retrieves searching with several rewordings.
+        """Search with several rewrites of the query instead of the query as asked.
 
-        The chain's scans each search with every text the rewriter registered as
-        `rewritten_by` keeps (multi-query), up to its `max_queries`, instead of the
-        query as asked: one list per text and scan, which a merge fuses, so a chunk several rewordings find
-        ranks higher. A rerank later in the chain still judges against the query as
-        asked. The rewriter runs once per search, however many branches name it; if
-        it fails, this chain finds nothing, and a union's other branches still run.
+        Every scan of this chain searches with each text the rewriter gives, so a chunk
+        that several texts find can be ranked higher when the lists are merged. If the
+        rewriter fails, the chain finds nothing.
 
-        A lookup scan in this chain parses each text on its own, so texts naming
-        the same reference give the same list, counted once per text in a merge.
-        Put a lookup in a branch on the query as asked.
+        A lookup scan is better kept in a branch that searches with the query as asked:
+        several texts naming the same reference would count it several times.
 
         Args:
-            rewritten_by: The name a rewriter is registered under, e.g.
-                "rewordings"; stripped of whitespace at either end.
+            rewritten_by: The name the rewriter is registered under, e.g. "rewordings".
 
         Returns:
-            The statement, its chain now reading the rewordings; its retrieve always
-            gives several lists, even with one scan.
+            The statement, now searching with the rewrites.
 
         Raises:
-            StatementError: The chain already chose its text: one rewrite per chain.
+            StatementError: The chain already searches with a rewrite.
             TypeError: `rewritten_by` isn't a `str`.
-            ValueError: `rewritten_by` is empty or only whitespace.
+            ValueError: `rewritten_by` is blank.
 
         Example:
             chunks = search("chunks")
@@ -246,27 +209,20 @@ class Query(_State):
 
 @dataclass(frozen=True, kw_only=True)
 class MultiQuery(_State):
-    """A statement where several texts flow, rewordings of the query, nothing retrieved.
-
-    Several texts are what make even a single scan give several lists, so the only
-    step is a retrieve, and a merge must follow it.
-    """
+    """A statement that searches with several texts and has retrieved nothing yet."""
 
     def retrieve(self, first: Scan, /, *more: Scan) -> CandidateLists:
-        """Return the statement with a stage running every scan for every text.
-
-        Each scan searches with each text: one ranked list per text and scan, text
-        by text, which a merge must fuse.
+        """Add a stage that runs every scan with every text.
 
         Args:
-            first: A scan to run, by its name on the statement's index.
-            more: More scans to run; no two with the same name.
+            first: A scan to run on the statement's index.
+            more: More scans, each with its own name.
 
         Returns:
-            `CandidateLists`, however many scans.
+            `CandidateLists`, one list per text and scan, even with a single scan.
 
         Raises:
-            ValueError: Two scans share a name (see `Retrieve`).
+            ValueError: Two scans have the same name.
             TypeError: An argument isn't a `Scan`.
         """
         return self._add_stage(Retrieve(scans=(first, *more)), becomes=CandidateLists)
@@ -274,59 +230,51 @@ class MultiQuery(_State):
 
 @dataclass(frozen=True, kw_only=True)
 class CandidateLists(_State):
-    """A statement whose candidates are in several ranked lists, one per text and scan.
-
-    Nothing but a merge can follow: every later stage needs a single ranking.
-    """
+    """A statement with several ranked lists of candidates, to be merged into one."""
 
     def merge(self, fusion: Fusion) -> Candidates:
-        """Return the statement with a stage fusing the lists into one.
+        """Add a stage that merges the lists into one.
 
         Args:
-            fusion: How the lists are fused, e.g. `Rrf()`.
+            fusion: How to merge them, e.g. `Rrf()`.
 
         Returns:
-            The statement with one ranked list of candidates.
+            The statement, with one ranked list.
         """
         return self._add_stage(Merge(fusion=fusion), becomes=Candidates)
 
 
 @dataclass(frozen=True, kw_only=True)
 class Candidates(_State):
-    """A statement whose candidates are in one ranked list, ready to refine or take."""
+    """A statement with one ranked list of candidates."""
 
     def rerank(
         self, reranker: str, *, query_rewritten_by: str | None = None
     ) -> Candidates:
-        """Return the statement with a stage reranking every candidate.
+        """Add a stage that scores every candidate again and reorders them.
 
-        The reranker judges against the query as asked by default, even in a chain
-        that searches with a rewrite (`with_single_query`): a search text such as HyDE's
-        passage isn't a question to judge against. Name a rewrite that is a better
-        question, such as a clarified one, to judge against it instead. It may be a
-        rewrite no chain searches with; it runs once per search all the same. If it
-        fails, the reranker judges against the query as asked, and the trail says so.
+        By default the reranker compares candidates with the query as asked, even in a
+        chain that searches with a rewrite. Name a rewriter only if its text is a better
+        question, such as a clearer one. If that rewriter fails, the query as asked is
+        used.
 
         Args:
-            reranker: The name of the reranker, as the engine registered it, scoring
-                each candidate against the query.
-            query_rewritten_by: The name of a rewriter whose main text, the first,
-                the reranker judges against; `None`, the default, for the query as
-                asked.
+            reranker: The name the reranker is registered under.
+            query_rewritten_by: The name of a rewriter whose first text is used instead
+                of the query as asked; None for the query as asked.
 
         Returns:
-            The statement with its candidates reordered by the reranker's scores.
+            The statement, with its candidates reordered.
 
         Raises:
-            TypeError: `reranker` isn't a `str`, or `query_rewritten_by` is neither a
-                `str` nor `None`.
-            ValueError: `reranker` or `query_rewritten_by` is empty or only
-                whitespace.
+            TypeError: `reranker` isn't a `str`, or `query_rewritten_by` isn't a `str`
+                or None.
+            ValueError: Either name is blank.
 
         Example:
-            chunks = search("chunks")
             statement = (
-                chunks.retrieve(scan("dense", depth=50))
+                search("chunks")
+                .retrieve(scan("dense", depth=50))
                 .rerank("cross_encoder", query_rewritten_by="clarify")
                 .take()
             )
@@ -339,56 +287,45 @@ class Candidates(_State):
     def take(
         self, *, limit: int | None = None, window: Window | None = None
     ) -> Statement:
-        """Return the complete statement, ending in a stage keeping the best candidates.
+        """Complete the statement by keeping the best candidates.
 
         Args:
-            limit: The most passages to return; `None`, the default, for every
-                candidate that passes the final gate, uncut, as a lookup's set is
-                read. A window adds chunks to each passage, never more passages.
-            window: The chunks to return around each passage's chunk (see
-                `Window`); `None`, the default, returns each passage's chunk alone.
+            limit: The most passages to return; None for all of them.
+            window: Which chunks to return around each passage's own; None for none.
+                They don't count towards `limit`.
 
         Returns:
-            The complete statement, ready to be prepared.
+            The complete statement.
         """
         return self._add_stage(Take(limit=limit, window=window), becomes=Statement)
 
 
 @dataclass(frozen=True, kw_only=True)
 class Statement(_State):
-    """A complete search statement: the only state the engine prepares.
-
-    It offers no further steps. Preparing it checks it again, through `replay`, so one
-    built at run time, without the steps above, is checked the same way.
-    """
+    """A complete search statement, with no more steps to add."""
 
 
 @dataclass(frozen=True, kw_only=True)
 class DecomposedStatement:
-    """A complete statement run once for each query a rewriter decomposes the query into.
+    """A statement run once for each part a rewriter splits the query into.
 
-    `fan_out` builds it; the engine prepares it as it does a `Statement`. It wraps one
-    statement or one coalesce, and offers no steps, so a fan-out is always the
-    outermost step and is never wrapped again.
+    Build one with `fan_out`.
 
     Attributes:
-        statement: The statement each decomposed query runs: a `Statement`, or a
-            `CoalescedStatement`, which then falls back for each decomposed query on
-            its own.
-        query_decomposed_by: The rewriter splitting the query: its texts, in its
-            order, are the decomposed queries.
+        statement: The statement each part runs.
+        query_decomposed_by: The name of the rewriter that splits the query.
     """
 
     statement: Statement | CoalescedStatement
     query_decomposed_by: str
 
     def __post_init__(self) -> None:
-        """Check the fields, so one built at run time is checked as `fan_out`'s is.
+        """Check the fields.
 
         Raises:
             TypeError: `statement` isn't a `Statement` or a `CoalescedStatement`, or
                 `query_decomposed_by` isn't a `str`.
-            ValueError: `query_decomposed_by` is empty or only whitespace.
+            ValueError: `query_decomposed_by` is blank.
         """
         if not isinstance(self.statement, Statement | CoalescedStatement):
             raise TypeError(
@@ -402,10 +339,7 @@ class DecomposedStatement:
         )
 
     def __str__(self) -> str:
-        """The fan-out written as the call that builds it, e.g. for a log line.
-
-        The wrapped statement is written as its steps (see `Statement.__str__`). The
-        dataclass `repr` stays the exact form, for debugging.
+        """The statement, written as the call that builds it.
 
         Example:
             fan_out(search('chunks').retrieve(scan('dense', depth=50)).take(),
@@ -419,29 +353,25 @@ class DecomposedStatement:
 
 @dataclass(frozen=True, kw_only=True)
 class CoalescedStatement:
-    """Complete statements tried in order, until one finds something.
+    """Statements tried in order until one finds something.
 
-    `coalesce` builds it; the engine prepares it as it does a `Statement`. SQL's
-    `COALESCE`: each statement runs only if every one before it found nothing, and
-    the rest don't run. It offers no steps; only `fan_out` wraps it, to fall back for
-    each decomposed query on its own.
+    Build one with `coalesce`.
 
     Attributes:
-        statements: The statements, in the order they're tried; at least two, no two
-            identical. They may search different indexes: nothing is merged.
+        statements: The statements, in the order they're tried; at least two, all
+            different. They may search different indexes.
     """
 
     statements: tuple[Statement, ...]
 
     def __post_init__(self) -> None:
-        """Check the statements, so one built at run time is checked as `coalesce`'s is.
+        """Check the statements.
 
         Raises:
-            TypeError: `statements` isn't a `tuple`, or one of them isn't a
+            TypeError: `statements` isn't a `tuple`, or holds something other than a
                 `Statement`.
             ValueError: There are fewer than two statements.
-            StatementError: Two statements are identical: the second would run only
-                after the first found nothing, and find nothing again.
+            StatementError: Two statements are identical.
         """
         if type(self.statements) is not tuple:
             raise TypeError(
@@ -469,15 +399,11 @@ class CoalescedStatement:
             seen[statement] = position
 
     def __str__(self) -> str:
-        """The coalesce written as the call that builds it, e.g. for a log line.
-
-        Each statement is written as its steps (see `Statement.__str__`). The
-        dataclass `repr` stays the exact form, for debugging.
+        """The statement, written as the call that builds it.
 
         Example:
-            coalesce(search('chunks').retrieve(scan('outline_reference', depth=50))
-                .take(), search('chunks').retrieve(scan('dense', depth=50))
-                .take(limit=5))
+            coalesce(search('chunks').retrieve(scan('reference', depth=50)).take(),
+                search('chunks').retrieve(scan('dense', depth=50)).take(limit=5))
         """
         statements = ", ".join(str(statement) for statement in self.statements)
         return f"coalesce({statements})"
@@ -489,28 +415,27 @@ def union(
     /,
     *more: Candidates | CandidateLists,
 ) -> CandidateLists:
-    """Return a statement holding every branch's candidate lists side by side.
+    """Put the lists of several branches side by side, to be merged.
 
-    SQL's `UNION ALL` (SQLAlchemy's `union_all`): each branch is a chain of its own,
-    started by `search(…)`, and nothing is deduplicated; a chunk several lists found is
-    evidence, which `merge` combines. Each branch adds the lists it ends with: one for
-    `Candidates`, all of them, unmerged, for `CandidateLists`. So merging inside a
-    branch is how it's weighed: below, `union(both, sparse)` would count the sparse
-    scan twice, as two lists, and `union(both.merge(Rrf()), sparse)` once.
+    Like SQL's `UNION ALL`, it removes no duplicates: a chunk found by several branches
+    stays in each of their lists. A `Candidates` branch adds one list, and a
+    `CandidateLists` branch adds all of its own.
+
+    Merge inside a branch to make it count once: a branch with two lists counts twice
+    when all the lists are merged.
 
     Args:
         first: The first branch.
         second: The second branch.
-        more: Further branches.
+        more: More branches.
 
     Returns:
-        The branches' lists, in branch order, ready to merge; on the branches' index.
+        Every branch's lists, in the order of the branches.
 
     Raises:
-        TypeError: A branch is neither `Candidates` nor `CandidateLists` (a
-            `Statement` can't be one: `take` ends a statement).
-        StatementError: The branches search different indexes, or two are
-            identical (see `Union`).
+        TypeError: A branch isn't `Candidates` or `CandidateLists`. A complete
+            `Statement` can't be a branch.
+        StatementError: The branches search different indexes, or two are identical.
 
     Example:
         chunks = search("chunks")
@@ -543,33 +468,31 @@ def union(
 def fan_out(
     statement: Statement | CoalescedStatement, /, *, query_decomposed_by: str
 ) -> DecomposedStatement:
-    """Return `statement` run once for each query the rewriter decomposes the query into.
+    """Split the query into parts, and run a statement once for each.
 
-    The fan-out pattern: a question asking several things ("compare A and B") is
-    split, and each part runs the whole statement, rewrites and rerank included, so
-    each part's passages are ranked against that part. The result holds each
-    decomposed query's searches, grouped by decomposed query, their rankings never
-    fused. A decomposition that fails runs the statement once, on the query as asked.
+    Use it for a question that asks several things, such as "compare A and B". Each part
+    is searched and ranked on its own, and the rankings are never merged. If the split
+    fails, the statement runs once on the query as asked.
 
     Args:
-        statement: The complete statement each decomposed query runs, or a coalesce,
-            which then falls back for each decomposed query on its own.
-        query_decomposed_by: The rewriter splitting the query, by its registered
-            name; its texts, at most its `max_queries`, are the decomposed queries.
+        statement: The statement each part runs. A coalesced one falls back for each
+            part on its own.
+        query_decomposed_by: The name of the rewriter that splits the query: each text
+            it gives is one part.
 
     Returns:
-        The statement fanned out, ready to be prepared.
+        The complete statement.
 
     Raises:
         TypeError: `statement` isn't a `Statement` or a `CoalescedStatement`, or
             `query_decomposed_by` isn't a `str`.
-        ValueError: `query_decomposed_by` is empty or only whitespace.
+        ValueError: `query_decomposed_by` is blank.
 
     Example:
-        per_query = union(asked, hyde).merge(Rrf()).rerank("cross_encoder").take()
-        statement = fan_out(per_query, query_decomposed_by="subquestions")
+        ranked = search("chunks").retrieve(scan("dense", depth=50)).take(limit=5)
+        statement = fan_out(ranked, query_decomposed_by="subquestions")
 
-        # each decomposed query: the article it names, or else a ranked search
+        # each part reads the article it names, or else runs the ranked search
         statement = fan_out(coalesce(named, ranked), query_decomposed_by="subquestions")
     """
     return DecomposedStatement(
@@ -580,28 +503,25 @@ def fan_out(
 def coalesce(
     first: Statement, second: Statement, /, *more: Statement
 ) -> CoalescedStatement:
-    """Return the statements tried in order, keeping what the first to find any found.
+    """Try statements in order, and keep what the first one to find anything found.
 
-    SQL's `COALESCE`: a statement runs only if every one before it found nothing, and
-    the rest don't run. Nothing found is the one reason to go on, so the result never
-    holds passages a statement found and another turned down. Each statement keeps its
-    own limit: a lookup's `take()` keeps its whole set, a ranked search's
-    `take(limit=5)` its best 5.
+    Like SQL's `COALESCE`, it stops there: the statements after it don't run. Each
+    statement keeps its own limit.
 
     Args:
         first: The statement tried first.
-        second: The statement tried when `first` finds nothing.
-        more: Further statements, each tried when every one before it found nothing.
+        second: The statement tried if `first` finds nothing.
+        more: More statements, each tried if all those before it find nothing.
 
     Returns:
-        The statements coalesced, ready to be prepared.
+        The complete statement.
 
     Raises:
-        TypeError: A statement isn't a `Statement`.
+        TypeError: An argument isn't a `Statement`.
         StatementError: Two statements are identical.
 
     Example:
-        named = search("chunks").retrieve(scan("outline_reference", depth=50)).take()
+        named = search("chunks").retrieve(scan("reference", depth=50)).take()
         ranked = search("chunks").retrieve(scan("dense", depth=50)).take(limit=5)
         statement = coalesce(named, ranked)
     """
@@ -609,32 +529,22 @@ def coalesce(
 
 
 def replay(statement: Statement) -> Statement:
-    """Return `statement` built again through the steps, checking the order of its stages.
+    """Build a statement again step by step, to check the order of its stages.
 
-    A statement built at run time (from config, by an agent) never went through the
-    steps, so mypy never saw its order. Replaying takes the step each stage stands for,
-    in order: every stage must be a step the state so far offers, and the last state
-    must be a `Statement`. The order rules thus live only in the steps.
-
-    A chain starts from `search(index)`, or from `union(…)` when its first stage is a
-    `Union`. Each branch is replayed the same way, from the statement's index, and must
-    end before a `Take`. An error names the stage's path, e.g.
-    `stages[0].branches[1][2]`.
+    Use it for a statement built at run time, whose order mypy couldn't check. Error
+    messages say which stage is wrong, e.g. `stages[0].branches[1][2]`.
 
     Args:
-        statement: The statement to check, however it was built.
+        statement: The statement to check.
 
     Returns:
-        An equal statement, built from checked steps; run this one, not the one given.
+        An equal statement, built from checked steps.
 
     Raises:
-        StatementError: A stage isn't one the state before it offers (or isn't a stage
-            at all), the stages stop before a `Take`, or a union's branch doesn't end
-            at `Candidates` or `CandidateLists`.
-        ValueError: The index's name is empty, or a stage's settings are wrong,
-            found as its step builds it again (see the steps).
-        TypeError: The index's name isn't a `str`, a scan isn't a `Scan`, or a
-            reranker's name isn't a `str`.
+        StatementError: A stage can't follow the one before it, the last stage isn't a
+            `Take`, or a union's branch is incomplete or already complete.
+        ValueError: The index's name is blank, or a stage's settings are wrong.
+        TypeError: A name isn't a `str`, or a scan isn't a `Scan`.
     """
     state = _replay_stages(statement.stages, index=statement.index, at="stages")
     if not isinstance(state, Statement):
@@ -645,11 +555,10 @@ def replay(statement: Statement) -> Statement:
 
 
 def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
-    """Return the state `stages` reach, replayed from the start of their chain.
+    """Return the state reached by taking each of `stages` as a step.
 
     Raises:
-        StatementError: A stage isn't one the state before it offers, or a union's
-            branch is wrong (see `_replay_branch`).
+        StatementError: A stage can't follow the one before it.
     """
     state, rest = _replay_start(stages, index=index, at=f"{at}[0]")
     for position, stage in rest:
@@ -679,11 +588,11 @@ def _replay_stages(stages: Sequence[Stage], *, index: str, at: str) -> _State:
 def _replay_branch(
     stages: Sequence[Stage], *, index: str, at: str
 ) -> Candidates | CandidateLists:
-    """Return one of a union's branches replayed: a chain ending before a `Take`.
+    """Return the state reached by one branch of a union.
 
     Raises:
-        StatementError: A stage isn't one the state before it offers, or the branch
-            ends at `Query` (it finds nothing) or at `Statement`.
+        StatementError: A stage can't follow the one before it, or the branch retrieves
+            nothing or ends with a `Take`.
     """
     state = _replay_stages(stages, index=index, at=at)
     if not isinstance(state, Candidates | CandidateLists):
@@ -696,13 +605,13 @@ def _replay_branch(
 def _replay_start(
     stages: Sequence[Stage], *, index: str, at: str
 ) -> tuple[_State, Iterator[tuple[int, Stage]]]:
-    """Return the state a chain starts from, and the stages left to take, by position.
+    """Return the state a chain starts from, and its other stages by position.
 
-    A first stage that's a `Union` is the start: its branches are replayed and joined
-    by `union(…)`. Otherwise the chain starts at `search(index)`, every stage left.
+    A chain starts with a union if its first stage is one, and with `search(index)`
+    otherwise.
 
     Raises:
-        StatementError: A branch is wrong (see `_replay_branch`).
+        StatementError: One of the union's branches is wrong.
     """
     match stages:
         case (Union(branches=branches), *_):
@@ -716,7 +625,7 @@ def _replay_start(
 
 
 def _written_as_chain(stages: Sequence[Stage], *, index: str) -> str:
-    """Return `stages` written as the steps that build them, from their chain's start."""
+    """Return `stages` written as the steps that build them."""
     match stages:
         case (Union(branches=branches), *rest):
             written = ", ".join(
@@ -759,7 +668,7 @@ def _written_as_step(stage: object) -> str:
 
 
 def _written_window(window: Window) -> str:
-    """Return `window` written as its call, its fields by name."""
+    """Return `window` written as the call that builds it."""
     names = [field.name for field in window.partition_by]
     # A one-field tuple keeps its comma, as Python writes it
     partition_by = f"({names[0]},)" if len(names) == 1 else f"({', '.join(names)})"

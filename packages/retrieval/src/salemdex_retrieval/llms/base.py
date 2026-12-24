@@ -1,12 +1,4 @@
-"""The base class of every LLM adapter: what callers use, and what an adapter writes.
-
-An LLM writes text: a rewrite of the query, a list of rewordings, later a grade or an
-answer. The app supplies it as an adapter, a client for a local server (Ollama, vLLM,
-llama.cpp) or a hosted model, speaking plain data only. The engine never calls it:
-role adapters do, each filling a role the engine knows (a `QueryRewriter`, say) with
-an LLM and a prompt the app writes in its own language. So the prompts stay with the
-roles, and an adapter is asked only for what every backend can do.
-"""
+"""The base class of every LLM adapter, and the messages and replies it works with."""
 
 import itertools
 from abc import ABC, abstractmethod
@@ -26,14 +18,12 @@ type MessageRole = Literal["user", "assistant"]
 
 @dataclass(frozen=True, kw_only=True)
 class LlmMessage:
-    """One turn of the conversation sent to an LLM.
+    """One message of the conversation sent to an LLM.
 
     Attributes:
-        role: Who said it: `"user"` for input the model answers (the query, a passage
-            to judge), `"assistant"` for what the model said before, its earlier
-            replies or a few-shot answer written for it, which it continues in the
-            same form.
-        text: What was said, without whitespace at either end; not empty.
+        role: Who said it: `"user"` for what the model answers, `"assistant"` for the
+            model's own earlier replies, or example replies written for it.
+        text: What was said, stripped; never empty.
     """
 
     role: MessageRole
@@ -43,8 +33,7 @@ class LlmMessage:
         """Check the role and strip the text.
 
         Raises:
-            ValueError: `role` isn't `"user"` or `"assistant"`, or `text` is empty or
-                only whitespace.
+            ValueError: `role` isn't `"user"` or `"assistant"`, or `text` is blank.
             TypeError: `text` isn't a `str`.
         """
         if self.role not in ("user", "assistant"):
@@ -59,18 +48,13 @@ class LlmMessage:
 
 @dataclass(frozen=True, kw_only=True)
 class LlmResponse:
-    """What an LLM wrote in one call.
+    """A text reply from an LLM.
 
     Attributes:
-        text: The model's output, unchecked. It may be empty, or cut off when
-            `reached_output_limit`.
-        reached_output_limit: Whether the model stopped at `max_output_tokens`
-            instead of finishing. A cut-off text may still serve, so the caller
-            decides.
-        seconds: How long the caller waited for the reply, measured by the adapter:
-            the model's own work, and any time the server spent loading it or
-            queueing the call. Left out when replies are compared: the same reply
-            never takes exactly the same time twice.
+        text: What the model wrote. It may be empty or cut off.
+        reached_output_limit: Whether the text was cut off at `max_output_tokens`.
+        seconds: How long the call took, including any time the server spent queueing it
+            or loading the model. Ignored when responses are compared.
     """
 
     text: str
@@ -80,14 +64,12 @@ class LlmResponse:
 
 @dataclass(frozen=True, kw_only=True)
 class StructuredResponse[T]:
-    """What an LLM replied in one call, read as the type asked for.
-
-    There's one only for a finished reply that fits the type; any other raises.
+    """A reply from an LLM, read as the type asked for.
 
     Attributes:
-        value: The reply, as an instance of the type.
-        seconds: How long the caller waited, as `LlmResponse.seconds`. Left out when
-            responses are compared.
+        value: The reply, as an instance of that type.
+        seconds: How long the call took, including any time the server spent queueing it
+            or loading the model. Ignored when responses are compared.
     """
 
     value: T
@@ -95,23 +77,14 @@ class StructuredResponse[T]:
 
 
 class Llm(ABC):
-    """A model writing a reply to a conversation, following the app's instructions.
+    """A model that replies to a conversation.
 
-    Callers use `generate` for text and `generate_structured` for data. An adapter, for
-    a local server or a hosted model, inherits from it and writes only `_generate`:
-    checking the messages, and turning a type into a schema and a reply into a value,
-    are the same for every backend, so they're done here once.
+    Call `generate` for text and `generate_structured` for data. Both send one
+    conversation and wait for the whole reply.
 
-    Role adapters call it, never the engine. One call sends one conversation and blocks until the reply:
-    running calls at once is the caller's pool's job. Each call must bound its own
-    time with a timeout near the caller's deadline, since a call past that deadline
-    keeps its thread until it ends.
-
-    It asks only what every supported backend can do: no streaming, tools or images.
-    An adapter maps the arguments to its backend's (the system prompt as Anthropic's
-    `system` parameter or a first `system` message, the schema to its
-    structured-output option), and raises `LlmError` for every way the backend fails,
-    so a role adapter catches one error.
+    To support a new backend, inherit from this class and write `_generate`. An adapter
+    must limit how long a call can take, and raise `LlmError` whenever the backend
+    fails.
 
     Example:
         @dataclass(frozen=True, kw_only=True)
@@ -125,9 +98,6 @@ class Llm(ABC):
             max_output_tokens=50,
         )
         if response.value.offensive: ...
-
-    Nothing here names the model, as with `DenseEmbedder`: the app chooses one for
-    each role and records it.
     """
 
     def generate(
@@ -138,31 +108,26 @@ class Llm(ABC):
         max_output_tokens: int,
         temperature: float | None = None,
     ) -> LlmResponse:
-        """Return the model's reply to `messages` as text, following `system_prompt`.
+        """Return the model's reply to `messages` as text.
 
         Args:
-            messages: The conversation, starting and ending with a `"user"`
-                message, the roles alternating.
-            system_prompt: The app's instructions for the whole conversation, in its
-                own language: what to write, and in what form.
-            max_output_tokens: The most tokens the model may write, counted in its own
-                tokens. The backend stops it there, and the reply says so.
-            temperature: How varied the output is, from 0, the most predictable; None
-                for the model's default. None is the portable choice: some backends
-                refuse the setting entirely (current Claude models answer any
-                temperature with a 400), and the others take different ranges
-                (OpenAI-compatible servers up to 2). When given, keep to 0-1.
+            messages: The conversation. It starts and ends with a `"user"` message, and
+                the roles alternate.
+            system_prompt: The instructions for the whole conversation.
+            max_output_tokens: The most tokens the model may write. A longer reply is
+                cut off there.
+            temperature: How varied the reply is, from 0 to 1; 0 is the most
+                predictable. None uses the model's default, and is the only choice for a
+                model that doesn't accept a temperature.
 
         Returns:
-            The reply: its text, whether it was cut off, and how long it took.
+            The text, whether it was cut off, and how long the call took.
 
         Raises:
             ValueError: `messages` isn't in the order above, or `max_output_tokens`
                 isn't a positive `int`.
-            LlmError: The backend gave no usable reply: it couldn't be reached,
-                answered with an error, took longer than the adapter's timeout or
-                refused, or the prompt is longer than the model's window. The
-                backend's own error is chained as the cause.
+            LlmError: The model gave no usable reply: the server failed or took too
+                long, or the model refused.
         """
         _check_messages(messages)
         check_positive_int(max_output_tokens, name="max_output_tokens")
@@ -185,36 +150,35 @@ class Llm(ABC):
     ) -> StructuredResponse[T]:
         """Return the model's reply to `messages` as an `output_type`.
 
-        The backend is asked to keep its output to the type's JSON form, and the reply
-        is checked anyway, since a server may ignore that. Show the form in the prompt
-        too, e.g. `{"offensive": true}`: a server may hold the model to it without
-        telling it (Ollama does), and a model that doesn't know it can choose worse, or
-        write only spaces until it reaches the limit.
+        Show the JSON form in the prompt, e.g. `{"offensive": true}`. The model may not
+        see it otherwise, and its replies are then worse.
 
         Args:
-            messages: The conversation, as for `generate`.
-            output_type: A dataclass whose fields are `str`, `int`, `bool`, a `Literal`
-                of strings, other such dataclasses, or a `list[X]` or `tuple[X, ...]`
-                of any of these. Every field must be in the
-                reply, one with a default too. It can't contain itself. Check what the
-                type can't say (counts, lengths) on the value returned: an error its
-                own `__post_init__` raises isn't turned into an `LlmError`.
-            system_prompt: The app's instructions, as for `generate`.
-            max_output_tokens: The most tokens the model may write. A reply reaching
-                it is refused, so leave room for the longest one.
-            temperature: How varied the output is, as for `generate`.
+            messages: The conversation. It starts and ends with a `"user"` message, and
+                the roles alternate.
+            output_type: A dataclass. Its fields can be `str`, `int`, `bool`, a
+                `Literal` of strings, another such dataclass, or a `list[X]` or
+                `tuple[X, ...]` of these. The reply must give every field, even one with
+                a default. A type can't contain itself.
+            system_prompt: The instructions for the whole conversation.
+            max_output_tokens: The most tokens the model may write. A reply that reaches
+                it can't be used, so leave some room.
+            temperature: How varied the reply is, from 0 to 1; 0 is the most
+                predictable. None uses the model's default, and is the only choice for a
+                model that doesn't accept a temperature.
 
         Returns:
-            The value and how long it took.
+            The value, and how long the call took.
 
         Raises:
-            ValueError: `messages` isn't in the order `generate` requires, or
-                `max_output_tokens` isn't a positive `int`.
-            TypeError: `output_type` isn't a dataclass, or has a field of another
-                type; raised before the model is called.
+            ValueError: `messages` isn't in the order above, or `max_output_tokens`
+                isn't a positive `int`.
+            TypeError: `output_type` isn't a dataclass, or has a field of another type.
             LlmOutputError: The reply was cut off, isn't JSON or doesn't fit the type.
-                It's an `LlmError`, so catching that covers both.
-            LlmError: The backend gave no usable reply, as for `generate`.
+                It's a kind of `LlmError`.
+            LlmError: The model gave no usable reply: the server failed or took too
+                long, or the model refused.
+            Exception: Any error `output_type` raises itself when it's built.
         """
         _check_messages(messages)
         check_positive_int(max_output_tokens, name="max_output_tokens")
@@ -242,47 +206,33 @@ class Llm(ABC):
         temperature: float | None,
         output_schema: Mapping[str, object] | None,
     ) -> LlmResponse:
-        """Return the backend's reply: the one method an adapter writes.
+        """Return the backend's reply. This is the one method an adapter writes.
 
         Args:
-            messages: The conversation, already checked: it starts and ends with a
-                `"user"` message, the roles alternating.
-            system_prompt: The instructions, placed where the backend expects them.
-            max_output_tokens: The limit the backend must stop the model at, already
-                checked: at least 1.
-            temperature: Sent when given; None leaves the model's default.
-            output_schema: A JSON Schema to constrain the output to, wrapped as the
-                backend expects; None for free text. It uses `object`, `array`,
-                `string`, `integer`, `boolean`, `enum`, `required` and
-                `additionalProperties: false` only. A backend that can't constrain its
-                output may ignore it: the reply is checked afterwards.
+            messages: The conversation, already checked.
+            system_prompt: The instructions, to put where the backend expects them.
+            max_output_tokens: The most tokens the model may write, already checked.
+            temperature: How varied the reply is; None for the model's default.
+            output_schema: The JSON Schema the reply should follow, or None for free
+                text. A backend that can't enforce one may ignore it.
 
         Returns:
-            The reply: its text as it came, whether it was cut off, and how long the
-            call took, measured here.
+            The text as it came, whether it was cut off, and how long the call took.
 
         Raises:
-            LlmError: The backend gave no usable reply, for any reason, with its own
-                error chained as the cause.
+            LlmError: The backend gave no usable reply. Chain its own error as the
+                cause.
         """
 
 
 def _check_messages(messages: Sequence[LlmMessage]) -> None:
-    """Check that `messages` is a conversation every backend accepts.
-
-    The conversation starts with a `"user"` message,
-    as Anthropic requires, and ends with one, so the model replies to it: a final
-    `"assistant"` message would be taken for the start of the reply (prefill), which
-    not every backend supports. The roles alternate, as Anthropic requires;
-    OpenAI-compatible servers take other orders, but models follow them unreliably.
-
-    Args:
-        messages: The conversation about to be sent.
+    """Check that `messages` starts and ends with a user message, the roles alternating.
 
     Raises:
-        ValueError: `messages` is empty, starts or ends with an `"assistant"`
-            message, or holds two messages of one role in a row.
+        ValueError: It's empty, or in another order.
     """
+    # Anthropic requires this order. Other servers take more, but models follow it
+    # less reliably, and some read a final assistant message as the reply's start
     if not messages:
         raise ValueError("Llm calls require at least one message")
     if messages[0].role != "user":

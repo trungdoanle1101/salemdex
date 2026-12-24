@@ -1,10 +1,7 @@
-"""A scripted LLM for tests: it gives the replies it was handed, in order, and records
-each call.
+"""A fake LLM for tests, which gives scripted replies and records each call.
 
-It needs no server, network or model, so a role adapter's tests can pin what it does
-with every kind of reply: a good one, output that doesn't parse, output cut off at the
-token limit, or the backend failing (`LlmError`). How good a model's texts are is
-evaluation's concern, not these tests'.
+Use it to test how code handles each kind of reply: a good one, one that can't be read,
+one cut off, or a failure.
 """
 
 import threading
@@ -22,14 +19,14 @@ type ScriptedReply = str | LlmResponse | Exception
 
 @dataclass(frozen=True, kw_only=True)
 class LlmCall:
-    """One call a `FakeLlm` received, with its arguments as given.
+    """One call a `FakeLlm` received.
 
     Attributes:
-        messages: The conversation sent.
-        system_prompt: The instructions sent.
-        max_output_tokens: The token limit asked for.
-        temperature: The temperature asked for; None for the model's default.
-        output_schema: The JSON Schema asked for; None for free text.
+        messages: The conversation.
+        system_prompt: The instructions.
+        max_output_tokens: The token limit.
+        temperature: The temperature; None for the model's default.
+        output_schema: The JSON Schema; None for free text.
     """
 
     messages: tuple[LlmMessage, ...]
@@ -40,29 +37,26 @@ class LlmCall:
 
 
 class FakeLlm(Llm):
-    """An LLM giving the replies it was handed, one per call, in order.
+    """An LLM that gives scripted replies, one per call, in order.
 
-    `Llm` checks the messages before the fake sees them, as for a real adapter. Tests
-    can rely on:
+    A `str` is returned as a finished reply that took 0 seconds, an `LlmResponse` as it
+    is, and an exception is raised. A call with no reply left raises `AssertionError`.
 
-    - the n-th call gets the n-th reply: a `str` as a finished reply that took 0
-      seconds, an `LlmResponse` as it is, an exception raised;
-    - `calls` holds every call whose messages passed the check, in order; a call
-      refused by the check uses no reply;
-    - a call with no reply left raises `AssertionError`, so a test calling more often
-      than it planned fails loudly instead of being handed something;
-    - calls from several threads at once are safe, but which call gets which reply
-      then depends on timing: give each role running at once its own fake.
+    `calls` holds every call received, in order. A call refused for its messages or
+    token limit isn't recorded and uses no reply.
+
+    Several threads can call it safely, but which call gets which reply then depends on
+    timing. Give each thread its own fake if that matters.
 
     Example:
-        llm = FakeLlm(['["thời hạn nộp hồ sơ"]', LlmError("unreachable")])
+        llm = FakeLlm(['{"queries": ["thời hạn nộp hồ sơ"]}', LlmError("unreachable")])
     """
 
     def __init__(self, replies: Iterable[ScriptedReply]) -> None:
-        """Hold the replies to give, in order.
+        """Build the fake.
 
         Args:
-            replies: One per call expected, in the order the calls come.
+            replies: The replies to give, one for each call expected.
         """
         self._replies: deque[ScriptedReply] = deque(replies)
         self._lock = threading.Lock()
@@ -77,22 +71,11 @@ class FakeLlm(Llm):
         temperature: float | None,
         output_schema: Mapping[str, object] | None,
     ) -> LlmResponse:
-        """Record the call, then give the next reply.
-
-        Args:
-            messages: The conversation, already checked.
-            system_prompt: The instructions, recorded only.
-            max_output_tokens: The token limit, recorded only.
-            temperature: The temperature, recorded only.
-            output_schema: The JSON Schema, recorded only: the reply is the one
-                handed, whether or not it fits.
-
-        Returns:
-            The next reply: a `str` as a finished reply, an `LlmResponse` as it is.
+        """Record the call and give the next reply.
 
         Raises:
             AssertionError: No reply is left.
-            Exception: The next reply is an exception, such as `LlmError`.
+            Exception: The next reply is an exception.
         """
         with self._lock:
             self.calls.append(

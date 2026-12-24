@@ -1,7 +1,7 @@
-"""LLMs: the models writing text for the roles built on them, such as the rewriters.
+"""LLMs: models that write text or structured data.
 
-Adapters needing an optional extra aren't imported here; import them from their own
-module. The fake for tests is in `llms.fake`.
+Import an adapter that needs an optional extra from its own module. The fake for tests
+is in `llms.fake`.
 """
 
 from salemdex_retrieval.llms.base import (

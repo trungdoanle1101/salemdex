@@ -1,11 +1,7 @@
-"""The engine and its prepared statements: the one way to run a search statement.
+"""The engine, which runs search statements.
 
-The app builds one `Engine` for its whole life, registering under a name each index
-a statement may search and each reranker, with the validity check every run applies.
-The scans a statement may run on an index come from the index: one per vector of its
-schema, named after the vector, and one per entry of its `lookups`. `Engine.prepare`
-checks a statement against them once, and returns a `PreparedStatement`, which runs it
-for any query:
+An app builds one `Engine` with its indexes, rerankers and rewriters, prepares its
+statements when it starts, and runs them for each query:
 
     engine = Engine(
         validity=validity,
@@ -16,24 +12,7 @@ for any query:
         search("chunks").retrieve(scan("dense", depth=50)).rerank("bge").take(limit=10)
     )
     result = prepared.execute(query, where=where)
-    result.passages     # best first, each with its window chunks and trail
-    result.stretches    # the same chunks arranged for reading
-
-Each run is given what changes from one search to the next: the query, and a filter
-(`where`) applied inside every read of the index, before ranking. The filter is
-required (`Everything()` matches every chunk), so no search runs unfiltered by
-accident. Validity applies at every gate: where candidates enter, after each
-retrieve, and again before `Take`; a window's chunks pass both too.
-
-What's registered is private and read-only, and only `prepare` builds a prepared
-statement, so a statement runs only with what the app registered, and never
-unchecked. Like a prepared statement in SQL, with the slots fixed: the query and
-the filter.
-
-A search's rewrites run at once, in threads the engine keeps for its whole life, and
-the search waits for them until one deadline; a rewrite that is late, finds no free
-thread, or fails falls back to the query as asked. The app closes the engine when it
-stops (`close`, or a `with` block).
+    result.passages     # best first, each with how it was ranked
 """
 
 from __future__ import annotations
@@ -105,12 +84,9 @@ from salemdex_retrieval.rewriters import (
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class Engine:
-    """A search engine: the indexes, models and validity check statements run with.
+    """The indexes, models and validity check that statements run with.
 
-    Built once, for the whole life of the app, and closed when the app stops. It's
-    frozen and keeps read-only copies of the mappings it's given, so nothing
-    registered can change under a statement already prepared. An app with nothing to
-    check passes `AlwaysValid()`, which says so explicitly.
+    Build one for the whole life of the app, and close it when the app stops.
 
     Example:
         with Engine(
@@ -123,33 +99,19 @@ class Engine:
             ...
 
     Args:
-        validity: Which chunks may be served now, asked at every gate.
-        indexes: The index each name a statement may use stands for. Its scans
-            come from it: one per vector of its schema, named after the vector,
-            and one per entry of its `lookups`, under the entry's name.
-        rerankers: The reranker each name a statement may use stands for.
-        query_rewriters: The rewriter each name a statement may use stands for; none
-            by default. Any step reading a rewrite takes any of them:
-            `with_single_query` and a rerank read its main text,
-            `with_multi_query` every text. Each rewriter's `max_queries` bounds the
-            texts kept from it, so a `with_multi_query` searches each scan at most
-            that many times.
-        rewrite_timeout_seconds: How long a search waits for its rewrites, all
-            together; 120 by default, generous so a local model answering one call
-            at a time still finishes a fan-out's rewrites: a deployment sets it from
-            the rewrites' measured latency. A rewrite past it fails as `"late"` and
-            keeps running until it ends, since a thread can't be stopped: a rewriter
-            should bound its own work near this, e.g. with an HTTP timeout. A fan-out's
-            decomposition and its decomposed queries' rewrites share it: the
-            rewrites get what the decomposition left, so a fan-out waits no longer
-            than a search without one.
-        max_concurrent_rewrites: The most rewrites running at once, across every
-            search; 8 by default. A rewrite finding none free fails as `"refused"`
-            instead of waiting, so a slow model makes answers worse, never the
-            search slower. Allow for the rewriters a statement names times the
-            searches run at once, or rewrites are refused under ordinary load. A
-            fan-out's rewrites run together, for every decomposed query: up to its
-            decomposer's `max_queries` times the rewriters its statement names.
+        validity: Decides which chunks may be shown now. It's asked during every search.
+            Use `AlwaysValid()` to show them all.
+        indexes: The indexes to search, by name. A statement can scan each vector of an
+            index's schema, by the vector's name, and each of the index's lookups.
+        rerankers: The rerankers, by name.
+        query_rewriters: The rewriters, by name.
+        rewrite_timeout_seconds: How long to wait for a set of rewrites that run
+            together; 120 by default. One that takes longer fails as `"late"`. Its
+            thread stays busy until it ends, so give each rewriter a timeout of its own,
+            a little under this one.
+        max_concurrent_rewrites: The most rewrites running at once, over all searches; 8
+            by default. One that finds no free thread fails at once as `"refused"`.
+            Allow for the rewriters one search uses, times the searches running at once.
     """
 
     validity: InitVar[Validity]
@@ -175,21 +137,15 @@ class Engine:
         rewrite_timeout_seconds: float,
         max_concurrent_rewrites: int,
     ) -> None:
-        """Check the settings and the registered names, and keep read-only copies of
-        what's registered.
-
-        Names must be given as statements hold them, stripped, or no statement could
-        name them. No rewrite thread starts until a search first rewrites.
+        """Check the settings and keep read-only copies of the mappings.
 
         Raises:
-            TypeError: A name isn't a `str`, an index's lookups' included, or
-                `rewrite_timeout_seconds` isn't a real number.
-            ValueError: A name is empty, or has whitespace at either end, an index's
-                lookups' included; or an index has a lookup with the name of one of
-                its vectors; or a
-                rewriter's `max_queries` or `max_concurrent_rewrites` isn't a
-                positive `int`; or `rewrite_timeout_seconds` is NaN, infinite or not
-                above 0.
+            TypeError: A name isn't a `str`, or `rewrite_timeout_seconds` isn't a
+                number.
+            ValueError: A name is empty or has spaces around it, an index has a lookup
+                and a vector with the same name, a rewriter's `max_queries` or
+                `max_concurrent_rewrites` isn't a positive `int`, or
+                `rewrite_timeout_seconds` isn't a finite number above 0.
         """
         check_positive_int(max_concurrent_rewrites, name="max_concurrent_rewrites")
         rewrite_timeout_seconds = to_finite_float(
@@ -234,7 +190,7 @@ class Engine:
         )
 
     def __enter__(self) -> Engine:  # noqa: PYI034
-        """Return the engine, to close it when the `with` block ends."""
+        """Return the engine, which closes when the `with` block ends."""
         return self
 
     def __exit__(
@@ -243,7 +199,7 @@ class Engine:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """Close the engine; an error raised inside the block passes through."""
+        """Close the engine. An error from the block still passes through."""
         self.close()
 
     @overload
@@ -260,30 +216,22 @@ class Engine:
     def prepare(
         self, statement: Statement | DecomposedStatement | CoalescedStatement
     ) -> PreparedStatement | PreparedDecomposedStatement | PreparedCoalescedStatement:
-        """Return `statement` checked against this engine, ready to run for any query.
+        """Check a statement and make it ready to run.
 
-        Checked once, here, so a wrong statement fails before any model is called or
-        any index is read, and each run checks only its own inputs. The statement is
-        replayed first, so one built at run time is checked like one built by the
-        steps, and the replayed one is what runs. A `DecomposedStatement`'s wrapped
-        statement is prepared as any statement, and its decomposer checked too; so is
-        each of a `CoalescedStatement`'s statements.
+        Prepare each statement once, when the app starts: a wrong one fails here, before
+        any search.
 
         Args:
-            statement: The statement to prepare, however it was built.
+            statement: The statement to prepare.
 
         Returns:
-            A `PreparedStatement`, a `PreparedDecomposedStatement` for a
-            `DecomposedStatement`, or a `PreparedCoalescedStatement` for a
-            `CoalescedStatement`.
+            The prepared statement, to run with `execute`.
 
         Raises:
-            StatementError: The stages come in an order the steps don't allow; the
-                index isn't registered, a scan isn't one of the index's, or a
-                reranker or a rewriter, the decomposer included, isn't registered.
-            SchemaMismatchError: A window's field isn't one of the index's schema.
-            ValueError: The index's name is empty, or a stage's settings are wrong
-                (see `replay`).
+            StatementError: The stages are in a wrong order, or the statement names an
+                index, scan, reranker or rewriter the engine doesn't have.
+            SchemaMismatchError: A window uses a field its index doesn't have.
+            ValueError: The index's name is blank, or a stage's settings are wrong.
             TypeError: A name isn't a `str`, or a scan isn't a `Scan`.
         """
         match statement:
@@ -318,11 +266,10 @@ class Engine:
                 assert_never(statement)
 
     def close(self) -> None:
-        """Stop the rewrite threads, without waiting for rewrites still running.
+        """Stop accepting rewrites.
 
-        A rewrite still running goes on until it ends. Afterwards, a statement that
-        names a rewriter raises when run. Why not wait: a hung rewrite would hold up
-        whoever closes the engine, such as a server shutting down.
+        It doesn't wait for those still running, which go on until they end. Afterwards,
+        running a statement that names a rewriter raises `RuntimeError`.
         """
         self._rewrite_pool.close()
 
@@ -333,13 +280,15 @@ class Engine:
         rewriters_used: AbstractSet[str],
         deadline: Deadline,
     ) -> list[Rewrites]:
-        """Run the registered rewriters named in `rewriters_used` on every query at
-        once, and return one `Rewrites` per query, in the order of `queries`.
+        """Run the rewriters named in `rewriters_used` on every query, all at once.
+
+        Returns:
+            The rewrites of each query, in the order of `queries`.
 
         Raises:
-            TypeError: A rewriter broke its contract (see `rewrites.rewrite_each`).
+            TypeError: A rewriter returned something of the wrong type.
             RuntimeError: The engine is closed.
-            Exception: A rewriter raised something other than `RewriteError`.
+            Exception: Any error a rewriter raises other than `RewriteError`.
         """
         return rewrite_each(
             queries,
@@ -349,12 +298,11 @@ class Engine:
         )
 
     def _check_stage(self, stage: Stage, *, source: Source, index_name: str) -> None:
-        """Check that `stage` names only what `source` and the engine hold, and fits it.
+        """Check that the engine and `source` have everything `stage` names.
 
         Raises:
-            StatementError: A scan isn't one of the source's, or a reranker or a
-                rewriter isn't registered.
-            SchemaMismatchError: A window's field isn't one of the index's schema.
+            StatementError: A scan, reranker or rewriter is missing.
+            SchemaMismatchError: A window uses a field the index doesn't have.
         """
         index = source.index
         derived_scans = source.scans
@@ -401,7 +349,7 @@ class Engine:
         """Check that `rewriter` is registered.
 
         Raises:
-            StatementError: It isn't registered.
+            StatementError: It isn't.
         """
         if rewriter in self._query_rewriters:
             return
@@ -411,23 +359,14 @@ class Engine:
         )
 
     def _rewrite_deadline(self) -> Deadline:
-        """Return when a search starting now stops waiting for its rewrites."""
+        """Return when rewrites starting now are no longer waited for."""
         return Deadline.after(self._rewrite_timeout_seconds)
 
 
 class PreparedStatement:
-    """A statement an engine checked, run for any query with `execute`.
+    """A checked statement, ready to run for any query.
 
-    Only `Engine.prepare` builds one: calling the class raises `TypeError`, so holding
-    one proves the checks ran. For the same reason it can't be changed: a statement
-    swapped in later would run unchecked. Prepare once, when the app starts, and run it
-    for every search.
-
-    A plain class, not a dataclass: a dataclass's `__init__` is what's refused here,
-    and `dataclasses.replace` would build a changed copy without the checks.
-
-    Attributes:
-        statement: The statement it runs, as replayed when it was prepared.
+    Build one with `Engine.prepare`. It can't be changed.
     """
 
     __slots__ = ("_engine", "_rewriters_used", "_statement")
@@ -437,16 +376,16 @@ class PreparedStatement:
     _engine: Engine
 
     def __init__(self) -> None:
-        """Refuse to build one: `Engine.prepare` is the only way.
+        """Refuse to build one directly.
 
         Raises:
-            TypeError: Always.
+            TypeError: Always. Use `Engine.prepare`.
         """
         raise TypeError("build a PreparedStatement with engine.prepare(statement)")
 
     @property
     def statement(self) -> Statement:
-        """The statement it runs, as replayed when it was prepared."""
+        """The statement it runs."""
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
@@ -456,59 +395,40 @@ class PreparedStatement:
         *,
         where: Filter,
     ) -> ExecutionResult:
-        """Run the statement for `query`, and return its best passages, arranged too.
+        """Run the statement for one query.
 
-        The inputs are checked before any model is called or any index is read. Each
-        rewriter the statement names runs once, before the stages, all of them at
-        once, and the search waits for them until the engine's
-        `rewrite_timeout_seconds`. Each rewriter's texts are stripped, and empty ones
-        and repeats dropped, before the first `max_queries` are kept. A rewrite that
-        fails is skipped: past the deadline (`"late"`), finding no free thread
-        (`"refused"`), raising `RewriteError` or leaving no text (`"error"`). The
-        chains searching with its texts find nothing, and the rest of the statement
-        runs, so a statement with a chain on the query as asked never
-        does worse than without the rewrite. A statement whose every chain reads a
-        failed rewrite returns no passages, with the rewrite in its search's
-        `failed_rewrites`.
+        The rewriters the statement names run first, all at once. If one fails, the
+        parts of the statement that search with its texts find nothing, and the rest
+        still runs.
 
         Args:
-            query: The query, as asked; stripped of whitespace at either end.
-            where: Which chunks may be found, applied inside every read of the index,
-                windows included, before ranking; `Everything()` for every chunk. It
-                must fit the schema of the statement's index.
+            query: The query, as asked.
+            where: Which chunks may be found, applied inside the index before ranking.
+                Use `Everything()` for all of them.
 
         Returns:
-            The one search it ran, in `searches`: at most the statement's limit of
-            passages (every candidate kept, without one), best first, each with its
-            window chunks and trail, and the same chunks arranged into stretches for
-            reading. Its passages are also the result's own `passages`.
+            The passages found, best first, and the details of the one search that ran.
 
         Raises:
-            TypeError: `query` isn't a `str`, `where` isn't a filter, a score or
-                a vector number isn't a real number, a lookup's parser returned
-                something other than a filter or `None`, or a rewriter returned a
-                single `str`, something other than a sequence, or a text that isn't
-                a `str`.
-            ValueError: `query` is empty or only whitespace, or an embedder or a
-                reranker returned the wrong number of rows or scores, or a number that
-                doesn't fit. A rewriter's errors other than `RewriteError` pass
-                through.
-            SchemaMismatchError: `where` uses a field that isn't in the schema of the
-                statement's index, or a lookup's parsed filter does. An error from a
-                lookup's parser passes through.
-            RuntimeError: The statement names a rewriter and the engine is closed.
+            TypeError: `query` isn't a `str`, `where` isn't a filter, or a model, a
+                rewriter or a lookup's parser returned something of the wrong type.
+            ValueError: `query` is blank, or a model returned the wrong number of rows
+                or scores, or a number that can't be used.
+            SchemaMismatchError: `where`, or a filter parsed by a lookup, uses a field
+                the index doesn't have.
+            RuntimeError: The engine is closed and the statement names a rewriter.
+            Exception: Any other error a model, a rewriter or a parser raises.
         """
         query = self._check_inputs(query, where=where)
         return self._run(query, where=where, query_label=AS_ASKED)
 
     def _check_inputs(self, query: str, *, where: Filter) -> str:
-        """Return `query` stripped, once the run's inputs are checked.
+        """Check the inputs of a run, and return `query` stripped.
 
         Raises:
             TypeError: `query` isn't a `str`, or `where` isn't a filter.
-            ValueError: `query` is empty or only whitespace.
-            SchemaMismatchError: `where` uses a field outside the schema of the
-                statement's index.
+            ValueError: `query` is blank.
+            SchemaMismatchError: `where` uses a field the index doesn't have.
         """
         query = to_stripped_str(query, name="query")
         check_is_filter(where, owner="execute")
@@ -519,16 +439,18 @@ class PreparedStatement:
     def _run(
         self, query: str, *, where: Filter, query_label: OriginalQuery
     ) -> ExecutionResult:
-        """Run the statement for `query`, already checked, labelled `query_label`.
+        """Rewrite `query`, already checked, then run the stages.
 
-        Waits for its own rewrites, then runs the stages, so a fan-out can run it once
-        per decomposed query, labelled as that query.
+        `query_label` names the query in every trail.
 
         Raises:
-            TypeError: As `_execute`, or a rewriter's reply has the wrong type.
-            ValueError: As `_execute`.
-            SchemaMismatchError: As `_execute`.
-            RuntimeError: The statement names a rewriter and the engine is closed.
+            TypeError: A model, a rewriter or a lookup's parser returned something of
+                the wrong type.
+            ValueError: A model returned the wrong number of rows or scores, or a number
+                that can't be used.
+            SchemaMismatchError: A filter parsed by a lookup uses a field the index
+                doesn't have.
+            RuntimeError: The engine is closed and the statement names a rewriter.
         """
         deadline = self._engine._rewrite_deadline()
         [rewrites] = self._engine._rewrite_each(
@@ -554,18 +476,17 @@ class PreparedStatement:
         rewritten: Rewrites,
         query_label: OriginalQuery,
     ) -> SearchResult:
-        """Run the statement for `query`, already checked, its rewrites `rewritten`.
+        """Run the stages for `query`, already checked and rewritten.
 
-        `_run` runs the rewrites first. `query_label` names the query in the trail:
-        `AS_ASKED` for the query as asked, `Decomposed` for a decomposed query.
+        `query_label` names the query in every trail.
 
         Raises:
-            TypeError: A score, a vector number or a lookup's parse has the wrong
-                type (see `execute`).
-            ValueError: An embedder or a reranker returned the wrong number of rows
-                or scores, or a number that doesn't fit (see `execute`).
-            SchemaMismatchError: A lookup's parsed filter uses a field outside the
-                schema of the statement's index.
+            TypeError: A model, a rewriter or a lookup's parser returned something of
+                the wrong type.
+            ValueError: A model returned the wrong number of rows or scores, or a number
+                that can't be used.
+            SchemaMismatchError: A filter parsed by a lookup uses a field the index
+                doesn't have.
         """
         index = self._engine._sources[self._statement.index].index
         *stages, last = self.statement.stages
@@ -618,30 +539,26 @@ class PreparedStatement:
         branch: tuple[int, ...],
         stage_timings: list[StageTiming],
     ) -> list[list[Candidate]]:
-        """Return the candidate lists `stages` leave, a union's branches' side by side.
-
-        Each retrieve gates its own chunks, inside a branch too, so no stage after it
-        spends work on a stale one. Each call runs one chain, which starts on the run's
-        query; a union's branches each get their own call.
+        """Run one chain of stages, and return the candidate lists it ends with.
 
         Args:
-            stages: The chain's stages, without the final `Take`.
-            query: The run's query: as asked, or a decomposed query under `fan_out`;
-                the rewriters read it, and a rerank with no rewrite judges against
-                it.
-            rewritten: What the statement's rewrites gave; a rewriter missing from
-                `rewrites` failed, and its chains find nothing.
-            where: The run's filter, applied inside every read of the index.
-            query_label: `query`'s label, for the trail, and the `original` of
-                every rewrite's label.
-            branch: The chain's place among the unions around it, as
-                `StageTiming.branch`; `()` for the statement's own chain.
-            stage_timings: The run's list, which each stage's timing is appended to
-                as it ends, a union's branches' included.
+            stages: The stages, without the final `Take`.
+            query: The query, already checked.
+            rewritten: The query's rewrites. A chain that searches with a missing one
+                finds nothing.
+            where: Which chunks may be found.
+            query_label: The query's name in every trail.
+            branch: Which union branch the chain is in, by position, the outermost union
+                first; `()` outside any union.
+            stage_timings: Where to add each stage's timing.
 
         Raises:
-            ValueError: An embedder or a reranker returned the wrong number of rows or
-                scores, or a number that doesn't fit (see `execute`).
+            TypeError: A model, a rewriter or a lookup's parser returned something of
+                the wrong type.
+            ValueError: A model returned the wrong number of rows or scores, or a number
+                that can't be used.
+            SchemaMismatchError: A filter parsed by a lookup uses a field the index
+                doesn't have.
         """
         lists: list[list[Candidate]] = []
         # Every branch searches the statement's index: `union()` refuses others
@@ -759,7 +676,7 @@ class PreparedStatement:
         engine: Engine,
         rewriters_used: AbstractSet[str],
     ) -> PreparedStatement:
-        """Return `statement` prepared for `engine`; only `Engine.prepare` calls it."""
+        """Return `statement`, already checked, ready to run on `engine`."""
         # `__new__` skips `__init__`, which refuses every other caller
         prepared = cls.__new__(cls)
         object.__setattr__(prepared, "_statement", statement)
@@ -777,12 +694,9 @@ class PreparedStatement:
 
 
 class PreparedDecomposedStatement:
-    """A fanned-out statement an engine checked, run for any query with `execute`.
+    """A checked statement that runs once for each part of a query.
 
-    Only `Engine.prepare` builds one, from a `DecomposedStatement`, and it can't be
-    changed, for the reasons a `PreparedStatement` can't. It holds the wrapped
-    statement prepared as any statement, a `PreparedStatement` or a
-    `PreparedCoalescedStatement`, and runs it once per decomposed query.
+    Build one with `Engine.prepare`. It can't be changed.
     """
 
     __slots__ = ("_engine", "_per_query_statement", "_statement")
@@ -792,10 +706,10 @@ class PreparedDecomposedStatement:
     _per_query_statement: PreparedStatement | PreparedCoalescedStatement
 
     def __init__(self) -> None:
-        """Refuse to build one: `Engine.prepare` is the only way.
+        """Refuse to build one directly.
 
         Raises:
-            TypeError: Always.
+            TypeError: Always. Use `Engine.prepare`.
         """
         raise TypeError(
             "build a PreparedDecomposedStatement with engine.prepare(statement)"
@@ -803,40 +717,36 @@ class PreparedDecomposedStatement:
 
     @property
     def statement(self) -> DecomposedStatement:
-        """The fan-out it runs, its wrapped statement as replayed when prepared."""
+        """The statement it runs."""
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
     def execute(self, query: str, *, where: Filter) -> ExecutionResult:
-        """Decompose `query`, and run the statement once for each decomposed query.
+        """Split the query into parts, and run the wrapped statement for each.
 
-        The inputs are checked before any model is called or any index is read,
-        against every index the wrapped statement may search. The decomposer runs
-        first, alone, waiting up to the engine's `rewrite_timeout_seconds`. Then each
-        decomposed query, in the decomposer's order, runs the wrapped statement as its
-        own `execute` does, its rewrites with a wait of their own, and with its trail
-        labels naming it (`Decomposed`). A wrapped coalesce thus falls back for each
-        decomposed query on its own. The waits aren't shared: the decomposer and each
-        decomposed query's rewrites may each take the whole timeout. A decomposition that fails (`"late"`, `"refused"` or `"error"`, as a
-        rewrite does) runs the statement once on the query as asked, with the failure
-        in `failed_decompositions`.
+        The parts run one after another. If the split fails, the statement runs once on
+        the query as asked, and the result's `failed_decompositions` says why.
+
+        The split and each part's rewrites are waited for separately, so the whole run
+        may wait longer than one `rewrite_timeout_seconds`.
 
         Args:
-            query: The query, as asked; stripped of whitespace at either end.
-            where: Which chunks may be found, applied inside every read of every
-                index in every decomposed query's run.
+            query: The query, as asked.
+            where: Which chunks may be found, applied inside every index before ranking.
+                Use `Everything()` for all of them.
 
         Returns:
-            The searches each decomposed query ran, in `searches`, grouped by
-            decomposed query, in the decomposer's order: one each under a statement,
-            one per statement that ran under a coalesce.
+            The passages found, and the searches that ran, grouped by part.
 
         Raises:
-            TypeError: As `PreparedStatement.execute`; the decomposer's reply is
-                checked as any rewriter's.
-            ValueError: As `PreparedStatement.execute`.
-            SchemaMismatchError: As `PreparedStatement.execute`.
-            RuntimeError: The engine is closed: the decomposer always runs.
+            TypeError: `query` isn't a `str`, `where` isn't a filter, or a model, a
+                rewriter or a lookup's parser returned something of the wrong type.
+            ValueError: `query` is blank, or a model returned the wrong number of rows
+                or scores, or a number that can't be used.
+            SchemaMismatchError: `where`, or a filter parsed by a lookup, uses a field
+                an index doesn't have.
+            RuntimeError: The engine is closed.
+            Exception: Any other error a model, a rewriter or a parser raises.
         """
         inner = self._per_query_statement
         query = inner._check_inputs(query, where=where)
@@ -874,7 +784,7 @@ class PreparedDecomposedStatement:
         query_decomposed_by: str,
         engine: Engine,
     ) -> PreparedDecomposedStatement:
-        """Return `prepared` fanned out by `query_decomposed_by`, both checked."""
+        """Return `prepared` ready to run for each part of a query."""
         result = cls.__new__(cls)
         object.__setattr__(
             result,
@@ -895,12 +805,9 @@ class PreparedDecomposedStatement:
 
 
 class PreparedCoalescedStatement:
-    """A coalesced statement an engine checked, run for any query with `execute`.
+    """Checked statements, tried in order until one finds something.
 
-    Only `Engine.prepare` builds one, from a `CoalescedStatement`, and it can't be
-    changed, for the reasons a `PreparedStatement` can't. It holds each statement
-    prepared as any statement, so a wrong fallback fails at startup, not on the day
-    the statements before it first find nothing.
+    Build one with `Engine.prepare`. It can't be changed.
     """
 
     __slots__ = ("_prepared_statements", "_statement")
@@ -909,10 +816,10 @@ class PreparedCoalescedStatement:
     _statement: CoalescedStatement
 
     def __init__(self) -> None:
-        """Refuse to build one: `Engine.prepare` is the only way.
+        """Refuse to build one directly.
 
         Raises:
-            TypeError: Always.
+            TypeError: Always. Use `Engine.prepare`.
         """
         raise TypeError(
             "build a PreparedCoalescedStatement with engine.prepare(statement)"
@@ -920,53 +827,48 @@ class PreparedCoalescedStatement:
 
     @property
     def statement(self) -> CoalescedStatement:
-        """The statements it tries, each as replayed when prepared, in order."""
+        """The statement it runs."""
         # A property, so mypy refuses an assignment as `__setattr__` does at run time
         return self._statement
 
     def execute(self, query: str, *, where: Filter) -> ExecutionResult:
-        """Run the statements for `query` in order, until one finds a passage.
+        """Run the statements in order until one finds a passage.
 
-        The inputs are checked against every statement before any model is called or
-        any index is read, so a `where` a later statement's schema doesn't fit is
-        refused even when an earlier one finds something. Each statement runs as
-        `PreparedStatement.execute` runs it, its rewrites included, with its own wait
-        of the engine's `rewrite_timeout_seconds`. The ones after the first that
-        finds a passage don't run, and their rewriters aren't called. A statement
-        whose every chain read a failed rewrite has found nothing, so the next one
-        runs.
+        The statements after that one don't run, nor do their rewriters. The rewrites of
+        each statement are waited for separately, so the whole run may wait longer than
+        one `rewrite_timeout_seconds`.
 
         Args:
-            query: The query, as asked; stripped of whitespace at either end.
-            where: Which chunks may be found, applied inside every read of every
-                statement that runs. It must fit the schema of every statement's
-                index.
+            query: The query, as asked.
+            where: Which chunks may be found, applied inside every index before ranking.
+                It must fit the index of every statement, even one that doesn't run. Use
+                `Everything()` for all chunks.
 
         Returns:
-            One search per statement that ran, in `searches`, in order: the ones that
-            found nothing, then the one that found something, if any did. Its
-            passages are the result's own `passages`; none when every statement
+            The passages found, if any, and each search that ran, including those that
             found nothing.
 
         Raises:
-            TypeError: As `PreparedStatement.execute`.
-            ValueError: As `PreparedStatement.execute`.
-            SchemaMismatchError: As `PreparedStatement.execute`, for any of the
-                statements' indexes.
-            RuntimeError: A statement that runs names a rewriter and the engine is
-                closed.
+            TypeError: `query` isn't a `str`, `where` isn't a filter, or a model, a
+                rewriter or a lookup's parser returned something of the wrong type.
+            ValueError: `query` is blank, or a model returned the wrong number of rows
+                or scores, or a number that can't be used.
+            SchemaMismatchError: `where`, or a filter parsed by a lookup, uses a field
+                an index doesn't have.
+            RuntimeError: The engine is closed and a statement that runs names a
+                rewriter.
+            Exception: Any other error a model, a rewriter or a parser raises.
         """
         query = self._check_inputs(query, where=where)
         return self._run(query, where=where, query_label=AS_ASKED)
 
     def _check_inputs(self, query: str, *, where: Filter) -> str:
-        """Return `query` stripped, once the inputs are checked against every statement.
+        """Check the inputs against every statement, and return `query` stripped.
 
         Raises:
-            TypeError: As `PreparedStatement._check_inputs`.
-            ValueError: As `PreparedStatement._check_inputs`.
-            SchemaMismatchError: `where` uses a field outside the schema of any of the
-                statements' indexes.
+            TypeError: `query` isn't a `str`, or `where` isn't a filter.
+            ValueError: `query` is blank.
+            SchemaMismatchError: `where` uses a field one of the indexes doesn't have.
         """
         for prepared in self._prepared_statements:
             query = prepared._check_inputs(query, where=where)
@@ -977,15 +879,17 @@ class PreparedCoalescedStatement:
     ) -> ExecutionResult:
         """Run the statements for `query`, already checked, until one finds a passage.
 
-        Every search is labelled `query_label`, so under a fan-out each statement
-        that ran names the decomposed query it ran for.
+        `query_label` names the query in every trail.
 
         Raises:
-            TypeError: As `PreparedStatement._run`.
-            ValueError: As `PreparedStatement._run`.
-            SchemaMismatchError: As `PreparedStatement._run`.
-            RuntimeError: A statement that runs names a rewriter and the engine is
-                closed.
+            TypeError: A model, a rewriter or a lookup's parser returned something of
+                the wrong type.
+            ValueError: A model returned the wrong number of rows or scores, or a number
+                that can't be used.
+            SchemaMismatchError: A filter parsed by a lookup uses a field the index
+                doesn't have.
+            RuntimeError: The engine is closed and a statement that runs names a
+                rewriter.
         """
         searches: list[SearchResult] = []
         for prepared in self._prepared_statements:
@@ -1002,7 +906,7 @@ class PreparedCoalescedStatement:
     def _create(
         cls, prepared_statements: tuple[PreparedStatement, ...]
     ) -> PreparedCoalescedStatement:
-        """Return `prepared_statements`, each checked, to be tried in order."""
+        """Return `prepared_statements`, already checked, to be tried in order."""
         result = cls.__new__(cls)
         object.__setattr__(
             result,
@@ -1022,5 +926,5 @@ class PreparedCoalescedStatement:
 
 
 def _names(registered: Iterable[str]) -> str:
-    """Return the names `registered`, quoted and sorted, for a message; "none" if none."""
+    """Return the names quoted and sorted, for an error message; "none" if empty."""
     return ", ".join(repr(name) for name in sorted(registered)) or "none"

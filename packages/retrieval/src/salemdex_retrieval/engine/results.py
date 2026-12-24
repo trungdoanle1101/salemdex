@@ -1,16 +1,7 @@
-"""What a search produces: passages with the trail of how each was ranked, and
-stretches, the same chunks arranged for reading.
+"""What a search returns: the passages it found and how each was ranked.
 
-While a statement runs, the engine moves candidates from stage to stage, and each
-stage that ranks a candidate adds an entry to its trail, never changing an earlier
-one. A candidate that passes the final gate becomes a passage. A `SearchResult` holds
-one search's passages, beside the `Stretch`es their window chunks are arranged into
-(`engine.stretches`). Every `execute` returns an `ExecutionResult`, which holds the
-result of each search that ran: one for a plain statement, one per decomposed query for
-a fanned-out one (`fan_out`).
-
-A trail holds scan names, ranks and scores, never text, so it can always be logged,
-and it answers "why is this passage here?" stage by stage.
+Each passage has a trail: one entry for each stage that ranked it. A trail holds names,
+ranks and scores, never text, so it's safe to log.
 """
 
 from __future__ import annotations
@@ -45,20 +36,14 @@ type OriginalQuery = AsAsked | Decomposed
 
 @dataclass(frozen=True, kw_only=True)
 class Passage:
-    """A chunk a search returns, with its window chunks and how it was ranked.
-
-    Only the engine builds passages, from the candidates that passed the final
-    gate. Python can't stop other code from building one, but a passage built
-    elsewhere has skipped that gate.
+    """A chunk a search found, with the chunks around it and how it was ranked.
 
     Attributes:
-        chunk: The chunk found and ranked, the one to cite; its text is the source's
-            own words.
-        window_chunks: The chunks around `chunk` that the statement's `Window` asks
-            for, in its order, with `chunk` among them exactly once; only `chunk`
-            when the statement has no window. A chunk the search may not show leaves
-            a gap.
-        trail: Every entry the stages added, in order; at least one.
+        chunk: The chunk that was found and ranked. This is the one to cite.
+        window_chunks: The chunks to read around `chunk`, in reading order, including
+            `chunk` itself. Only `chunk` if the statement has no window. A chunk that
+            may not be shown is left out.
+        trail: One entry for each stage that ranked the passage, in order; never empty.
     """
 
     chunk: Chunk
@@ -66,11 +51,11 @@ class Passage:
     trail: Trail
 
     def __post_init__(self) -> None:
-        """Check the window's chunks and the trail.
+        """Check the window and the trail.
 
         Raises:
-            ValueError: `window_chunks` holds a chunk twice or doesn't hold the
-                passage's own chunk, or the trail is empty.
+            ValueError: `window_chunks` holds a chunk twice or doesn't hold `chunk`, or
+                `trail` is empty.
         """
         ids = [chunk.id for chunk in self.window_chunks]
         if len(ids) != len(set(ids)):
@@ -84,8 +69,7 @@ class Passage:
     def score(self) -> float:
         """The score from the last stage that ranked the passage.
 
-        The reranker's score if there was one, else the fusion's, else its scan's:
-        comparable only with the other passages of the same search.
+        It can only be compared with other passages of the same search.
         """
         return self.trail[-1].score
 
@@ -93,22 +77,17 @@ class Passage:
     def from_candidate(
         cls, candidate: Candidate, *, window_chunks: Iterable[Chunk]
     ) -> Passage:
-        """Return a passage holding the candidate's chunk, trail and window chunks.
+        """Return a candidate as a passage.
 
-        It converts, it doesn't check the gate: call it only for a candidate that
-        passed it.
+        It doesn't check that the candidate may be shown: do that first.
 
         Args:
-            candidate: A candidate that passed the final gate.
-            window_chunks: The chunks around the candidate's chunk, in order, that
-                chunk among them.
-
-        Returns:
-            The passage, with the candidate's chunk and trail unchanged.
+            candidate: The candidate, already checked.
+            window_chunks: The chunks to read around it, in order, including its own.
 
         Raises:
             ValueError: `window_chunks` holds a chunk twice or doesn't hold the
-                candidate's chunk.
+                candidate's.
         """
         return cls(
             chunk=candidate.chunk,
@@ -119,19 +98,15 @@ class Passage:
 
 @dataclass(frozen=True, kw_only=True)
 class StageTiming:
-    """How long one stage of a search took, and the union branch it ran in.
+    """How long one stage of a search took. Safe to log.
 
-    Safe to log: a stage holds settings and registered names, never the query or a
-    chunk's text.
+    Unions and rewrites have no timing of their own.
 
     Attributes:
-        stage: The stage, as the statement holds it. Never a `Union`, whose time is
-            its branches' stages', nor a `WithSingleQuery` or `WithMultiQuery`, whose
-            rewriter ran before the stages.
-        branch: Where the stage ran: the position of its branch in each union around
-            it, the outermost first. `()` outside any union, `(1,)` in a union's
-            second branch, `(0, 1)` in the second branch of a union that is itself in
-            the first branch of another.
+        stage: The stage.
+        branch: Which union branch the stage ran in, by position, the outermost union
+            first. `()` outside any union and `(1,)` in a union's second branch.
+            `(0, 1)` is the second branch of a union inside another's first branch.
         seconds: How long it took, waiting included.
     """
 
@@ -142,23 +117,15 @@ class StageTiming:
 
 @dataclass(frozen=True, kw_only=True)
 class ExecutionResult:
-    """What executing a statement returns: the result of each search that ran.
-
-    Only the engine builds one. A plain statement runs one search, a coalesce one per
-    statement that ran, and a fanned-out one those of its wrapped statement for each
-    decomposed query.
+    """What running a statement returns.
 
     Attributes:
-        searches: One per search, in the order they ran; never empty. A search that
-            found nothing is here too, without passages. Under a fan-out, grouped by
-            decomposed query, in the decomposer's order; each search's `query`, and
-            its passages' trail labels (`Decomposed`), say which it ran for.
-        failed_decompositions: Why each decomposer that failed did, by its name:
-            `"late"`, `"refused"` or `"error"` (`RewriteFailure`). The query as asked
-            was searched instead, so without this it looks like a query that didn't
-            split. Empty when none failed, and always for a plain statement. A
-            search's own failed rewrites are on its result. Safe to log: names and
-            codes, never text.
+        searches: The result of each search that ran, in order, including those that
+            found nothing; never empty. A plain statement runs one. When the query was
+            split, they're grouped by part.
+        failed_decompositions: Why the query couldn't be split, by the rewriter's name:
+            `"late"`, `"refused"` or `"error"`. The query as asked was searched instead.
+            Empty if nothing failed. Safe to log.
 
     Raises:
         ValueError: `searches` is empty.
@@ -173,13 +140,12 @@ class ExecutionResult:
 
     @property
     def passages(self) -> tuple[Passage, ...]:
-        """Every search's passages, in the order of `searches`, each chunk once.
+        """The passages of every search, in the order of `searches`, each chunk once.
 
-        A chunk several searches found is the passage of the first; the others' are on
-        their own results. For one search, these are its passages, best first. For
-        several, they aren't one ranking: each search scored against its own query, so
-        sorting them by score would mean nothing. The statement's limit applies to
-        each search, so together they may hold more.
+        A chunk found by several searches comes from the first. The passages of one
+        search are best first, but several searches don't form one ranking: their scores
+        can't be compared. There may be more passages than the statement's limit, which
+        applies to each search.
         """
         seen_ids: set[uuid.UUID] = set()
         passages: list[Passage] = []
@@ -194,41 +160,22 @@ class ExecutionResult:
 
 @dataclass(frozen=True, kw_only=True)
 class SearchResult:
-    """The passages one search found, and the same chunks arranged for reading.
-
-    Only the engine builds one, when a statement runs: it arranges the stretches from
-    the passages with the statement's own `Window`, so the two views always agree.
+    """What one search found.
 
     Attributes:
-        query: The text the search ran for, stripped of whitespace at either end: the
-            query as asked, or one of a decomposer's texts. It is the asker's question
-            or built from it, so don't log it. This result's `repr` shows it, so don't
-            log that either.
-        statement: The statement the search ran, never a fan-out or a coalesce:
-            under them, the one of their statements that ran this search. Equal to
-            the statement built, since `prepare` runs one replayed to an equal
-            statement, so a caller can tell which of its statements gave these
-            passages (`search_result.statement == named`).
-        passages: One per chunk ranked, best first; at most the statement's limit. Read
-            them to cite, score or explain what was found.
-        stretches: The passages' window chunks arranged for reading, each chunk once;
-            each passage's chunk sits in exactly one stretch. Without a window, one
-            stretch per passage, in rank order. How they're arranged:
-            `engine.stretches.arrange_stretches`.
-        rewrites: The texts each rewriter the statement names gave, by its name,
-            main text first, as the engine kept them: stripped, without empty ones
-            or repeats, at most its `max_queries`. Includes a rewriter only a rerank
-            read. The trail names a text by its rewriter and position
-            (`Rewritten`); the text itself is only here. It is built from the
-            asker's query and may quote it, so log the names, not the texts.
+        query: The text the search ran for: the query as asked, or one part of it. Don't
+            log it, nor this result's `repr`, which shows it.
+        statement: The plain statement that ran. Compare it with your own to know which
+            one found these passages: `result.statement == named`.
+        passages: The passages, best first. Read them to cite or explain what was found.
+        stretches: The same chunks and those around them, arranged for reading, each
+            chunk once.
+        rewrites: The texts used from each rewriter, by its name. They may quote the
+            query, so log the names only.
         failed_rewrites: Why each rewriter that failed did, by its name: `"late"`,
-            `"refused"` or `"error"` (`RewriteFailure`). None of them is in
-            `rewrites`: the chains searching with their texts found nothing. Safe
-            to log: names and codes, never text.
-        stage_timings: How long each stage took, in the order they ran, the final
-            `Take` last. The time spent waiting for rewriters isn't included. Left
-            out when results are compared: the same search never takes exactly the
-            same time twice.
+            `"refused"` or `"error"`. Safe to log.
+        stage_timings: How long each stage took, in the order they ran, without the wait
+            for rewrites. Ignored when results are compared.
     """
 
     query: str
@@ -242,23 +189,19 @@ class SearchResult:
 
 @dataclass(frozen=True, kw_only=True)
 class Stretch:
-    """A run of chunks to read in order, with the passages whose chunks sit in it.
-
-    Only `arrange_stretches` builds stretches, for a `SearchResult`.
+    """Consecutive chunks to read in order.
 
     Attributes:
-        chunks: Consecutive chunks of one partition, in the window's `order_by`
-            order, each once.
-        passages: The passages whose chunks are among `chunks`, best first; at least
-            one. Their chunks are what was ranked, to mark or cite; the others are
-            context.
+        chunks: The chunks, in reading order, each once; never empty.
+        passages: The passages whose own chunk is among `chunks`, best first; never
+            empty. The other chunks are there for context.
     """
 
     chunks: tuple[Chunk, ...]
     passages: tuple[Passage, ...]
 
     def __post_init__(self) -> None:
-        """Check the stretch holds chunks and passages.
+        """Check the stretch.
 
         Raises:
             ValueError: `chunks` or `passages` is empty.
@@ -271,14 +214,12 @@ class Stretch:
 
 @dataclass(frozen=True, kw_only=True)
 class Candidate:
-    """A chunk being ranked while a statement runs, with its trail so far.
-
-    Each stage that ranks it adds an entry with `followed_by`; the engine turns the
-    candidates that pass the final gate into passages with `Passage.from_candidate`.
+    """A chunk being ranked while a statement runs.
 
     Attributes:
         chunk: The chunk found.
-        trail: The entries so far, in order; at least one.
+        trail: One entry for each stage that has ranked it so far, in order; never
+            empty.
     """
 
     chunk: Chunk
@@ -288,42 +229,34 @@ class Candidate:
         """Check the trail.
 
         Raises:
-            ValueError: The trail is empty.
+            ValueError: `trail` is empty.
         """
         if not self.trail:
             raise ValueError("a passage needs at least one trail entry")
 
     @property
     def score(self) -> float:
-        """The score from the last stage that ranked the candidate.
-
-        The next stage starts from it: a rerank scores the best candidates by it.
-        """
+        """The score from the last stage that ranked the candidate."""
         return self.trail[-1].score
 
     def followed_by(self, entry: TrailEntry) -> Candidate:
-        """Return this candidate with `entry` added to the end of its trail.
+        """Return a copy of this candidate with `entry` added to its trail.
 
         Args:
-            entry: What the latest stage made of the candidate.
-
-        Returns:
-            A new candidate; this one is unchanged.
+            entry: The rank and score the latest stage gave it.
         """
         return replace(self, trail=(*self.trail, entry))
 
 
 @dataclass(frozen=True, kw_only=True)
 class _TrailEntry:
-    """What every trail entry holds: a candidate's place and score in one ranking.
+    """A candidate's place and score in one ranking.
 
-    Private, so that signatures name the closed union `TrailEntry` instead. A
-    subclass that defines `__post_init__` must call `super().__post_init__()`, or it
-    skips the rank check.
+    A subclass with its own `__post_init__` must call `super().__post_init__()`.
 
     Attributes:
-        rank: The candidate's place in the ranking, from 1.
-        score: The candidate's score in that ranking; comparable only within it.
+        rank: Its place, from 1.
+        score: Its score, which can only be compared within the same ranking.
     """
 
     rank: int
@@ -340,15 +273,13 @@ class _TrailEntry:
 
 @dataclass(frozen=True, kw_only=True)
 class Found(_TrailEntry):
-    """A scan found the candidate: its place and score in that scan's list.
+    """A scan found the candidate.
 
     Attributes:
-        scan: The scan's name, as given to `scan`.
-        query: Which text the scan searched with: the query as asked, a decomposed
-            query, or one of a rewriter's texts, each by name and position (see
-            `QueryLabel`). Never the text itself, so a trail can be logged.
+        scan: The scan's name.
+        query: Which text the scan searched with.
         rank: Its place in the scan's list.
-        score: The index's score for the query, e.g. cosine similarity.
+        score: The score the index gave it, e.g. cosine similarity.
     """
 
     scan: str
@@ -357,7 +288,7 @@ class Found(_TrailEntry):
 
 @dataclass(frozen=True)
 class AsAsked:
-    """The query as the person asked it, unchanged."""
+    """The query as the person asked it."""
 
 
 # The one `AsAsked`, `Rewritten.original`'s default: every `AsAsked` is equal, so
@@ -367,17 +298,12 @@ AS_ASKED = AsAsked()
 
 @dataclass(frozen=True, kw_only=True)
 class Rewritten:
-    """One of the texts a rewriter gave, named by the rewriter and its place.
+    """One of the texts a rewriter gave.
 
     Attributes:
         rewriter: The name the rewriter is registered under, e.g. "hyde".
-        position: The text's place among the rewriter's texts, counted from 0:
-            `SearchResult.rewrites[rewriter][position]` is the text, in the result
-            of the run it was found in. 0 is the main text, the one
-            `with_single_query` and a rerank read.
-        original: The query the rewriter read: the query as asked, or, under
-            `fan_out`, the decomposed query whose run it belongs to. So two
-            decomposed queries' rewrites by one rewriter never share a label.
+        position: The text's place among the rewriter's texts, from 0.
+        original: What the rewriter rewrote: the query as asked, or one part of it.
     """
 
     rewriter: str
@@ -395,12 +321,11 @@ class Rewritten:
 
 @dataclass(frozen=True, kw_only=True)
 class Decomposed:
-    """One of the queries a fan-out's decomposer split the query into.
+    """One of the parts a rewriter split the query into.
 
     Attributes:
-        rewriter: The decomposer's registered name, the statement's
-            `query_decomposed_by`.
-        position: The query's place among the decomposer's texts, counted from 0.
+        rewriter: The name the rewriter is registered under.
+        position: The part's place among the rewriter's texts, from 0.
     """
 
     rewriter: str
@@ -424,26 +349,23 @@ type RewriteFailure = Literal["late", "refused", "error"]
 
 @dataclass(frozen=True, kw_only=True)
 class Fused(_TrailEntry):
-    """A merge fused the scans' lists: the candidate's place and score in the result.
+    """Several lists were merged into one.
 
     Attributes:
-        rank: Its place in the fused list.
-        score: The fusion's score, e.g. RRF's `Σ 1 / (k + rank)`.
+        rank: Its place in the merged list.
+        score: The score the merge gave it, e.g. RRF's `Σ 1 / (k + rank)`.
     """
 
 
 @dataclass(frozen=True, kw_only=True)
 class Reranked(_TrailEntry):
-    """A reranker scored the candidate against the query.
+    """A reranker scored the candidate.
 
     Attributes:
         rank: Its place among the candidates reranked.
         score: The reranker's score.
-        query: Which text the reranker judged against: the run's query (as asked,
-            or a decomposed query under `fan_out`), or a rewriter's main text, at
-            position 0. What was read, not what the statement named: a rerank whose
-            rewrite failed read the run's query. Never the text itself, so a trail
-            can be logged.
+        query: Which text the candidate was compared with. If the statement named a
+            rewriter that failed, this is the text used instead.
     """
 
     query: QueryLabel

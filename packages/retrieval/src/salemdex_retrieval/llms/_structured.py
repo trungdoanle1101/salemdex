@@ -1,8 +1,11 @@
-"""A dataclass as the JSON Schema an LLM is held to, and its reply read back into one.
+"""Turns a dataclass into a JSON Schema, and an LLM's reply into that dataclass.
 
-The two halves go through the same field types: one added to `_field_schema` goes in
-`_value_from` too. Errors about a reply name fields and types, never its text, which may
-quote a document.
+A supported dataclass has fields of these types: `str`, `int`, `bool`, a `Literal` of
+strings, another such dataclass, or a `list[X]` or `tuple[X, ...]` of these. To support
+another type, add it to both `_field_schema` and `_value_from`.
+
+Error messages name fields and types, never the reply's text, which may quote a
+document.
 """
 
 import json
@@ -15,17 +18,16 @@ from salemdex_retrieval.errors import LlmOutputError
 
 
 def json_schema_of(output_type: type) -> dict[str, object]:
-    """Return the JSON Schema of `output_type`, nested dataclasses written in place.
+    """Return the JSON Schema of `output_type`.
+
+    Every field is required and no other is allowed, in nested dataclasses too.
 
     Args:
-        output_type: A dataclass; `Llm.generate_structured` says which fields it takes.
-
-    Returns:
-        An object schema requiring every field and allowing no other, at every level,
-        as OpenAI's strict mode demands.
+        output_type: A supported dataclass.
 
     Raises:
-        TypeError: `output_type` isn't a dataclass, or a field's type isn't supported.
+        TypeError: `output_type` isn't a dataclass, or has a field of an unsupported
+            type.
     """
     if not is_dataclass(output_type):
         raise TypeError(f"expected a dataclass, got {output_type}")
@@ -41,19 +43,16 @@ def json_schema_of(output_type: type) -> dict[str, object]:
 
 
 def parse_text[T](text: str, *, output_type: type[T]) -> T:
-    """Return the `output_type` that `text`, a model's whole reply, holds as JSON.
+    """Return `text`, a model's whole reply in JSON, as an `output_type`.
 
-    Nothing is converted: "false" isn't taken for `False`, nor `true` for 1.
+    Values aren't converted: `"false"` isn't accepted for `False`, nor `true` for 1.
 
     Args:
-        text: The reply. Whitespace around the JSON is ignored.
-        output_type: A type `json_schema_of` accepts.
-
-    Returns:
-        The value.
+        text: The reply.
+        output_type: A supported dataclass.
 
     Raises:
-        LlmOutputError: `text` is empty, isn't JSON, or doesn't fit the type.
+        LlmOutputError: `text` is empty, isn't JSON or doesn't fit the type.
     """
     if not text.strip():
         raise LlmOutputError("the reply is empty")
@@ -96,7 +95,7 @@ def _field_schema(hint: object, *, name: str) -> dict[str, object]:
 
 
 def _object_from[T](data: object, output_type: type[T], *, name: str) -> T:
-    """Return the `output_type` that `data`, parsed from JSON, holds.
+    """Return `data`, parsed from JSON, as an `output_type`.
 
     Raises:
         LlmOutputError: `data` isn't an object with exactly the type's fields, or a
@@ -119,10 +118,10 @@ def _object_from[T](data: object, output_type: type[T], *, name: str) -> T:
 
 
 def _value_from(data: object, hint: object, *, name: str) -> object:
-    """Return the value of the field `name`, whose type is `hint`, from `data`.
+    """Return `data` as the value of the field `name`, whose type is `hint`.
 
     Raises:
-        LlmOutputError: `data` isn't a `hint`.
+        LlmOutputError: `data` doesn't fit `hint`.
         TypeError: `hint` isn't a supported type.
     """
     if hint in (str, bool, int):
