@@ -1,13 +1,7 @@
-"""The validity port: which chunks may be served now, decided by the app.
+"""Deciding which chunks may be shown now.
 
-Whether a chunk may be served can depend on facts outside the index, which change
-without the chunk being rewritten: in the server, whether its document is still
-active and whether its version is the one currently served. The index can't filter
-on those, so the engine asks the app after each search, through this port, at
-every gate: where candidates enter, and again before `Take`.
-
-The package defines only the shape (ports and adapters): the app's adapter reads its
-own database, and nothing here imports one.
+This can depend on facts outside the index, such as whether a document is still active.
+The app supplies the check, which reads its own data.
 """
 
 import uuid
@@ -19,43 +13,35 @@ from salemdex_retrieval.chunks import Chunk
 
 
 class Validity(Protocol):
-    """A check of which chunks may be served now, whoever is asking.
+    """A check of which chunks may be shown now.
 
-    The engine holds it for its whole life: it doesn't depend on the asker, whose
-    limits are the app's to give, in each run's filter.
+    It doesn't depend on who is asking. Limit what each person may see with the filter
+    given to each search.
     """
 
     def valid_ids(self, chunks: Sequence[Chunk]) -> AbstractSet[uuid.UUID]:
-        """Return the ids of the chunks that may be served now.
-
-        Called once per gate, with every chunk the gate checks, so an adapter can
-        answer with one query. Only returned ids are kept: an adapter can narrow the
-        results but never widen them, and one that returns nothing serves nothing.
+        """Return the ids of the chunks that may be shown now.
 
         Args:
-            chunks: The chunks to check; the adapter reads its own schema's fields
-                (e.g. the document and version) from them.
+            chunks: The chunks to check, all together, so one database query can answer.
 
         Returns:
-            The ids to keep; ids of chunks not given are ignored.
+            The ids of the chunks to keep. Any chunk whose id is missing is not shown.
         """
         ...
 
 
 class AlwaysValid:
-    """A validity check that keeps every chunk, for apps with nothing to check.
-
-    Passing it says so explicitly, where leaving the slot empty would hide it.
-    """
+    """A check that keeps every chunk, for an app with nothing to check."""
 
     def valid_ids(self, chunks: Sequence[Chunk]) -> set[uuid.UUID]:
-        """Return every chunk's id.
+        """Return the id of every chunk.
 
         Args:
             chunks: The chunks to check.
 
         Returns:
-            The id of each chunk.
+            The ids of all of them.
         """
         return {chunk.id for chunk in chunks}
 

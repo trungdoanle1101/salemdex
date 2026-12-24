@@ -1,8 +1,4 @@
-"""The interface every index backend implements, and the checks they share.
-
-Each backend (in memory, Qdrant) must behave as `Index` describes; the shared tests in
-`tests/index` hold every backend to it.
-"""
+"""The interface of an index, and a check that every backend uses."""
 
 from collections.abc import Iterable, Mapping
 from typing import Protocol, assert_never
@@ -24,175 +20,139 @@ from salemdex_retrieval.vectors import Vector
 
 
 class Index(Protocol):
-    """Chunks of one schema: stored by id, selected by filters, ranked by questions.
+    """Stores the chunks of one schema, and finds them by filter or by query.
 
-    A backend is built with one embedder for each of the schema's vectors, and embeds
-    on both sides with it: chunks on the way in, questions in `search`. So passages
-    and questions are always embedded by the same model. Reads return chunks without
-    their vectors.
-
-    Every filter is checked against the schema before any chunk is read or changed,
-    and every write is checked and embedded in full before any chunk is stored: a
-    write either happens whole or not at all.
-
-    Apps build a backend (`InMemoryIndex`, `QdrantIndex`) and never name this
-    protocol; the engine reads it.
+    It embeds chunks when they're stored and queries when they're searched, with the
+    same embedder for both. A failed check or embedding never leaves a write half done.
     """
 
     @property
     def schema(self) -> type[Schema]:
-        """The schema every chunk and every filter field must belong to; never changes."""
+        """The schema of the chunks. It never changes."""
         ...
 
     @property
     def lookups(self) -> Mapping[str, FilterParser]:
-        """The parser behind each lookup scan a statement may name on this index.
+        """The parsers for lookup scans, by name. They never change.
 
-        Each reads a question into a filter on the schema's fields, or `None` when
-        the question names nothing to look up. The index only holds them, as a
-        read-only copy of what it was given; the engine checks their names when
-        it's built, runs them, ANDs the filter with the run's `where` and reads the
-        matches with `find`. Never changes.
+        Each turns a query into a filter, or None if the query names nothing.
         """
         ...
 
     def put(self, chunks: Iterable[Chunk]) -> None:
-        """Embed `chunks` and store them, overwriting any stored chunk with the same id.
+        """Embed chunks and store them. A stored chunk with the same id is replaced.
 
-        Every chunk is checked against the schema before any is embedded, so a wrong
-        chunk costs no model call. Writing the same chunks again changes nothing, so a
-        retried write is safe.
+        Storing the same chunks again changes nothing, so a failed call can be repeated.
 
         Args:
-            chunks: The chunks to store, without vectors: the index's embedders fill
-                them from each chunk's `embedded_text`.
+            chunks: The chunks to store.
 
         Raises:
             SchemaMismatchError: A chunk doesn't fit the schema. Nothing is stored.
-            ValueError: Two chunks share an id, or an embedder returned a row that
-                doesn't fit its vector. Nothing is stored.
-            TypeError: An embedder returned something that isn't a number or a
-                weight. Nothing is stored.
+            ValueError: Two chunks have the same id, or an embedder returned the wrong
+                number of rows or one that doesn't fit its vector. Nothing is stored.
+            TypeError: An embedder returned something that isn't a number. Nothing is
+                stored.
         """
         ...
 
     def find(self, *, where: Filter) -> list[Chunk]:
-        """Return the stored chunks that `where` matches, in no promised order.
+        """Return the stored chunks that match a filter, in any order.
 
-        This reads without any asker's filter. Only indexing code, tests and the
-        engine may call it; anything serving a user searches through a prepared
-        statement, which the app gives its filter.
+        It doesn't limit what an asker may see. To answer a user, run a prepared
+        statement instead.
 
         Args:
             where: Which chunks to return.
 
+        Returns:
+            The chunks.
+
         Raises:
-            SchemaMismatchError: `where` uses a field that isn't in the schema.
+            SchemaMismatchError: `where` uses a field the schema doesn't have.
         """
         ...
 
     def delete(self, *, where: Filter) -> None:
-        """Remove the stored chunks that `where` matches.
+        """Remove the stored chunks that match a filter.
 
         Args:
             where: Which chunks to remove.
 
         Raises:
-            SchemaMismatchError: `where` uses a field that isn't in the schema.
-                Nothing is removed.
+            SchemaMismatchError: `where` uses a field the schema doesn't have. Nothing
+                is removed.
         """
         ...
 
     def replace(self, *, where: Filter, with_: Iterable[Chunk]) -> None:
-        """Remove the chunks that `where` matches and store `with_` in their place.
+        """Remove the chunks that match a filter, and store others instead.
 
-        Like SQL's DELETE … WHERE then INSERT: the new chunks needn't match `where`.
-        A stored chunk with a new chunk's id is overwritten, as in `put`. The new
-        chunks are embedded before anything is removed, so a failing embedder leaves
-        the stored chunks as they were. A backend that can't make the two steps
-        atomic (Qdrant) writes the new chunks first: a reader may briefly see old and
-        new chunks together, but never neither.
-
-        Example:
-            index.replace(where=KbChunks.document_id.eq(doc_id), with_=new_chunks)
+        A reader may briefly see old and new chunks together, but never neither.
 
         Args:
             where: Which chunks to remove.
-            with_: The chunks to store instead, without vectors, as in `put`.
+            with_: The chunks to store. They don't have to match `where`.
 
         Raises:
-            SchemaMismatchError: `where` uses a field that isn't in the schema, or a
-                new chunk doesn't fit it. Nothing is changed.
-            ValueError: Two new chunks share an id, or an embedder returned a row
-                that doesn't fit its vector. Nothing is changed.
-            TypeError: An embedder returned something that isn't a number or a
-                weight. Nothing is changed.
+            SchemaMismatchError: `where` uses a field the schema doesn't have, or a new
+                chunk doesn't fit it. Nothing changes.
+            ValueError: Two new chunks have the same id, or an embedder returned the
+                wrong number of rows or one that doesn't fit its vector. Nothing
+                changes.
+            TypeError: An embedder returned something that isn't a number. Nothing
+                changes.
+
+        Example:
+            index.replace(where=KbChunks.document_id.eq(document_id), with_=new_chunks)
         """
         ...
 
     def search(
         self, query: str, *, vector: Vector, where: Filter, limit: int
     ) -> list[Hit]:
-        """Embed `query` for `vector` and return the nearest chunks `where` matches.
+        """Return the chunks that best match a query, best first.
 
-        Hits come best first. `query` is embedded by the embedder that filled
-        `vector`, so a question is never compared with passages of another model.
+        It doesn't limit what an asker may see. To answer a user, run a prepared
+        statement instead.
 
-        `where` is applied before ranking, never after: a chunk it doesn't match takes
-        no place among the hits, so `limit` is filled by matching chunks whenever there
-        are enough. Hits with equal scores come in no promised order.
+        A sparse vector finds only chunks that share an id with the query, so it may
+        return fewer than `limit`.
 
-        How the score is read depends on `vector`. A dense one compares by its
-        `distance`. A sparse one is the dot product over the ids the query and the chunk
-        share, so a chunk sharing none isn't a hit, and `limit` may go unfilled; with
-        `modifier="idf"`, each query weight is first multiplied by its id's IDF over
-        every stored chunk with at least one weight, whatever `where` matches.
+        Args:
+            query: The text to search for.
+            vector: The vector to search, e.g. `KbChunks.dense`.
+            where: Which chunks may be found, applied before ranking.
+            limit: The most chunks to return.
 
-        Like `find`, this applies no asker's filter of its own. The engine passes the
-        run's filter in `where`; anything serving a user searches through a prepared
-        statement.
+        Returns:
+            The chunks with their scores. Equal scores come in any order.
+
+        Raises:
+            SchemaMismatchError: `vector` isn't in the schema, or `where` uses a field
+                that isn't.
+            ValueError: `limit` isn't a positive `int`, or the embedder returned the
+                wrong number of rows or one that doesn't fit the vector.
+            TypeError: The embedder returned something that isn't a number.
 
         Example:
             index.search(question, vector=KbChunks.dense, where=where, limit=20)
-
-        Args:
-            query: The question's text.
-            vector: Which of the schema's vectors to search, e.g. `KbChunks.dense`.
-            where: Which chunks may be returned. Required, so that no search can
-                forget its filter.
-            limit: The most hits to return; a positive `int`.
-
-        Returns:
-            At most `limit` hits, each holding a chunk without its vectors and its
-            score for `query`.
-
-        Raises:
-            SchemaMismatchError: `vector` isn't in the schema, or `where` uses a
-                field that isn't. Nothing is read.
-            ValueError: `limit` isn't a positive `int`, or the embedder returned
-                other than one row, or a row that doesn't fit `vector`. Nothing is
-                read.
-            TypeError: The embedder returned something that isn't a number or a
-                weight. Nothing is read.
         """
         ...
 
 
 def check_filter_matches_schema(where: Filter, *, schema: type[Schema]) -> None:
-    """Check that every field `where` uses is one of `schema`'s fields.
+    """Check that a filter uses only fields of a schema.
 
-    Every backend calls it before reading or changing anything, so a wrong filter
-    changes nothing. Fields are compared as objects, not by name, as in
-    `Chunk.check_fits`. Values aren't checked again: `eq()` and `any_of()` checked them
-    against their field when the filter was built.
+    A field with the same name from another schema is refused.
 
     Args:
-        where: The filter about to be run.
-        schema: The schema of the index it runs on.
+        where: The filter.
+        schema: The schema.
 
     Raises:
-        SchemaMismatchError: `where` uses a field that isn't in `schema`, or another
-            schema's field with the same name. The message names the first one found.
+        SchemaMismatchError: The filter uses another field. The message names the first
+            one found.
     """
     match where:
         case Equals(field=field) | AnyOf(field=field) | In(field=field):

@@ -1,9 +1,8 @@
-"""Filters choosing which chunks a search or a write applies to.
+"""Filters, which choose the chunks that a search, a read or a delete applies to.
 
-Build them from a schema's fields (`One.eq`, `One.in_`, `Many.any_of`), which check the values,
-combine them with `and_`, `or_` and `not_`, or match every chunk with `Everything()`.
-An index runs them where it stores the chunks; `build_chunk_matcher` runs them in Python,
-on chunks already at hand (the in-memory index, grading an evaluation).
+Build them from a schema's fields, and combine them with `and_`, `or_` and `not_`:
+
+    and_(KbChunks.document_id.eq(document_id), not_(KbChunks.version.eq(2)))
 """
 
 from __future__ import annotations
@@ -26,9 +25,9 @@ type FilterParser = Callable[[str], Filter | None]
 
 @dataclass(frozen=True, kw_only=True)
 class Equals[T]:
-    """A filter matching chunks whose value for a `One` field equals `value`.
+    """Matches the chunks whose value for a field equals `value`.
 
-    Build it with `One.eq`, which checks the value against the field.
+    Build one with `One.eq`.
 
     Attributes:
         field: The field to compare.
@@ -41,13 +40,13 @@ class Equals[T]:
 
 @dataclass(frozen=True, kw_only=True)
 class In[T]:
-    """A filter matching chunks whose value for a `One` field is one of `values`.
+    """Matches the chunks whose value for a field is one of `values`.
 
-    Build it with `One.in_`, which checks each value against the field.
+    Build one with `One.in_`.
 
     Attributes:
         field: The field to compare.
-        values: The values to match; none matches no chunk.
+        values: The values to match. If there are none, no chunk matches.
     """
 
     field: One[T]
@@ -56,13 +55,13 @@ class In[T]:
 
 @dataclass(frozen=True, kw_only=True)
 class AnyOf[T]:
-    """A filter matching chunks holding at least one of `values` in a `Many` field.
+    """Matches the chunks that have at least one of `values` in a field.
 
-    Build it with `Many.any_of`, which checks each value against the field.
+    Build one with `Many.any_of`.
 
     Attributes:
         field: The field to look in.
-        values: The values to match; none matches no chunk.
+        values: The values to match. If there are none, no chunk matches.
     """
 
     field: Many[T]
@@ -71,12 +70,12 @@ class AnyOf[T]:
 
 @dataclass(frozen=True, kw_only=True)
 class Not:
-    """A filter matching the chunks that `filter` doesn't match.
+    """Matches the chunks that `filter` doesn't match.
 
-    Build it with `not_`.
+    Build one with `not_`.
 
     Attributes:
-        filter: The filter to negate.
+        filter: The filter to reverse.
     """
 
     filter: Filter
@@ -86,26 +85,31 @@ class Not:
 
 
 def not_(ft: Filter, /) -> Not:
-    """Return a filter matching the chunks that `ft` doesn't match.
+    """Return a filter for the chunks that `ft` doesn't match.
 
-    Example:
-        not_(KbChunks.version.eq(2))
+    Args:
+        ft: The filter to reverse.
+
+    Returns:
+        The filter.
 
     Raises:
         TypeError: `ft` isn't a filter.
+
+    Example:
+        not_(KbChunks.version.eq(2))
     """
     return Not(filter=ft)
 
 
 @dataclass(frozen=True, kw_only=True)
 class And:
-    """A filter matching the chunks that every one of `filters` matches.
+    """Matches the chunks that every one of `filters` matches.
 
-    Build it with `and_`. It holds at least one filter: an empty AND would match
-    every chunk, so a `delete(where=…)` built from an empty list would empty the index.
+    Build one with `and_`.
 
     Attributes:
-        filters: The filters that must all match.
+        filters: The filters; at least one.
     """
 
     filters: tuple[Filter, ...]
@@ -115,26 +119,35 @@ class And:
 
 
 def and_(*filters: Filter) -> And:
-    """Return a filter matching the chunks that all of `filters` match.
+    """Return a filter for the chunks that every one of `filters` matches.
 
-    Example:
-        and_(KbChunks.document_id.eq(doc_id), not_(KbChunks.version.eq(2)))
+    An empty `and_()` is refused, so a list of conditions that turns out empty can't
+    match every chunk by accident.
+
+    Args:
+        filters: The filters that must all match; at least one.
+
+    Returns:
+        The filter.
 
     Raises:
         ValueError: No filter is given.
         TypeError: An argument isn't a filter.
+
+    Example:
+        and_(KbChunks.document_id.eq(document_id), not_(KbChunks.version.eq(2)))
     """
     return And(filters=filters)
 
 
 @dataclass(frozen=True, kw_only=True)
 class Or:
-    """A filter matching the chunks that at least one of `filters` matches.
+    """Matches the chunks that at least one of `filters` matches.
 
-    Build it with `or_`. It holds at least one filter, like `And`.
+    Build one with `or_`.
 
     Attributes:
-        filters: The filters of which one must match.
+        filters: The filters; at least one.
     """
 
     filters: tuple[Filter, ...]
@@ -144,29 +157,29 @@ class Or:
 
 
 def or_(*filters: Filter) -> Or:
-    """Return a filter matching the chunks that any of `filters` matches.
+    """Return a filter for the chunks that at least one of `filters` matches.
 
-    Example:
-        or_(KbChunks.groups.any_of(my_groups), KbChunks.owner_id.eq(me))
+    Args:
+        filters: The filters of which one must match; at least one.
+
+    Returns:
+        The filter.
 
     Raises:
         ValueError: No filter is given.
         TypeError: An argument isn't a filter.
+
+    Example:
+        or_(KbChunks.groups.any_of(my_groups), KbChunks.owner_id.eq(me))
     """
     return Or(filters=filters)
 
 
 @dataclass(frozen=True)
 class Everything:
-    """A filter matching every chunk, like SQL with no `WHERE`.
+    """Matches every chunk.
 
-    Accepted wherever a filter is, writes included: `delete(where=Everything())`
-    empties the index, as `DELETE FROM chunks` empties a table. It has to be written
-    out, so the intent is clear where it's used. An empty `and_()` is refused instead,
-    because it comes from a list of conditions that turned out empty, by accident.
-
-    It names no field, so it fits every schema. Given to `PreparedStatement.execute`,
-    it searches every chunk.
+    Be careful when deleting: this empties the index.
 
     Example:
         index.delete(where=Everything())
@@ -174,43 +187,37 @@ class Everything:
 
 
 def check_is_filter(value: object, *, owner: str) -> None:
-    """Check that `value` is a filter, for filters arriving untyped at run time.
+    """Check that `value` is a filter.
 
-    Fields don't define `__eq__`, so `KbChunks.version == 2` gives `False`, not an
-    error, and a filter built at run time (from config, or by an agent) arrives as
-    `Any`. mypy passes both; this catches them where they enter.
+    It catches mistakes mypy can't, such as `KbChunks.version == 2`, which is just
+    `False`.
 
     Args:
-        value: What should be a filter.
-        owner: Where it was given, starting the message, e.g. `"Not(...)"`.
+        value: The value to check.
+        owner: Where it was given, for the error message, e.g. `"Not(...)"`.
 
     Raises:
-        TypeError: `value` isn't one of the `Filter` classes.
+        TypeError: `value` isn't a filter.
     """
     if not isinstance(value, _FILTER_CLASSES):
         raise TypeError(f"{owner}: {type(value).__name__} is not a valid Filter")
 
 
 def build_chunk_matcher(where: Filter) -> Callable[[Chunk], bool]:
-    """Return a function telling whether a chunk matches `where`.
+    """Return a function that says whether a chunk matches a filter.
 
-    The filter is walked once, here; the function returned only reads the chunk, so
-    build it once and use it on every chunk.
-
-    Check `where` against the chunks' schema first (`check_filter_matches_schema`).
-    The function can't do it: a chunk doesn't know its schema, and `and_` and `or_`
-    stop at the first part that decides, so a field outside the schema raises only on
-    the chunks that reach it, and the others quietly don't match.
+    Build it once and use it on every chunk. It doesn't check that the filter fits the
+    chunks' schema, so check that first: a field from another schema may go unnoticed.
 
     Args:
-        where: The filter to match, already checked against the chunks' schema.
+        where: The filter, already checked against the chunks' schema.
 
     Returns:
-        A function taking a chunk and returning whether `where` matches it.
+        A function that takes a chunk and returns whether it matches.
 
     Raises:
-        SchemaMismatchError: Raised by the function returned, not by this one, when
-            it reads a field the chunk holds no value for.
+        SchemaMismatchError: Raised by the returned function, when it reads a field the
+            chunk doesn't have.
 
     Example:
         matches = build_chunk_matcher(KbChunks.document_id.eq(document_id))
@@ -239,11 +246,11 @@ def build_chunk_matcher(where: Filter) -> Callable[[Chunk], bool]:
 
 
 def _check_filters(filters: tuple[Filter, ...], *, owner: str) -> None:
-    """Check that `filters` holds at least one filter, and only filters.
+    """Check that `filters` has at least one filter, and nothing else.
 
     Raises:
         ValueError: `filters` is empty.
-        TypeError: An element isn't a filter.
+        TypeError: It holds something that isn't a filter.
     """
     if not filters:
         raise ValueError(f"{owner}: needs at least one Filter")

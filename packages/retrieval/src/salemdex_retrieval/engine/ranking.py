@@ -1,8 +1,4 @@
-"""Ranking candidates again: a merge fusing lists into one, and a rerank rescoring one.
-
-Both keep every candidate and add one trail entry to each (`Fused`, `Reranked`), so
-a passage's trail still says how it got its place.
-"""
+"""Ranking candidates again: merging several lists into one, and reranking one list."""
 
 from __future__ import annotations
 
@@ -19,18 +15,16 @@ from salemdex_retrieval.rerankers.protocol import score_texts
 
 
 def fuse(lists: list[list[Candidate]], *, fusion: Fusion) -> list[Candidate]:
-    """Return the lists fused into one, best first, each candidate's trail joined.
-
-    Candidates are the same chunk when their ids are (a statement searches one index).
-    A fused candidate's trail holds the entries of every list that has it, in list
-    order, then its `Fused` entry. Ties keep the order of first appearance.
+    """Merge ranked lists into one.
 
     Args:
-        lists: The candidate lists to fuse, each ranked.
-        fusion: How to score each chunk from its places in the lists, e.g. `Rrf`.
+        lists: The lists, each best first.
+        fusion: How to score each chunk from its places in the lists.
 
     Returns:
-        One candidate per chunk, best first.
+        One candidate per chunk, best first. Its trail holds the entries from every list
+        it was in, then a `Fused` entry. Equal scores keep the order they first appeared
+        in.
     """
     groups: dict[uuid.UUID, list[Candidate]] = defaultdict(list)
     for candidates in lists:
@@ -64,24 +58,22 @@ def rerank(
     query: QueryText,
     reranker: Reranker,
 ) -> list[Candidate]:
-    """Return `candidates` scored by `reranker` and sorted by its scores, best first.
-
-    The reranker judges `query.text` against each chunk's `embedded_text`, the text
-    the index embedded, context included, and each `Reranked` entry is labelled with
-    `query.label`. Ties keep their earlier order.
+    """Score candidates with a reranker, and sort them by it.
 
     Args:
-        candidates: The candidates to rescore.
-        query: The text the reranker judges against, with its label.
-        reranker: The reranker the stage names.
+        candidates: The candidates to score. The reranker reads each chunk's
+            `embedded_text`.
+        query: The text to compare them with.
+        reranker: The reranker.
 
     Returns:
-        The same candidates, best first.
+        The same candidates, best first, each with a `Reranked` entry added to its
+        trail. Equal scores keep their earlier order.
 
     Raises:
-        ValueError: The reranker returned a score count other than the texts', or a
-            score that isn't finite.
-        TypeError: A score isn't a real number.
+        ValueError: The reranker returned the wrong number of scores, or one that isn't
+            finite.
+        TypeError: A score isn't a number.
     """
     texts = [candidate.chunk.embedded_text for candidate in candidates]
     scores = score_texts(query.text, texts, reranker=reranker)
@@ -97,8 +89,5 @@ def rerank(
 
 
 def _rrf(group: list[Candidate], *, k: int) -> float:
-    """Return the RRF score of one chunk's candidates, one from each list that has it.
-
-    Each counts its current rank in its own list; a list without the chunk counts 0.
-    """
+    """Return one chunk's RRF score, from its candidate in each list."""
     return sum(1 / (k + candidate.trail[-1].rank) for candidate in group)

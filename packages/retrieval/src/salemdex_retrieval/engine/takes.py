@@ -1,9 +1,4 @@
-"""Running a take: the final gate, the cut to the limit, and each passage's window.
-
-This is the one place passages are built. The gate runs before the cut, so the limit
-still fills when it can, and windows are read after both, for the passages returned
-only, in one read of the index.
-"""
+"""Turning the best candidates into passages, with the chunks around them."""
 
 from __future__ import annotations
 
@@ -27,19 +22,18 @@ def take(
     validity: Validity,
     limit: int | None,
 ) -> list[Passage]:
-    """Return the best `limit` candidates that pass the final gate, as passages.
+    """Return the best candidates that may be shown, as passages.
 
     Args:
-        candidates: The candidates left, best first.
-        where: The run's filter, applied inside the read of the windows too.
-        window: The chunks to return around each passage's chunk; None for each
-            chunk alone.
-        index: The statement's index, read for the windows.
-        validity: The app's validity check, for the final gate and the windows.
-        limit: The most passages; None for every candidate past the gate.
+        candidates: The candidates, best first.
+        where: Which chunks may be found, applied to the chunks around them too.
+        window: Which chunks to return around each passage's own; None for none.
+        index: The index to read those chunks from.
+        validity: The app's check of which chunks may be shown.
+        limit: The most passages; None for all of them.
 
     Returns:
-        The passages, best first, each with its window chunks.
+        The passages, best first.
     """
     kept_ids = valid_ids(
         [candidate.chunk for candidate in candidates], validity=validity
@@ -67,7 +61,7 @@ def _window_chunks(
     index: Index,
     validity: Validity,
 ) -> list[tuple[Chunk, ...]]:
-    """Return each kept chunk's window chunks, in `kept`'s order, in one index read."""
+    """Return the window of each kept chunk, in the order of `kept`."""
     if window is None:
         return [(chunk,) for chunk in kept]
 
@@ -95,7 +89,7 @@ def _find_neighbors(
     index: Index,
     validity: Validity,
 ) -> list[Chunk]:
-    """Return the valid chunks near `kept` that `where` lets through, `kept` left out."""
+    """Return the chunks around those in `kept` that may be shown."""
     near_any_kept = or_(*(_near(chunk, window=window) for chunk in kept))
     # The kept chunks passed the gate already: asking again could drop one from its
     # own window
@@ -110,7 +104,7 @@ def _find_neighbors(
 
 
 def _near(chunk: Chunk, *, window: Window) -> Filter:
-    """Return a filter matching the chunks of `chunk`'s window."""
+    """Return a filter that matches the chunks in `chunk`'s window."""
     position = chunk[window.order_by]
     each_side = window.chunks_each_side
     same_partition = [field.eq(chunk[field]) for field in window.partition_by]
@@ -123,7 +117,7 @@ def _near(chunk: Chunk, *, window: Window) -> Filter:
 def _window_chunks_of(
     chunk: Chunk, partition: list[Chunk], *, window: Window
 ) -> tuple[Chunk, ...]:
-    """Return the chunks of `partition` within range of `chunk`, in `order_by` order."""
+    """Return the chunks of `partition` in `chunk`'s window, in reading order."""
     position = chunk[window.order_by]
     nearby = [
         other

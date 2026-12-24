@@ -1,9 +1,4 @@
-"""Running a retrieve: each text searched by each scan, the hits gated as candidates.
-
-A vector scan has the index embed the text and search its vector; a lookup scan
-parses the text into a filter and fetches what it matches. Every read of the index
-applies the run's filter, and the chunks found pass one gate together.
-"""
+"""Finding candidates by running each scan with each text."""
 
 from __future__ import annotations
 
@@ -32,14 +27,11 @@ _LOOKUP_SCORE = 1.0
 
 @dataclass(frozen=True, kw_only=True)
 class QueryText:
-    """A text a stage reads in place of the query, and its label for the trail.
-
-    A retrieve searches with it and labels `Found` with it; a rerank judges against it
-    and labels `Reranked` with it.
+    """A text to search with or to compare candidates with.
 
     Attributes:
-        text: The text itself, never logged.
-        label: Which text it is, for the trail.
+        text: The text. Don't log it.
+        label: Which text it is, to put in trails.
     """
 
     text: str
@@ -54,31 +46,27 @@ def retrieve(
     source: Source,
     validity: Validity,
 ) -> list[list[Candidate]]:
-    """Return one ranked list of valid candidates per text and scan, text by text.
-
-    Every scan searches with each text, labelling its `Found` entries with the text's
-    label, and reads the index with the `where` filter; the chunks of all lists, every
-    text's, are checked in one call, then each list keeps its valid ones. A candidate's
-    `Found` rank is its place in what the scan returned, so a dropped chunk doesn't
-    move the others up.
+    """Run every scan with every text.
 
     Args:
-        searched: The texts to search with, in order.
-        scans: The retrieve's scans, in order.
-        where: The run's filter, applied inside every read of the index.
-        source: The statement's index, with its scans.
-        validity: The app's validity check, for the gate after the searches.
+        searched: The texts to search with.
+        scans: The scans to run.
+        where: Which chunks may be found, applied inside the index.
+        source: The index and its scans.
+        validity: The app's check of which chunks may be shown, asked once for all the
+            chunks found.
 
     Returns:
-        The lists, for the first text's scans in order, then the next text's.
+        One ranked list per text and scan: every scan's for the first text, then every
+        scan's for the next. A candidate keeps the rank its scan gave it, even if a
+        chunk above it was removed.
 
     Raises:
-        ValueError: An embedder returned other than one row for the query, or a row
-            that doesn't fit its vector.
-        TypeError: A vector number isn't a real number, or a lookup's parser
-            returned something other than a filter or `None`.
-        SchemaMismatchError: A lookup's parser filtered by a field the index's schema
-            doesn't declare.
+        ValueError: The embedder returned the wrong number of rows, or one that doesn't
+            fit its vector.
+        TypeError: The embedder returned something other than numbers, or a lookup's
+            parser something other than a filter or None.
+        SchemaMismatchError: A parsed filter uses a field the index doesn't have.
     """
     hits_by_search = [
         (
@@ -124,17 +112,17 @@ def _search(
     index: Index,
     derived_scan: DerivedScan,
 ) -> list[Hit]:
-    """Return what `scan` reads from `index` for `query`, at most its depth.
+    """Return what one scan finds for `query`, at most its depth.
 
-    A vector scan has the index embed the query and search its vector; a lookup
-    scan parses it into a filter and fetches what that and `where` both match
-    (`LookupScan`).
+    A lookup's chunks must match both the filter parsed from the query and `where`. They
+    all get the same score, and come in the order of their ids.
 
     Raises:
-        ValueError: The embedder returned other than one row for the query.
-        TypeError: A lookup's parser returned something other than a filter or `None`.
-        SchemaMismatchError: A lookup's parser filtered by a field the index's schema
-            doesn't declare.
+        ValueError: The embedder returned the wrong number of rows, or one that doesn't
+            fit its vector.
+        TypeError: The embedder returned something other than numbers, or a lookup's
+            parser something other than a filter or None.
+        SchemaMismatchError: A parsed filter uses a field the index doesn't have.
     """
     match derived_scan:
         case VectorScan(vector=vector):

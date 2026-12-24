@@ -25,6 +25,9 @@ def json_schema_of(output_type: type) -> dict[str, object]:
     Args:
         output_type: A supported dataclass.
 
+    Returns:
+        The schema, ready to be sent as JSON.
+
     Raises:
         TypeError: `output_type` isn't a dataclass, or has a field of an unsupported
             type.
@@ -50,6 +53,9 @@ def parse_text[T](text: str, *, output_type: type[T]) -> T:
     Args:
         text: The reply.
         output_type: A supported dataclass.
+
+    Returns:
+        The value.
 
     Raises:
         LlmOutputError: `text` is empty, isn't JSON or doesn't fit the type.

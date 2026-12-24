@@ -1,6 +1,6 @@
-"""What the Hugging Face adapters share: choosing a device and loading a model.
+"""Choosing a device and loading a model, for the Hugging Face adapters.
 
-Behind the `huggingface` extra, like the adapters: importing it loads torch.
+Importing this module loads torch, and needs the `huggingface` extra.
 """
 
 import gc
@@ -23,19 +23,17 @@ type ResolvedDevice = Literal["cuda", "mps", "cpu"]
 
 
 def resolve_device(device: Device) -> ResolvedDevice:
-    """Return the device to try: `device` itself, or the best one for `"auto"`.
-
-    It looks only at which devices there are, not at how much memory they have free:
-    whether a model fits is known only by loading it (`load_model`).
+    """Return the device to use. It doesn't check that a model fits in its memory.
 
     Args:
-        device: The device asked for. `"auto"` picks CUDA, then MPS, then the CPU.
+        device: The device asked for. `"auto"` picks CUDA if there is one, then MPS,
+            then the CPU.
 
     Returns:
-        The device to load the model on first.
+        The device: `"cuda"`, `"mps"` or `"cpu"`.
 
     Raises:
-        ValueError: `device` names a GPU PyTorch can't find.
+        ValueError: `device` is a GPU that PyTorch can't find.
     """
     cuda_available = torch.cuda.is_available()
     if device == "cuda":
@@ -68,32 +66,27 @@ def load_model[T](
     model_class: Callable[..., T],
     device: Device,
 ) -> tuple[T, ResolvedDevice]:
-    """Return `model` loaded by `model_class` in full precision, and where it runs.
+    """Load a model in full precision.
 
-    With `"auto"`, a model that doesn't fit in the GPU's memory is loaded on the CPU
-    instead, and a warning logged: it gives the same results, only slower. A device
-    asked for by name is never swapped for another.
+    With `"auto"`, a model too large for the GPU is loaded on the CPU instead, and a
+    warning is logged. The results are the same, only slower.
 
     Args:
-        model: A local folder or a hub id, as sentence-transformers takes it.
-        revision: The commit, branch or tag of a hub model to load. Left `None`, the
-            hub's default branch loads. Only for a hub id: a local folder has no
-            revisions.
-        model_class: The sentence-transformers class that loads it, such as
-            `SentenceTransformer` or `CrossEncoder`.
-        device: Where to run the model, `"auto"` for the best device it fits on.
+        model: A local folder or a Hugging Face hub id.
+        revision: The commit, branch or tag to load from the hub; None for the default
+            branch. It can't be used with a local folder.
+        model_class: The sentence-transformers class that loads the model, such as
+            `CrossEncoder`.
+        device: Where to run the model.
 
     Returns:
-        The loaded model, and the device it runs on.
+        The model, and the device it runs on.
 
     Raises:
-        ValueError: `device` names a GPU PyTorch can't find, checked before anything
-            loads.
-        ModelLoadError: `revision` is given with a local folder, checked before
-            anything loads; no local folder or hub model has that name, or the hub
-            has no such revision of it; what is there isn't a model; or `device` names
-            a GPU without enough memory for it. The error from Hugging Face or
-            PyTorch is chained.
+        ValueError: `device` is a GPU that PyTorch can't find.
+        ModelLoadError: The model or the revision doesn't exist, isn't a model, or
+            doesn't fit on the GPU asked for, or `revision` is given with a local
+            folder.
     """
     # Checked here: sentence-transformers ignores the revision of a local folder and
     # loads whatever the folder holds, so a caller recording the revision would
@@ -133,12 +126,11 @@ def _load_on[T](
     revision: str | None,
     model_class: Callable[..., T],
 ) -> T:
-    """Return `model` loaded by `model_class` on `device`, in full precision.
+    """Load a model on `device`, in full precision.
 
     Raises:
-        ModelLoadError: No local folder or hub model has that name, or the hub has no
-            such revision of it; or what is there isn't a model.
-        torch.OutOfMemoryError: `device` hasn't enough memory for the model.
+        ModelLoadError: The model or the revision doesn't exist, or isn't a model.
+        torch.OutOfMemoryError: The model doesn't fit on `device`.
     """
     try:
         return model_class(

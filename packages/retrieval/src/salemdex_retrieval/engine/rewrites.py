@@ -1,12 +1,4 @@
-"""Running rewrites: every rewriter a run reads, once per query, all at once.
-
-Each rewriter a statement names runs once per query, however many steps read it, in
-the engine's call pool. The calls for every query go together, so a fan-out waits for
-its decomposed queries' rewrites once, until one deadline, not once per decomposed
-query. Replies are normalized here, so an adapter needn't, and each rewriter ends in
-exactly one of two places for each query: the texts it gave, or why it failed
-(`RewriteFailure`).
-"""
+"""Running rewriters, and turning what each returns into usable texts or a failure."""
 
 from __future__ import annotations
 
@@ -42,12 +34,12 @@ from salemdex_retrieval.rewriters import QueryRewriter
 
 @dataclass(frozen=True, kw_only=True)
 class Rewrites:
-    """What the rewrites of one query gave: each rewriter is in exactly one of the two.
+    """What the rewriters gave for one query. Each is in one of the two mappings.
 
     Attributes:
-        rewrites: The texts each rewriter gave, by its name: stripped, without empty
-            ones or repeats, at most its `max_queries`, main text first; never empty.
-        failed_rewrites: Why each rewriter that failed did, by its name.
+        rewrites: The texts of each rewriter that succeeded, by its name, best first:
+            stripped, without empty ones or repeats, and never none at all.
+        failed_rewrites: Why each of the others failed, by its name.
     """
 
     rewrites: Mapping[str, tuple[str, ...]]
@@ -61,31 +53,25 @@ def rewrite_each(
     pool: CallPool,
     deadline: Deadline,
 ) -> list[Rewrites]:
-    """Run every rewriter on every query, all at once, and return what each query got.
+    """Run every rewriter on every query, all at the same time.
 
-    The calls for every query go to the pool together, so the wait is the slowest
-    call's, not the sum of each query's. A rewriter that is late, finds no free slot,
-    raises `RewriteError`, or leaves no text once its reply is normalized fails for
-    that query with its code; the others are kept.
+    Each rewriter's texts are stripped, empty ones and repeats are dropped, and the
+    first `max_queries` are kept. A rewriter fails if it's late, finds no free slot,
+    raises `RewriteError` or leaves no text.
 
     Args:
-        queries: The texts the rewriters read: the query as asked, or the decomposed
-            queries.
-        rewriters: The rewriters to run on each, by their registered names.
-        pool: The engine's call pool, which runs them.
-        deadline: When the search stops waiting for them; shared with any wait
-            before this one in the same search.
+        queries: The texts to rewrite.
+        rewriters: The rewriters, by name.
+        pool: The pool to run them in.
+        deadline: When to stop waiting for them.
 
     Returns:
-        One `Rewrites` per query, in the order of `queries`: each rewriter's texts
-        or its failure, by its name.
+        What the rewriters gave for each query, in the order of `queries`.
 
     Raises:
-        TypeError: A rewriter returned a single `str`, something other than a
-            sequence, or a text that isn't a `str`, breaking its contract.
-        RuntimeError: The pool is closed: the engine was closed.
-        Exception: A rewriter raised something other than `RewriteError` by the
-            deadline.
+        TypeError: A rewriter returned something other than a sequence of `str`.
+        RuntimeError: The pool is closed.
+        Exception: Any error a rewriter raises other than `RewriteError`.
     """
     calls: dict[tuple[int, str], Callable[[], object]] = {
         (position, name): partial(rewriter.rewrite, query)
@@ -107,13 +93,13 @@ def rewrite_each(
 
 
 def rewriters_used(stages: Iterable[Stage]) -> set[str]:
-    """Return the names of the rewriters `stages` read, a union's branches included.
+    """Return the names of the rewriters that `stages` use, in union branches too.
 
     Args:
         stages: A statement's stages.
 
     Returns:
-        Each rewriter's name once, however many steps read it.
+        Each name once.
     """
     rewriters: set[str] = set()
     for stage in stages:
@@ -139,12 +125,11 @@ def rewriters_used(stages: Iterable[Stage]) -> set[str]:
 def _rewrites_from(
     outcomes: Mapping[str, Outcome[object]], *, rewriters: Mapping[str, QueryRewriter]
 ) -> Rewrites:
-    """Return what one query's rewrites gave, from each rewriter's call outcome.
+    """Return what the rewriters gave for one query, from what became of each call.
 
     Raises:
-        TypeError: A rewriter returned something breaking its contract (see
-            `_normalized_texts`).
-        Exception: A rewriter raised something other than `RewriteError`.
+        TypeError: A rewriter returned something other than a sequence of `str`.
+        Exception: Any error a rewriter raised other than `RewriteError`.
     """
     rewrites: dict[str, tuple[str, ...]] = {}
     failed_rewrites: dict[str, RewriteFailure] = {}
@@ -167,10 +152,10 @@ def _rewrites_from(
 
 
 def _done_or_failure(outcome: Outcome[object]) -> Done[object] | RewriteFailure:
-    """Return the call that finished, or why the rewrite failed.
+    """Return the call if it finished, or why it failed.
 
     Raises:
-        Exception: The rewriter raised something other than `RewriteError`.
+        Exception: Any error the rewriter raised other than `RewriteError`.
     """
     # The `Done` itself, not its value: a rewriter wrongly returning None must reach
     # the contract check, not pass for a failed rewrite
@@ -193,12 +178,10 @@ def _done_or_failure(outcome: Outcome[object]) -> Done[object] | RewriteFailure:
 def _normalized_texts(
     value: object, *, rewriter: str, max_queries: int
 ) -> tuple[str, ...]:
-    """Return the texts a rewriter gave, stripped, without empty ones or repeats,
-    the first `max_queries` of them; empty when none is left.
+    """Return the usable texts in what a rewriter returned, at most `max_queries`.
 
     Raises:
-        TypeError: `value` is a `str` or isn't a sequence, or one of its texts isn't
-            a `str`: a bug in the rewriter, not a model's bad reply.
+        TypeError: `value` isn't a sequence of `str`.
     """
     # A `str` is a sequence of texts too, one per letter; a set's order would change
     # the positions from run to run

@@ -85,6 +85,9 @@ class Passage:
             candidate: The candidate, already checked.
             window_chunks: The chunks to read around it, in order, including its own.
 
+        Returns:
+            The passage, with the candidate's chunk and trail.
+
         Raises:
             ValueError: `window_chunks` holds a chunk twice or doesn't hold the
                 candidate's.
@@ -244,6 +247,9 @@ class Candidate:
 
         Args:
             entry: The rank and score the latest stage gave it.
+
+        Returns:
+            A new candidate; this one is unchanged.
         """
         return replace(self, trail=(*self.trail, entry))
 

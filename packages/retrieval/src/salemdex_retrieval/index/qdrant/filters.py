@@ -1,19 +1,4 @@
-"""How a filter becomes a Qdrant filter over the stored payload.
-
-Each node becomes a Qdrant `Filter`: `And` its `must`, `Or` its `should`, `Not` its
-`must_not`, and `Everything` one with no conditions, which matches every chunk. `In`
-and `AnyOf` both become a `should` of one condition per value: a condition on a `Many`
-matches when any of its values does, which is what `AnyOf` means. Two cases don't map
-one to one:
-
-- Floats and datetimes are matched by a range from the value to itself: Qdrant can't
-  match a float exactly, and a datetime stored as a string would miss the same instant
-  written with another offset.
-- `In` and `AnyOf` with no values match nothing. They can't become an empty `should`:
-  Qdrant reads a filter with no conditions as no constraint and matches every chunk.
-
-The fields aren't checked against a schema here; the index does that first.
-"""
+"""Turning filters into Qdrant filters."""
 
 import uuid
 from collections.abc import Set as AbstractSet
@@ -40,13 +25,13 @@ _MATCHES_NOTHING = models.Filter(must_not=[models.Filter()])
 
 
 def build_qdrant_filter(where: Filter) -> models.Filter:
-    """Return the Qdrant filter matching the chunks `where` matches.
+    """Return the Qdrant filter that matches the same chunks as `where`.
 
     Args:
-        where: The filter to convert, its fields already checked against the schema.
+        where: The filter, already checked against the schema.
 
     Returns:
-        A filter over payloads laid out as `encode_payload` writes them.
+        The Qdrant filter.
     """
     match where:
         case Equals(field=field, value=value):
@@ -66,7 +51,8 @@ def build_qdrant_filter(where: Filter) -> models.Filter:
 
 
 def _build_any_value[T](field: Field[T], values: AbstractSet[T]) -> models.Filter:
-    """Return a filter matching chunks with any of the values, or nothing if none."""
+    """Return a filter for chunks with any of the values, or for none if empty."""
+    # An empty `should` would match every chunk
     if not values:
         return _MATCHES_NOTHING
     conditions = [_build_equals_condition(field, v) for v in values]
@@ -74,10 +60,10 @@ def _build_any_value[T](field: Field[T], values: AbstractSet[T]) -> models.Filte
 
 
 def _build_equals_condition[T](field: Field[T], value: T) -> models.FieldCondition:
-    """Return a condition matching a stored value of `field` equal to `value`.
+    """Return a condition that matches chunks whose field holds `value`.
 
     Raises:
-        TypeError: The value's type has no condition here.
+        TypeError: The value's type isn't supported.
     """
     key = field_key(field)
     match value:
@@ -88,11 +74,13 @@ def _build_equals_condition[T](field: Field[T], value: T) -> models.FieldConditi
         # matches the stored JSON true or false.
         case str() | int():
             return models.FieldCondition(key=key, match=models.MatchValue(value=value))
-        # A float field never holds an int: the field turns ints into floats.
+        # A float field never holds an int: the field turns ints into floats. Qdrant
+        # can't match a float exactly, so a range from the value to itself does it.
         case float():
             same_float = models.Range(gte=value, lte=value)
             return models.FieldCondition(key=key, range=same_float)
         case datetime():
+            # A range also matches the same instant written with another offset
             same_instant = models.DatetimeRange(gte=value, lte=value)
             return models.FieldCondition(key=key, range=same_instant)
         case _:

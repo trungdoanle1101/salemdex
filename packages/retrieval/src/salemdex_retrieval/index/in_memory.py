@@ -1,8 +1,4 @@
-"""An index kept in memory: the reference behaviour for filters, writes and searches.
-
-Use it in tests and single-process local runs. Other backends (Qdrant) must match how it
-selects, writes and ranks chunks.
-"""
+"""An index kept in memory, for tests and small local runs."""
 
 import heapq
 import math
@@ -35,16 +31,12 @@ from salemdex_retrieval.vectors import (
 
 
 class InMemoryIndex:
-    """An `Index` holding its chunks in memory: the reference behaviour.
+    """An index that keeps its chunks in memory.
 
-    Other backends must select and write chunks as it does. It promises no more than
-    they do: `replace` isn't made atomic here either.
-
-    Not thread-safe, and not shared between processes: use the Qdrant backend when
-    another process writes or reads.
+    It can't be used from several threads or processes at once.
 
     Attributes:
-        schema: The schema every chunk and every filter field must belong to.
+        schema: The schema of the chunks.
     """
 
     def __init__(
@@ -54,23 +46,23 @@ class InMemoryIndex:
         embedders: Mapping[Vector, DenseEmbedder | SparseEmbedder],
         lookups: Mapping[str, FilterParser] = MappingProxyType({}),
     ) -> None:
-        """Build an empty index of `schema`, embedding with `embedders`.
+        """Build an empty index.
 
         Args:
-            schema: The schema every chunk and every filter field must belong to.
-            embedders: The embedder filling each of the schema's vectors, keyed by the
-                vector itself (`KbChunks.dense`), never by its name. Each is probed
-                once as a query and once as a passage, so a wrong one fails here.
-            lookups: The parser behind each lookup scan a statement may name on this
-                index (`Index.lookups`).
+            schema: The schema of the chunks.
+            embedders: The embedder for each vector of the schema, by the vector itself,
+                e.g. `KbChunks.dense`. Each is tried out once, so a wrong one fails
+                here.
+            lookups: The parsers for lookup scans, by name. Each turns a query into a
+                filter, or None if the query names nothing.
 
         Raises:
-            SchemaMismatchError: `embedders` lacks a vector of the schema, or holds
-                one it doesn't declare; one error names every such vector.
+            SchemaMismatchError: A vector of the schema has no embedder, or an embedder
+                is given for a vector the schema doesn't have. The message names them
+                all.
             TypeError: A vector is neither dense nor sparse.
-            Exception: Probing an embedder failed: whatever it or its vector's check
-                raised (most often a `ValueError` for the wrong size), with a note
-                naming the vector.
+            Exception: An embedder failed when it was tried out, most often because its
+                vectors have the wrong size. A note on the error names the vector.
         """
         self.schema: Final = schema
         self._embedders = Embedders(embedders, schema=schema)
@@ -80,17 +72,41 @@ class InMemoryIndex:
 
     @property
     def lookups(self) -> Mapping[str, FilterParser]:
-        """The parser behind each lookup scan (`Index.lookups`)."""
+        """The parsers for lookup scans, by name. They never change."""
         return self._lookups
 
     def put(self, chunks: Iterable[Chunk]) -> None:
-        """Embed `chunks` and store them, overwriting any with the same id (`Index.put`)."""
+        """Embed chunks and store them. A stored chunk with the same id is replaced.
+
+        Args:
+            chunks: The chunks to store.
+
+        Raises:
+            SchemaMismatchError: A chunk doesn't fit the schema. Nothing is stored.
+            ValueError: Two chunks have the same id, or an embedder returned the wrong
+                number of rows or one that doesn't fit its vector. Nothing is stored.
+            TypeError: An embedder returned something that isn't a number. Nothing is
+                stored.
+        """
         embedded_chunks = self._embedders.embed_chunks(chunks)
         for embedded in embedded_chunks:
             self._embedded_chunks[embedded.chunk.id] = embedded
 
     def find(self, *, where: Filter) -> list[Chunk]:
-        """Return the stored chunks that `where` matches (`Index.find`)."""
+        """Return the stored chunks that match a filter, in any order.
+
+        It doesn't limit what an asker may see. To answer a user, run a prepared
+        statement instead.
+
+        Args:
+            where: Which chunks to return.
+
+        Returns:
+            The chunks.
+
+        Raises:
+            SchemaMismatchError: `where` uses a field the schema doesn't have.
+        """
         check_filter_matches_schema(where, schema=self.schema)
         matches = build_chunk_matcher(where)
         return [
@@ -100,13 +116,37 @@ class InMemoryIndex:
         ]
 
     def delete(self, *, where: Filter) -> None:
-        """Remove the stored chunks that `where` matches (`Index.delete`)."""
+        """Remove the stored chunks that match a filter.
+
+        Args:
+            where: Which chunks to remove.
+
+        Raises:
+            SchemaMismatchError: `where` uses a field the schema doesn't have. Nothing
+                is removed.
+        """
         check_filter_matches_schema(where, schema=self.schema)
         matches = build_chunk_matcher(where)
         self._remove(matches)
 
     def replace(self, *, where: Filter, with_: Iterable[Chunk]) -> None:
-        """Swap the chunks `where` matches for `with_` (`Index.replace`)."""
+        """Remove the chunks that match a filter, and store others instead.
+
+        The new chunks are embedded before any is removed.
+
+        Args:
+            where: Which chunks to remove.
+            with_: The chunks to store. They don't have to match `where`.
+
+        Raises:
+            SchemaMismatchError: `where` uses a field the schema doesn't have, or a new
+                chunk doesn't fit it. Nothing changes.
+            ValueError: Two new chunks have the same id, or an embedder returned the
+                wrong number of rows or one that doesn't fit its vector. Nothing
+                changes.
+            TypeError: An embedder returned something that isn't a number. Nothing
+                changes.
+        """
         check_filter_matches_schema(where, schema=self.schema)
         matches = build_chunk_matcher(where)
         batch = self._embedders.embed_chunks(with_)
@@ -117,15 +157,28 @@ class InMemoryIndex:
     def search(
         self, query: str, *, vector: Vector, where: Filter, limit: int
     ) -> list[Hit]:
-        """Return the chunks `where` matches nearest to `query` (`Index.search`).
+        """Return the chunks that best match a query, best first.
 
-        Scores every matching chunk, then keeps the best `limit`. Equal scores keep the
-        order the chunks were stored in, but other backends don't promise that.
+        It scores every chunk that matches `where`.
 
-        For a sparse query, a chunk sharing no id with it isn't scored, as in Qdrant.
-        With `modifier="idf"`, the query's weights are first multiplied by each id's IDF
-        over every stored chunk with at least one weight, not only those `where`
-        matches: what a Qdrant server counts by default.
+        A sparse vector finds only chunks that share an id with the query, so it may
+        return fewer than `limit`.
+
+        Args:
+            query: The text to search for.
+            vector: The vector to search, e.g. `KbChunks.dense`.
+            where: Which chunks may be found, applied before ranking.
+            limit: The most chunks to return.
+
+        Returns:
+            The chunks with their scores. Equal scores come in any order.
+
+        Raises:
+            SchemaMismatchError: `vector` isn't in the schema, or `where` uses a field
+                that isn't.
+            ValueError: `limit` isn't a positive `int`, or the embedder returned the
+                wrong number of rows or one that doesn't fit the vector.
+            TypeError: The embedder returned something that isn't a number.
         """
         check_positive_int(limit, name="limit")
         check_filter_matches_schema(where, schema=self.schema)
@@ -157,15 +210,12 @@ class InMemoryIndex:
 def _weighted_by_idf(
     query: SparseQuery, *, stored: Iterable[EmbeddedChunk]
 ) -> SparseQuery:
-    """Return `query` with each weight multiplied by its id's IDF over `stored`.
+    """Return `query` with rare ids counting more, as Qdrant does for `modifier="idf"`.
 
-    As a Qdrant server does it: the query is weighted, the stored values are left as
-    they are, and every stored chunk with at least one weight counts. Qdrant's local
-    mode also counts chunks with no weights; the server is the reference.
+    Every stored chunk with at least one weight is counted.
 
     Raises:
-        TypeError: A stored value isn't sparse, which can't happen: values are keyed
-            by their own vector.
+        TypeError: A stored value isn't sparse.
     """
     values: list[SparseValue] = []
     for chunk in stored:
@@ -193,14 +243,12 @@ def _weighted_by_idf(
 
 
 def _shares_an_id(embedded: EmbeddedChunk, *, query: VectorQuery) -> bool:
-    """Return whether the chunk can be a hit for `query`.
+    """Return whether the chunk can be found by `query`.
 
-    A sparse value can only when it shares an id with the query, whatever its weight,
-    as Qdrant finds sparse hits through the ids; a dense one always can.
+    A sparse value must share an id with the query. A dense one always can be found.
 
     Raises:
-        TypeError: The chunk's value and `query` are of different kinds, which can't
-            happen: values are keyed by their own vector.
+        TypeError: The chunk's value and the query are of different kinds.
     """
     value = embedded.vector_values[query.vector]
     match value, query:
@@ -216,11 +264,10 @@ def _shares_an_id(embedded: EmbeddedChunk, *, query: VectorQuery) -> bool:
 
 
 def _score(embedded: EmbeddedChunk, *, query: VectorQuery) -> float:
-    """Return the chunk's score for `query`, as its vector compares them.
+    """Return the chunk's score for `query`.
 
     Raises:
-        TypeError: The chunk's value and `query` are of different kinds, which can't
-            happen: values are keyed by their own vector.
+        TypeError: The chunk's value and the query are of different kinds.
     """
     value = embedded.vector_values[query.vector]
     match value, query:
@@ -238,7 +285,7 @@ def _score(embedded: EmbeddedChunk, *, query: VectorQuery) -> float:
 def _dense_score(
     stored: tuple[float, ...], asked: tuple[float, ...], *, distance: DenseDistance
 ) -> float:
-    """Return how near `stored` is to `asked` by `distance`; higher is nearer."""
+    """Return how close two dense vectors are by `distance`; higher is closer."""
     match distance:
         case "dot":
             return math.sumprod(stored, asked)
@@ -251,18 +298,16 @@ def _dense_score(
 
 
 def _sparse_score(stored: Mapping[int, float], asked: Mapping[int, float]) -> float:
-    """Return the dot product of `stored` and `asked` over the ids they share."""
+    """Return the dot product of two sparse vectors over the ids they share."""
     return sum(
         weight * stored.get(sparse_id, 0.0) for sparse_id, weight in asked.items()
     )
 
 
 def _idf(document_frequency: int, *, chunk_count: int) -> float:
-    """Return BM25's IDF for an id held by `document_frequency` of `chunk_count` chunks.
+    """Return how much an id counts, given how many of the chunks have it.
 
-    Qdrant's formula, `ln((N - n + 0.5) / (n + 0.5) + 1)`, with N the chunk count and n
-    the document frequency: always above 0, and smaller the more chunks hold the id. A
-    document, in IR's terms, is what an index stores: here a chunk.
+    It uses Qdrant's formula: the more chunks have the id, the less it counts.
     """
     return math.log(
         1 + (chunk_count - document_frequency + 0.5) / (document_frequency + 0.5)

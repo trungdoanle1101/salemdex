@@ -1,7 +1,7 @@
-"""Rerankers: the models scoring candidates against the query.
+"""Rerankers, the models that score how well texts match a query.
 
-Adapters needing an optional extra (Hugging Face) aren't imported here; import them
-from their own module. The fake for tests is in `rerankers.fake`.
+Import an adapter that needs an optional extra, such as Hugging Face, from its own
+module.
 """
 
 from salemdex_retrieval.rerankers.protocol import Reranker

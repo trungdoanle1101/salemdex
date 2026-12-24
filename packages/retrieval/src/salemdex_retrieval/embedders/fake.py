@@ -1,10 +1,4 @@
-"""A deterministic embedder for tests: each row is built from the words of its text.
-
-It needs no model, network or torch, so the engine's tests and the server's can embed
-chunks and queries anywhere. The technique is feature hashing (the "hashing trick"):
-each word is hashed to one position of the row, so texts sharing words point the same
-way.
-"""
+"""A dense embedder for tests, which needs no model."""
 
 import hashlib
 import math
@@ -16,65 +10,58 @@ from salemdex_retrieval.embedders.words import split_words
 
 
 class FakeDenseEmbedder:
-    """A dense embedder whose rows are bags of hashed words, for tests.
+    """A dense embedder for tests that builds each row from the words of the text.
 
-    Each word, as `split_words` gives it (NFC, case-folded), adds +1 or -1 at a
-    position chosen by its hash; the row is then scaled to unit length. Tests can rely
-    on:
+    Tests can rely on this:
 
-    - the same text gets the same row, from any instance and in any process;
-    - a query gets the same row as an identical passage;
-    - the more words two texts share, the higher they score, up to 1.0 for the same
-      words;
-    - case, punctuation and the Unicode form of a word don't change the row;
-    - a text without words gets a zero row, which scores 0.0 under cosine.
+    - The same text always gets the same row, as a query or as a passage.
+    - The more words two texts share, the higher they score, up to 1.0.
+    - Case and punctuation don't change the row.
+    - A text without words gets a row of zeros.
 
-    Different words can share a position. Their signs make such collisions cancel on
-    average, but a test asserting a ranking should use a large `size` (e.g. 256) so
-    that few words collide.
+    Two different words can sometimes count as the same one. A test that checks a
+    ranking should use a large `size`, such as 256, to make that rare.
 
     Attributes:
-        size: How many numbers each row holds; the same as the bound vector's `size`.
+        size: How many numbers each row has.
     """
 
     def __init__(self, *, size: int) -> None:
-        """Build an embedder producing rows of `size` numbers.
+        """Build the embedder.
 
         Args:
-            size: The row length, the same as the bound `Dense` vector's `size`.
+            size: How many numbers each row has, the same as the vector's `size`.
 
         Raises:
-            ValueError: `size` isn't a positive `int` (a `bool` doesn't count).
+            ValueError: `size` isn't a positive `int`.
         """
         check_positive_int(size, name="size")
         self.size: Final = size
 
     def embed_queries(self, texts: Sequence[str]) -> list[list[float]]:
-        """Return one row per query in `texts`, in the same order.
-
-        Queries are embedded exactly like passages.
+        """Return one row of numbers for each query, in the same order.
 
         Args:
             texts: The queries.
 
         Returns:
-            One row of `size` numbers per text, of unit length or all zeros.
+            One row of `size` numbers per text, of length 1, or all zeros without words.
         """
         return [self._embed_text(text) for text in texts]
 
     def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
-        """Return one row per passage in `texts`, in the same order.
+        """Return one row of numbers for each passage, in the same order.
 
         Args:
-            texts: The passages: each chunk's `embedded_text`.
+            texts: The passages.
 
         Returns:
-            One row of `size` numbers per text, of unit length or all zeros.
+            One row of `size` numbers per text, of length 1, or all zeros without words.
         """
         return [self._embed_text(text) for text in texts]
 
     def _embed_text(self, text: str) -> list[float]:
-        """Return the row for `text`: its hashed words, scaled to unit length."""
+        """Return the row for `text`."""
         row = [0.0] * self.size
         for word in split_words(text):
             position, sign = _hash_word(word, size=self.size)
@@ -85,7 +72,7 @@ class FakeDenseEmbedder:
 
 
 def _hash_word(word: str, *, size: int) -> tuple[int, float]:
-    """Return the position in a row of `size` that `word` adds to, and its sign."""
+    """Return the position in the row that `word` adds to, and its sign."""
     # hashlib, not hash(): the built-in is salted per process
     digest = hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest()
     number = int.from_bytes(digest, "little")

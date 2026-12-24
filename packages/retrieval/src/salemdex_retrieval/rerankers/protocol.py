@@ -1,11 +1,4 @@
-"""The interface every reranker adapter implements, and how its scores are checked.
-
-A reranker judges how well each passage matches a query, reading both together,
-which ranks better than comparing vectors but costs a model call per passage. The app
-supplies it as an adapter, a client for a hosted model or a wrapper around a local one,
-speaking plain data only. The framework checks every score it returns
-(`score_texts`), so an adapter needn't.
-"""
+"""The interface of a reranker, and a function that checks its scores."""
 
 from collections.abc import Sequence
 from typing import Protocol
@@ -14,53 +7,42 @@ from salemdex_retrieval.checks import to_finite_float
 
 
 class Reranker(Protocol):
-    """A model scoring how well each text matches a query, one score per text.
+    """Scores how well each text matches a query. Higher is better.
 
-    The app implements it, for a hosted model (a cross-encoder service, an LLM judge)
-    or a local one. It returns scores, not an order: the engine sorts the candidates
-    and records each score in their trail.
-
-    Higher is better. Scores are comparable only within one call, never across
-    queries or models.
-
-    Nothing here names the model, for the same reason as `DenseEmbedder`: the
-    framework couldn't verify it, and a mismatch costs ranking, not a guarantee.
+    Compare scores only within one call, never between queries or models.
     """
 
     def score(self, query: str, texts: Sequence[str]) -> Sequence[float]:
-        """Return one score per text in `texts`, in the same order.
+        """Return one score for each text, in the same order.
 
         Args:
-            query: The query, as asked.
-            texts: The passages to judge against it.
+            query: The query.
+            texts: The texts to score.
 
         Returns:
-            One score per text; higher means a better answer.
+            One score per text.
         """
         ...
 
 
 def score_texts(query: str, texts: Sequence[str], *, reranker: Reranker) -> list[float]:
-    """Return the reranker's score for each text, checked.
-
-    The reranker receives every text in one call. No texts give no scores without
-    calling it, since some services refuse an empty batch.
+    """Score texts with a reranker, and check the scores.
 
     Args:
-        query: The query to judge the texts against.
-        texts: The passages to score.
-        reranker: The model scoring them.
+        query: The query.
+        texts: The texts to score. If empty, the reranker isn't called.
+        reranker: The reranker.
 
     Returns:
-        One finite score per text, in the same order.
+        One score per text, in the same order.
 
     Raises:
-        ValueError: The reranker returned a different number of scores than texts,
-            or a score isn't finite.
-        TypeError: A score isn't a real number (a `str` or a `bool`, say).
+        ValueError: The reranker returned the wrong number of scores, or one that isn't
+            finite.
+        TypeError: A score isn't a number.
 
     Example:
-        scores = score_texts(query, [c.embedded_text for c in kept], reranker=tei)
+        scores = score_texts(query, texts, reranker=reranker)
     """
     if not texts:
         return []

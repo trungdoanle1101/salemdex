@@ -367,6 +367,9 @@ class PreparedStatement:
     """A checked statement, ready to run for any query.
 
     Build one with `Engine.prepare`. It can't be changed.
+
+    Attributes:
+        statement: The statement it runs.
     """
 
     __slots__ = ("_engine", "_rewriters_used", "_statement")
@@ -697,6 +700,9 @@ class PreparedDecomposedStatement:
     """A checked statement that runs once for each part of a query.
 
     Build one with `Engine.prepare`. It can't be changed.
+
+    Attributes:
+        statement: The statement it runs.
     """
 
     __slots__ = ("_engine", "_per_query_statement", "_statement")
@@ -808,6 +814,9 @@ class PreparedCoalescedStatement:
     """Checked statements, tried in order until one finds something.
 
     Build one with `Engine.prepare`. It can't be changed.
+
+    Attributes:
+        statement: The statement it runs.
     """
 
     __slots__ = ("_prepared_statements", "_statement")

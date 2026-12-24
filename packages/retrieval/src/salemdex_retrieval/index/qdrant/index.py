@@ -1,15 +1,4 @@
-"""An index stored in a Qdrant collection.
-
-Each chunk is one point: the chunk id is the point id, each vector value is one of the
-point's named vectors, and the payload is laid out as `payload.py` describes. Filters
-run inside Qdrant (`filters.py`), for searches too: a search ranks only the points its
-filter matches.
-
-Open an index with `QdrantIndex.open`, which checks the collection first: it creates the
-collection and its payload indexes when they're missing, and refuses to open when what
-Qdrant holds contradicts the schema, whether a vector, a payload index or the stored
-points.
-"""
+"""An index stored in a Qdrant collection."""
 
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -71,15 +60,13 @@ type _QdrantVectorData = list[float] | models.SparseVector
 
 
 class QdrantIndex:
-    """An `Index` storing its chunks as the points of one Qdrant collection.
+    """An index that stores its chunks in a Qdrant collection.
 
-    Behaves as `InMemoryIndex` does; the shared contract tests hold it to that. Every
-    write waits until Qdrant has applied it, so a `find` or `search` right after sees
-    it. One difference: once a collection is large, `search` is approximate (see
-    `search`).
+    Open one with `QdrantIndex.open`. Every write waits until Qdrant has applied it, so
+    a read right after sees it.
 
     Attributes:
-        schema: The schema every chunk and every filter field must belong to.
+        schema: The schema of the chunks.
     """
 
     def __init__(
@@ -91,44 +78,29 @@ class QdrantIndex:
         embedders: Mapping[Vector, DenseEmbedder | SparseEmbedder],
         lookups: Mapping[str, FilterParser] = MappingProxyType({}),
     ) -> None:
-        """Open the index stored in `collection`, after checking it and the embedders.
+        """Open the index stored in a collection.
 
-        The embedders are checked and probed first, so a wrong one creates nothing in
-        Qdrant. Then creates the collection if it's missing, with a named vector for
-        each of the schema's vectors, and checks the collection has exactly those: no
-        vector missing or extra, and each with the schema's settings. Then creates a
-        payload index for each `indexed=True` field and for `written_fields` that has
-        none; an index the schema doesn't ask for is left alone. Last, checks every
-        stored point was written with exactly the schema's fields, by counting
-        `written_fields` entries in Qdrant rather than reading the points. Safe to
-        call again: a collection that's already right is unchanged.
+        The collection and its payload indexes are created if they don't exist. Existing
+        ones are checked against the schema.
 
         Args:
-            schema: The schema every chunk and every filter field must belong to.
-            client: An open client. The index doesn't close it; its owner does.
+            schema: The schema of the chunks.
+            client: An open client. The index doesn't close it.
             collection: The collection's name.
-            embedders: The embedder filling each of the schema's vectors, keyed by the
-                vector itself (`KbChunks.dense`), never by its name. Each is probed
-                once as a query and once as a passage, so a wrong one fails here.
-            lookups: The parser behind each lookup scan a statement may name on this
-                index (`Index.lookups`).
+            embedders: The embedder for each vector of the schema, by the vector itself,
+                e.g. `KbChunks.dense`. Each is tried out once, so a wrong one fails
+                here.
+            lookups: The parsers for lookup scans, by name. Each turns a query into a
+                filter, or None if the query names nothing.
 
         Raises:
-            SchemaMismatchError: `embedders` lacks a vector of the schema, or holds
-                one it doesn't declare; one error names every such vector. Or the
-                collection's vectors differ from the schema's: one is missing,
-                extra or set differently, or the collection holds one unnamed
-                vector. Qdrant can't change them in place, so re-index into a new
-                collection; nothing is created. Or a field's payload index has
-                another type than the schema needs; nothing is created, so drop
-                that index and open again. Or some stored points lack a field of
-                the schema, or hold one it doesn't define; the message counts them
-                per field. Re-index into a new collection.
-            TypeError: A vector is neither dense nor sparse, or is a kind this
-                backend can't store.
-            Exception: Probing an embedder failed: whatever it or its vector's check
-                raised (most often a `ValueError` for the wrong size), with a note
-                naming the vector.
+            SchemaMismatchError: The embedders, or the collection's vectors, payload
+                indexes or stored chunks, don't fit the schema. The message says what
+                differs. If the vectors or the chunks differ, index into a new
+                collection. If a payload index does, drop it and open again.
+            TypeError: A vector is of a kind this backend can't store.
+            Exception: An embedder failed when it was tried out, most often because its
+                vectors have the wrong size. A note on the error names the vector.
         """
         self._embedders = Embedders(embedders, schema=schema)
         # A copy: a later change to the caller's mapping stays out of the index
@@ -151,14 +123,32 @@ class QdrantIndex:
         embedders: Mapping[Vector, DenseEmbedder | SparseEmbedder],
         lookups: Mapping[str, FilterParser] = MappingProxyType({}),
     ) -> Self:
-        """Open the index stored in `collection`, as the constructor does.
+        """Open the index stored in a collection.
 
-        Reads as what it does at the call site: `QdrantIndex.open(…)` opens, creating
-        the collection when it's missing. Arguments, checks and errors are the
-        constructor's.
+        The collection and its payload indexes are created if they don't exist. Existing
+        ones are checked against the schema.
+
+        Args:
+            schema: The schema of the chunks.
+            client: An open client. The index doesn't close it.
+            collection: The collection's name.
+            embedders: The embedder for each vector of the schema, by the vector itself,
+                e.g. `KbChunks.dense`. Each is tried out once, so a wrong one fails
+                here.
+            lookups: The parsers for lookup scans, by name. Each turns a query into a
+                filter, or None if the query names nothing.
 
         Returns:
-            The index, ready for `put`, `find`, `delete`, `replace` and `search`.
+            The index.
+
+        Raises:
+            SchemaMismatchError: The embedders, or the collection's vectors, payload
+                indexes or stored chunks, don't fit the schema. The message says what
+                differs. If the vectors or the chunks differ, index into a new
+                collection. If a payload index does, drop it and open again.
+            TypeError: A vector is of a kind this backend can't store.
+            Exception: An embedder failed when it was tried out, most often because its
+                vectors have the wrong size. A note on the error names the vector.
         """
         return cls(
             schema=schema,
@@ -170,36 +160,76 @@ class QdrantIndex:
 
     @property
     def lookups(self) -> Mapping[str, FilterParser]:
-        """The parser behind each lookup scan (`Index.lookups`)."""
+        """The parsers for lookup scans, by name. They never change."""
         return self._lookups
 
     def put(self, chunks: Iterable[Chunk]) -> None:
-        """Store `chunks`, overwriting any stored chunk with the same id (`Index.put`)."""
+        """Embed chunks and store them. A stored chunk with the same id is replaced.
+
+        Args:
+            chunks: The chunks to store.
+
+        Raises:
+            SchemaMismatchError: A chunk doesn't fit the schema. Nothing is stored.
+            ValueError: Two chunks have the same id, or an embedder returned the wrong
+                number of rows or one that doesn't fit its vector. Nothing is stored.
+            TypeError: An embedder returned something that isn't a number. Nothing is
+                stored.
+        """
         self._store(self._embedders.embed_chunks(chunks))
 
     def find(self, *, where: Filter) -> list[Chunk]:
-        """Return the stored chunks that `where` matches (`Index.find`).
+        """Return the stored chunks that match a filter, in any order.
+
+        It doesn't limit what an asker may see. To answer a user, run a prepared
+        statement instead.
+
+        Args:
+            where: Which chunks to return.
+
+        Returns:
+            The chunks.
 
         Raises:
-            SchemaMismatchError: `where` uses a field that isn't in the schema, or a
-                matched point doesn't hold a chunk of the schema.
+            SchemaMismatchError: `where` uses a field the schema doesn't have, or a
+                stored chunk doesn't fit the schema.
         """
         check_filter_matches_schema(where, schema=self.schema)
         records = self._scroll_all(build_qdrant_filter(where))
         return [self._to_chunk(record) for record in records]
 
     def delete(self, *, where: Filter) -> None:
-        """Remove the stored chunks that `where` matches (`Index.delete`)."""
+        """Remove the stored chunks that match a filter.
+
+        Args:
+            where: Which chunks to remove.
+
+        Raises:
+            SchemaMismatchError: `where` uses a field the schema doesn't have. Nothing
+                is removed.
+        """
         check_filter_matches_schema(where, schema=self.schema)
         self._delete(build_qdrant_filter(where))
 
     def replace(self, *, where: Filter, with_: Iterable[Chunk]) -> None:
-        """Swap the chunks `where` matches for `with_` (`Index.replace`).
+        """Remove the chunks that match a filter, and store others instead.
 
-        Qdrant can't make the two steps atomic, so the new chunks are written first and
-        the matched chunks they didn't overwrite are removed after: a reader may see
-        old and new chunks together for a moment, but never neither. If the removal
-        fails, both stay stored; repeating the call finishes it.
+        The new chunks are stored first, so a reader may briefly see old and new ones
+        together, but never neither. If removing the old ones fails, both stay: call it
+        again to finish.
+
+        Args:
+            where: Which chunks to remove.
+            with_: The chunks to store. They don't have to match `where`.
+
+        Raises:
+            SchemaMismatchError: `where` uses a field the schema doesn't have, or a new
+                chunk doesn't fit it. Nothing changes.
+            ValueError: Two new chunks have the same id, or an embedder returned the
+                wrong number of rows or one that doesn't fit its vector. Nothing
+                changes.
+            TypeError: An embedder returned something that isn't a number. Nothing
+                changes.
         """
         check_filter_matches_schema(where, schema=self.schema)
         batch = self._embedders.embed_chunks(with_)
@@ -209,28 +239,30 @@ class QdrantIndex:
     def search(
         self, query: str, *, vector: Vector, where: Filter, limit: int
     ) -> list[Hit]:
-        """Return the chunks `where` matches nearest to `query` (`Index.search`).
+        """Return the chunks that best match a query, best first.
 
-        One request: Qdrant applies `where` while it searches, never after. Scores are
-        computed on the float32 numbers Qdrant stores, so they may differ from the
-        in-memory index's in the last digits.
+        In a large collection the search is approximate: it may miss a close chunk, or
+        return fewer than `limit`. Declare the fields you often filter by with
+        `indexed=True` to keep it accurate.
 
-        Exact only while the collection is small: Qdrant compares every vector until
-        the collection outgrows its indexing threshold, then searches an HNSW graph,
-        which is approximate. A restrictive `where` (a reader's few groups) can then
-        return fewer than `limit` hits or miss the nearest. A payload index on each
-        field `where` uses keeps such searches accurate, since Qdrant can then count
-        the matching points and compare them all when they're few; so declare every
-        field the engine filters every search by with `indexed=True`.
+        A sparse vector finds only chunks that share an id with the query, so it may
+        return fewer than `limit`.
+
+        Args:
+            query: The text to search for.
+            vector: The vector to search, e.g. `KbChunks.dense`.
+            where: Which chunks may be found, applied before ranking.
+            limit: The most chunks to return.
+
+        Returns:
+            The chunks with their scores. Equal scores come in any order.
 
         Raises:
-            SchemaMismatchError: `vector` isn't in the schema, or `where` uses a
-                field that isn't; nothing is read. Or a matched point doesn't hold a
-                chunk of the schema; the message names it.
-            ValueError: `limit` isn't a positive `int`, or the embedder's row
-                doesn't fit `vector`; nothing is read.
-            TypeError: The embedder returned something that isn't a number or a
-                weight; nothing is read.
+            SchemaMismatchError: `vector` isn't in the schema, `where` uses a field that
+                isn't, or a stored chunk doesn't fit the schema.
+            ValueError: `limit` isn't a positive `int`, or the embedder returned the
+                wrong number of rows or one that doesn't fit the vector.
+            TypeError: The embedder returned something that isn't a number.
         """
         check_positive_int(limit, name="limit")
         check_filter_matches_schema(where, schema=self.schema)
@@ -252,7 +284,7 @@ class QdrantIndex:
         ]
 
     def _store(self, batch: list[EmbeddedChunk]) -> None:
-        """Write embedded chunks already checked against the schema, in one request."""
+        """Write chunks that are already checked and embedded."""
         # Qdrant refuses an update with no points.
         if not batch:
             return
@@ -270,7 +302,7 @@ class QdrantIndex:
         self._client.upsert(collection_name=self._collection, points=points, wait=True)
 
     def _scroll_all(self, qdrant_filter: models.Filter) -> list[models.Record]:
-        """Return every point `qdrant_filter` matches, reading page by page."""
+        """Return every point that `qdrant_filter` matches."""
         records: list[models.Record] = []
         offset: models.ExtendedPointId | None = None
         while True:
@@ -287,10 +319,10 @@ class QdrantIndex:
                 return records
 
     def _to_chunk(self, point: models.Record | models.ScoredPoint) -> Chunk:
-        """Return the chunk a point holds.
+        """Return the chunk stored in a point.
 
         Raises:
-            SchemaMismatchError: The point doesn't hold a chunk of the schema.
+            SchemaMismatchError: The point doesn't fit the schema.
         """
         # No payload reads as an empty one, so the error names the missing keys.
         return decode_payload(
@@ -298,7 +330,7 @@ class QdrantIndex:
         )
 
     def _delete(self, qdrant_filter: models.Filter) -> None:
-        """Remove the points `qdrant_filter` matches."""
+        """Remove the points that `qdrant_filter` matches."""
         self._client.delete(
             collection_name=self._collection, points_selector=qdrant_filter, wait=True
         )
@@ -306,11 +338,11 @@ class QdrantIndex:
 
 @dataclass(frozen=True, kw_only=True)
 class _VectorConfigs:
-    """A schema's vectors as Qdrant settings, split by the slot Qdrant keeps them in.
+    """The Qdrant settings for a schema's vectors.
 
     Attributes:
-        dense: The settings for `vectors_config`, by vector name.
-        sparse: The settings for `sparse_vectors_config`, by vector name.
+        dense: The settings of the dense vectors, by name.
+        sparse: The settings of the sparse vectors, by name.
     """
 
     dense: Mapping[str, models.VectorParams]
@@ -320,13 +352,10 @@ class _VectorConfigs:
 def _ensure_collection(
     *, client: QdrantClient, collection: str, schema: type[Schema]
 ) -> None:
-    """Create `collection` with `schema`'s vectors, unless it already exists.
-
-    An existing collection is left as it is, even when another process created it a
-    moment ago; `_check_vectors_fit_schema` checks it next.
+    """Create the collection if it doesn't exist. An existing one isn't checked.
 
     Raises:
-        TypeError: The schema declares a kind of vector this backend can't store.
+        TypeError: A vector is of a kind this backend can't store.
     """
     if client.collection_exists(collection):
         return
@@ -347,13 +376,11 @@ def _ensure_collection(
 def _ensure_payload_indexes(
     *, client: QdrantClient, collection: str, schema: type[Schema]
 ) -> None:
-    """Create the payload index each indexed field and `written_fields` lacks.
-
-    Checks the existing ones first, and creates nothing if any has the wrong type.
+    """Create the payload indexes that are missing.
 
     Raises:
-        SchemaMismatchError: An indexed field's payload index has the wrong type. The
-            message names every such field; no index is created.
+        SchemaMismatchError: An existing one has the wrong type. The message names them
+            all, and none is created.
     """
     expected_types = {
         field_key(field): payload_schema_type(field)
@@ -392,11 +419,11 @@ def _ensure_payload_indexes(
 def _check_vectors_fit_schema(
     *, client: QdrantClient, collection: str, schema: type[Schema]
 ) -> None:
-    """Check `collection` holds exactly `schema`'s vectors, each with its settings.
+    """Check that the collection has exactly the schema's vectors and settings.
 
     Raises:
-        SchemaMismatchError: A vector is missing, extra or set differently; the
-            message lists every one. Or the collection holds one unnamed vector.
+        SchemaMismatchError: A vector is missing, extra or different, or the collection
+            has a single unnamed vector.
     """
     expected = _qdrant_vector_configs(schema)
     params = client.get_collection(collection).config.params
@@ -416,10 +443,10 @@ def _check_vectors_fit_schema(
 
 
 def _qdrant_vector_configs(schema: type[Schema]) -> _VectorConfigs:
-    """Return the Qdrant settings for each of `schema`'s vectors.
+    """Return the Qdrant settings for the schema's vectors.
 
     Raises:
-        TypeError: The schema declares a kind of vector this backend can't store.
+        TypeError: A vector is of a kind this backend can't store.
     """
     schema_vectors = schema.vectors()
     dense: dict[str, models.VectorParams] = {}
@@ -441,11 +468,10 @@ def _qdrant_vector_configs(schema: type[Schema]) -> _VectorConfigs:
 def _named_dense_params(
     params: models.CollectionParams, *, collection: str, schema: type[Schema]
 ) -> dict[str, models.VectorParams]:
-    """Return the collection's dense vector settings, by vector name.
+    """Return the settings of the collection's dense vectors, by name.
 
     Raises:
-        SchemaMismatchError: The collection holds one unnamed vector, while this
-            index writes named ones.
+        SchemaMismatchError: The collection has a single unnamed vector.
     """
     match params.vectors:
         case None:
@@ -467,10 +493,9 @@ def _vector_problems[P](
     *,
     describe: Callable[[P], str],
 ) -> list[str]:
-    """Return how the vectors in one Qdrant slot differ from what the schema needs.
+    """Return how the collection's vectors differ from the schema's, one message each.
 
-    Vectors are matched by name. Two with the same name differ when `describe` gives
-    them different descriptions, so whatever it leaves out isn't compared.
+    Two vectors with the same name are compared by what `describe` says of them.
     """
     problems: list[str] = []
     for name, expected_params in expected.items():
@@ -495,7 +520,7 @@ def _vector_problems[P](
 
 
 def _describe_dense(params: models.VectorParams) -> str:
-    """Return the settings of a dense vector this index sets, as messages show them."""
+    """Return the settings of a dense vector, for error messages."""
     multivector = params.multivector_config
     rows = (
         "one row"
@@ -506,7 +531,7 @@ def _describe_dense(params: models.VectorParams) -> str:
 
 
 def _describe_sparse(params: models.SparseVectorParams) -> str:
-    """Return the settings of a sparse vector this index sets, as messages show them."""
+    """Return the settings of a sparse vector, for error messages."""
     # A collection created without a modifier reads back None, not Modifier.NONE.
     modifier = params.modifier or models.Modifier.NONE
     return f"modifier {modifier.value}"
@@ -515,17 +540,15 @@ def _describe_sparse(params: models.SparseVectorParams) -> str:
 def _check_points_fit_schema(
     *, client: QdrantClient, collection: str, schema: type[Schema]
 ) -> None:
-    """Check every point in `collection` was written with exactly `schema`'s fields.
+    """Check that every stored chunk has exactly the schema's fields.
 
-    Counts the points, then each `written_fields` entry in one facet request, so no
-    point is read. Counting first means a write between the two requests can't make a
-    healthy collection look broken; a delete between them still can.
+    A chunk deleted during the check can make a correct collection look wrong.
 
     Raises:
-        SchemaMismatchError: Some points lack an entry the schema expects, or hold one
-            it doesn't define, or there are too many unknown entries to list. The
-            message counts the points for each entry.
+        SchemaMismatchError: Some chunks lack a field, or have one the schema doesn't.
+            The message counts them for each field.
     """
+    # Counted first, so a chunk written between the two requests does no harm
     total = client.count(
         collection_name=collection,
         exact=True,
@@ -563,13 +586,13 @@ def _check_points_fit_schema(
 def _count_points_by_written_field(
     *, client: QdrantClient, collection: str, limit: int
 ) -> dict[str, int]:
-    """Return how many points hold each `written_fields` entry, for `limit` entries."""
+    """Return how many points have each of the first `limit` `written_fields`."""
     hits = client.facet(collection, key=WRITTEN_FIELDS, limit=limit, exact=True).hits
     return {str(hit.value): hit.count for hit in hits}
 
 
 def _left_over(where: Filter, *, kept: list[uuid.UUID]) -> models.Filter:
-    """Return a filter matching what `where` matches, except the chunks in `kept`."""
+    """Return a filter for what `where` matches, except the chunks in `kept`."""
     return models.Filter(
         must=[build_qdrant_filter(where)],
         must_not=[models.HasIdCondition(has_id=kept)],
@@ -577,7 +600,7 @@ def _left_over(where: Filter, *, kept: list[uuid.UUID]) -> models.Filter:
 
 
 def _to_qdrant_query(query: VectorQuery) -> _QdrantVectorData:
-    """Return `query` in the form `query_points` takes for its kind of vector."""
+    """Return `query` as Qdrant expects it."""
     match query:
         case DenseQuery(numbers=numbers):
             return list(numbers)
@@ -590,7 +613,7 @@ def _to_qdrant_query(query: VectorQuery) -> _QdrantVectorData:
 
 
 def _to_qdrant_value(value: VectorValue) -> _QdrantVectorData:
-    """Return `value` in the form a point stores for its kind of vector."""
+    """Return `value` as Qdrant stores it."""
     match value:
         case DenseValue(numbers=numbers):
             return list(numbers)

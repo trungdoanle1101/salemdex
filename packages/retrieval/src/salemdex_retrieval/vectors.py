@@ -1,13 +1,7 @@
-"""The vectors a chunk is searched by, and the checked values written and searched with.
+"""The vectors a schema can declare, for searching its chunks.
 
-A schema declares its vectors next to its fields, e.g. `dense = Dense(size=1024,
-distance="cosine")` or `sparse = Sparse(modifier="idf")`. Each vector checks numbers
-where they enter: for writes (`value`) and for searches (`query`). The caller embeds; a
-backend only stores and compares.
-
-Two kinds exist: `Dense`, a fixed number of floats, and `Sparse`, a weight for each of a
-few ids out of many. Others (multi-vector) become further subclasses of `Vector` when a
-source needs them, each a sibling of the others, never a subclass.
+`Dense` holds a fixed number of floats, and `Sparse` a weight for each of a few ids. A
+new kind should inherit from `Vector`, never from another kind.
 """
 
 from __future__ import annotations
@@ -34,34 +28,33 @@ type VectorQuery = DenseQuery | SparseQuery
 
 
 class Vector(Declaration):
-    """A named vector of a schema: one way of searching its chunks.
+    """A vector of a schema, named after the attribute it's declared as.
 
-    Subclasses add what differs by kind: the shape of the numbers and how they're
-    compared.
+    Each vector is one way of searching the chunks.
     """
 
     _kind: ClassVar[str] = "vector"
 
 
 class Dense(Vector):
-    """A vector of a fixed number of floats, such as one sentence embedding.
+    """A vector with a fixed number of floats, such as a sentence embedding.
 
     Attributes:
-        size: How many numbers every value and query holds.
-        distance: How a backend compares a query with stored values. For `"cosine"`
-            the numbers needn't be normalised; the backend does it.
+        size: How many numbers it has.
+        distance: How a query is compared with a chunk.
     """
 
     def __init__(self, *, size: int, distance: DenseDistance) -> None:
-        """Declare a dense vector of `size` numbers, compared by `distance`.
+        """Declare a dense vector.
 
         Args:
-            size: How many numbers the embedder produces, e.g. 1024 for bge-m3.
-            distance: `"cosine"` or `"dot"`.
+            size: How many numbers the embedder gives, e.g. 1024 for bge-m3.
+            distance: `"cosine"` or `"dot"`. For `"cosine"`, the numbers don't have to
+                be normalised.
 
         Raises:
-            SchemaError: `size` isn't a positive `int`, or `distance` isn't one of the
-                supported ones.
+            SchemaError: `size` isn't a positive `int`, or `distance` isn't one of
+                these.
         """
         super().__init__()
         if not (type(size) is int and size > 0):
@@ -79,44 +72,41 @@ class Dense(Vector):
         return f"{type_name}({arguments})"
 
     def value(self, numbers: Iterable[float]) -> DenseValue:
-        """Return a chunk's value for this vector, checked.
+        """Return a chunk's value for this vector.
 
         Args:
-            numbers: The embedding of the chunk's `embedded_text`. Any iterable of
-                real numbers, so a numpy row can be passed as it is.
+            numbers: The embedding of the chunk's `embedded_text`. A numpy row is
+                accepted.
 
         Returns:
-            The value, holding the numbers as a tuple of `float`.
+            The checked value.
 
         Raises:
-            TypeError: `numbers` is a mapping, or a number isn't a real number (a
-                `str` or a `bool`, say).
+            TypeError: `numbers` is a mapping, or holds something that isn't a number.
             ValueError: There aren't exactly `size` numbers, or one isn't finite.
         """
         return DenseValue(vector=self, numbers=self._check(numbers))
 
     def query(self, numbers: Iterable[float]) -> DenseQuery:
-        """Return a query to search this vector with, checked.
+        """Return a query to search this vector with.
 
         Args:
-            numbers: The embedding of the query, from the same embedder as the
-                stored values.
+            numbers: The embedding of the query, from the embedder used for the chunks.
 
         Returns:
-            The query, holding the numbers as a tuple of `float`.
+            The checked query.
 
         Raises:
-            TypeError: `numbers` is a mapping, or a number isn't a real number (a
-                `str` or a `bool`, say).
+            TypeError: `numbers` is a mapping, or holds something that isn't a number.
             ValueError: There aren't exactly `size` numbers, or one isn't finite.
         """
         return DenseQuery(vector=self, numbers=self._check(numbers))
 
     def _check(self, values: Iterable[float]) -> tuple[float, ...]:
-        """Return `values` as a tuple of `float`, checked against the vector.
+        """Return `values` as a tuple of `float`, checked against this vector.
 
         Raises:
-            TypeError: `values` is a mapping, or a number isn't a real number.
+            TypeError: `values` is a mapping, or holds something that isn't a number.
             ValueError: There aren't exactly `size` numbers, or one isn't finite.
         """
         # A mapping is iterable too, over its ids: a sparse embedder's row of the
@@ -139,11 +129,13 @@ class Dense(Vector):
 
 @dataclass(frozen=True, kw_only=True)
 class DenseValue:
-    """A chunk's checked value for a dense vector, built by `Dense.value`.
+    """A chunk's value for a dense vector.
+
+    Build one with `Dense.value`.
 
     Attributes:
-        vector: The vector the value is for.
-        numbers: Exactly `vector.size` finite floats.
+        vector: The vector.
+        numbers: The numbers, already checked.
     """
 
     vector: Dense
@@ -152,11 +144,13 @@ class DenseValue:
 
 @dataclass(frozen=True, kw_only=True)
 class DenseQuery:
-    """A checked query for a dense vector, built by `Dense.query`.
+    """A query for a dense vector.
+
+    Build one with `Dense.query`.
 
     Attributes:
-        vector: The vector to search: a backend compares only with its values.
-        numbers: Exactly `vector.size` finite floats.
+        vector: The vector to search.
+        numbers: The numbers, already checked.
     """
 
     vector: Dense
@@ -164,29 +158,26 @@ class DenseQuery:
 
 
 class Sparse(Vector):
-    """A vector of weights for a few ids out of many, such as a passage's terms.
+    """A vector with weights for a few ids out of many, such as the words of a passage.
 
-    Each id stands for a dimension of the model's own space: a token of its vocabulary,
-    or a word's hash. Turning terms into ids is the embedder's job, so any model fits,
-    learned (SPLADE) or counted (BM25). A query and a stored value are compared by the
-    dot product over the ids they share, and a stored value sharing none with a query
-    isn't a hit.
+    The embedder decides what each id stands for. A query scores a chunk by the ids they
+    share, multiplying their weights and adding them up. A chunk that shares none isn't
+    found.
 
     Attributes:
-        modifier: What a backend does to the weights before comparing. `"none"` takes
-            them as they are, as a learned model's are meant to be; `"idf"` multiplies
-            each query weight by its id's inverse document frequency over the index, so
-            an embedder giving BM25's term-frequency part gets BM25.
+        modifier: How the weights of a query are changed before comparing.
     """
 
     def __init__(self, *, modifier: SparseModifier) -> None:
-        """Declare a sparse vector whose weights `modifier` adjusts when searched.
+        """Declare a sparse vector.
 
         Args:
-            modifier: `"none"` or `"idf"`.
+            modifier: `"none"` uses the weights as they are, for a learned model such as
+                SPLADE. `"idf"` makes ids that are rare in the index count more, for
+                BM25.
 
         Raises:
-            SchemaError: `modifier` isn't one of the supported ones.
+            SchemaError: `modifier` isn't one of these.
         """
         super().__init__()
         if modifier not in _SPARSE_MODIFIERS:
@@ -201,38 +192,35 @@ class Sparse(Vector):
         return f"{type_name}({arguments})"
 
     def value(self, weights: Mapping[int, float]) -> SparseValue:
-        """Return a chunk's value for this vector, checked.
+        """Return a chunk's value for this vector.
 
         Args:
-            weights: The weight of each id in the chunk's `embedded_text`, from the
-                model's passage side. Ids and weights may be numpy numbers; an id left
+            weights: The weight of each id in the chunk's `embedded_text`. An id left
                 out weighs nothing.
 
         Returns:
-            The value, holding a read-only copy of the weights as plain `int` ids and
-            `float` weights.
+            The checked value.
 
         Raises:
-            TypeError: `weights` isn't a mapping, an id isn't an integer (a `str`
-                or a `bool`, say), or a weight isn't a real number.
+            TypeError: `weights` isn't a mapping, an id isn't an integer, or a weight
+                isn't a number.
             ValueError: An id is outside 0 to 2**32 - 1, or a weight isn't finite.
         """
         return SparseValue(vector=self, weights=MappingProxyType(self._check(weights)))
 
     def query(self, weights: Mapping[int, float]) -> SparseQuery:
-        """Return a query to search this vector with, checked.
+        """Return a query to search this vector with.
 
         Args:
-            weights: The weight of each id in the query, from the model's query
-                side, with the same ids as the stored values.
+            weights: The weight of each id in the query, from the embedder used for the
+                chunks. An id left out weighs nothing.
 
         Returns:
-            The query, holding a read-only copy of the weights as plain `int` ids and
-            `float` weights.
+            The checked query.
 
         Raises:
-            TypeError: `weights` isn't a mapping, an id isn't an integer (a `str`
-                or a `bool`, say), or a weight isn't a real number.
+            TypeError: `weights` isn't a mapping, an id isn't an integer, or a weight
+                isn't a number.
             ValueError: An id is outside 0 to 2**32 - 1, or a weight isn't finite.
         """
         return SparseQuery(vector=self, weights=MappingProxyType(self._check(weights)))
@@ -241,8 +229,8 @@ class Sparse(Vector):
         """Return a copy of `weights` with plain `int` ids and `float` weights, checked.
 
         Raises:
-            TypeError: `weights` isn't a mapping, an id isn't an integer, or a
-                weight isn't a real number.
+            TypeError: `weights` isn't a mapping, an id isn't an integer, or a weight
+                isn't a number.
             ValueError: An id is outside 0 to 2**32 - 1, or a weight isn't finite.
         """
         if not isinstance(weights, Mapping):
@@ -259,11 +247,13 @@ class Sparse(Vector):
 
 @dataclass(frozen=True, kw_only=True)
 class SparseValue:
-    """A chunk's checked value for a sparse vector, built by `Sparse.value`.
+    """A chunk's value for a sparse vector.
+
+    Build one with `Sparse.value`.
 
     Attributes:
-        vector: The vector the value is for.
-        weights: Each id's weight, read-only; an id left out weighs nothing.
+        vector: The vector.
+        weights: The weight of each id, already checked.
     """
 
     vector: Sparse
@@ -272,11 +262,13 @@ class SparseValue:
 
 @dataclass(frozen=True, kw_only=True)
 class SparseQuery:
-    """A checked query for a sparse vector, built by `Sparse.query`.
+    """A query for a sparse vector.
+
+    Build one with `Sparse.query`.
 
     Attributes:
-        vector: The vector to search: a backend compares only with its values.
-        weights: Each id's weight, read-only; an id left out weighs nothing.
+        vector: The vector to search.
+        weights: The weight of each id, already checked.
     """
 
     vector: Sparse
@@ -284,13 +276,10 @@ class SparseQuery:
 
 
 def _to_sparse_id(key: object) -> int:
-    """Return `key` as a plain `int`, after checking it is an id Qdrant can store.
-
-    Qdrant stores ids as unsigned 32-bit integers. Any integer is taken (a numpy one
-    too), except a `bool`.
+    """Return `key` as a plain `int`, checked to be a valid id.
 
     Raises:
-        TypeError: `key` isn't an integer.
+        TypeError: `key` isn't an integer, or is a `bool`.
         ValueError: `key` is outside 0 to 2**32 - 1.
     """
     if not isinstance(key, Integral) or isinstance(key, bool):

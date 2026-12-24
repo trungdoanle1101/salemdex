@@ -1,23 +1,15 @@
-"""Checks on plain values, shared by every layer: counts and sizes, numbers, names.
-
-Each check knows nothing about schemas, indexes or stages; the caller passes the name
-the value goes by, so the message names what the caller wrote. Checks that a field or
-vector belongs to a schema live on `Schema`; the checks of the `Index` contract live
-beside it, in `index/protocol.py`.
-"""
+"""Checks on plain values, such as numbers and names."""
 
 import math
 from numbers import Real
 
 
 def check_positive_int(value: object, *, name: str) -> None:
-    """Check that `value` is an `int` of at least 1.
-
-    The type is compared exactly, so a `bool` is refused although it is an `int`.
+    """Check that `value` is an `int` of at least 1. A `bool` is refused.
 
     Args:
-        value: The value to check, e.g. a limit, a depth or a size.
-        name: What the value is called where it was given, named in the message.
+        value: The value to check.
+        name: What to call the value in the error message.
 
     Raises:
         ValueError: `value` isn't an `int`, or is below 1.
@@ -27,14 +19,11 @@ def check_positive_int(value: object, *, name: str) -> None:
 
 
 def check_positive_float(value: object, *, name: str) -> None:
-    """Check that `value` is a `float` above 0.
-
-    The type is compared exactly, so an `int` is refused: convert it first, e.g. with
-    `to_finite_float`.
+    """Check that `value` is a `float` above 0. An `int` is refused.
 
     Args:
-        value: The value to check, e.g. a timeout in seconds.
-        name: What the value is called where it was given, named in the message.
+        value: The value to check.
+        name: What to call the value in the error message.
 
     Raises:
         ValueError: `value` isn't a `float`, or isn't above 0.
@@ -44,13 +33,11 @@ def check_positive_float(value: object, *, name: str) -> None:
 
 
 def check_non_negative_int(value: object, *, name: str) -> None:
-    """Check that `value` is an `int` of at least 0.
-
-    The type is compared exactly, so a `bool` is refused although it is an `int`.
+    """Check that `value` is an `int` of at least 0. A `bool` is refused.
 
     Args:
-        value: The value to check, e.g. a position counted from 0.
-        name: What the value is called where it was given, named in the message.
+        value: The value to check.
+        name: What to call the value in the error message.
 
     Raises:
         ValueError: `value` isn't an `int`, or is below 0.
@@ -60,19 +47,19 @@ def check_non_negative_int(value: object, *, name: str) -> None:
 
 
 def to_finite_float(value: object, *, name: str) -> float:
-    """Return `value` as a `float`, after checking it is a finite real number.
+    """Return `value` as a `float`, checked to be a finite number.
 
-    Any real number is taken (an `int`, a numpy float), except a `bool`.
+    An `int` or a numpy number is accepted, but not a `bool`.
 
     Args:
-        value: The number to check, e.g. one number of a vector or a score.
-        name: What the number is called where it was given, named in the message.
+        value: The value to check.
+        name: What to call the value in the error message.
 
     Returns:
-        The number as a `float`.
+        The number.
 
     Raises:
-        TypeError: `value` isn't a real number (a `str` or a `bool`, say).
+        TypeError: `value` isn't a number.
         ValueError: `value` is NaN or infinite.
     """
     if not isinstance(value, Real) or isinstance(value, bool):
@@ -84,21 +71,18 @@ def to_finite_float(value: object, *, name: str) -> float:
 
 
 def to_stripped_str(value: object, *, name: str) -> str:
-    """Return `value` without whitespace at either end, after checking it has text.
-
-    Whitespace at either end is taken for a slip and dropped, so `" dense"` and
-    `"dense"` are one name.
+    """Return `value` stripped, checked to have some text.
 
     Args:
-        value: The text to check, e.g. a name.
-        name: What the text is called where it was given, named in the message.
+        value: The value to check.
+        name: What to call the value in the error message.
 
     Returns:
-        The text, stripped.
+        The text, without spaces at either end.
 
     Raises:
         TypeError: `value` isn't a `str`.
-        ValueError: `value` is empty or only whitespace.
+        ValueError: `value` is blank.
     """
     if not isinstance(value, str):
         raise TypeError(f"{name} is {value!r}; expected a str")

@@ -1,10 +1,4 @@
-"""Arranging a search's passages for reading: their window chunks merged into
-stretches.
-
-Windows of nearby passages overlap, so reading them one after another repeats text.
-`PreparedStatement.execute` arranges them once, with the `Window` it took them with,
-and returns the stretches beside the passages in its `SearchResult`.
-"""
+"""Arranging passages for reading, without repeating the chunks their windows share."""
 
 from __future__ import annotations
 
@@ -19,23 +13,20 @@ from salemdex_retrieval.engine.stages import Window
 def arrange_stretches(
     passages: Sequence[Passage], *, window: Window | None
 ) -> tuple[Stretch, ...]:
-    """Return `passages`' window chunks arranged into stretches, each chunk once.
+    """Join the windows of passages into stretches, with each chunk once.
 
-    Within a partition (the window's `partition_by` values), windows that overlap or
-    touch form one stretch, in `order_by` order. A missing `order_by` value starts a
-    new stretch, so a reader can show the break: a chunk outside every window, hidden
-    from the asker, or a value no chunk holds. Chunks left beyond such a break with no
-    passage of their own are dropped. A partition's stretches come together, in
-    `order_by` order, and partitions come in the order of their best passage, since
-    models read the start of their context best.
+    Windows of the same partition that overlap or touch become one stretch. A gap in the
+    `order_by` values starts a new one. Chunks that a gap cuts off from every passage
+    are dropped.
 
     Args:
-        passages: The passages a `Take` returned, best first.
-        window: The `Window` they were taken with; `None` makes each passage its own
-            stretch, in rank order.
+        passages: The passages, best first.
+        window: The window they were returned with. If None, each passage is a stretch
+            of its own.
 
     Returns:
-        The stretches, each with the passages whose chunks sit in it, best first.
+        The stretches. Those of the same partition come together, in reading order, and
+        the partition of the best passage comes first.
     """
     # No window names a partition or an order, so nothing can merge
     if window is None:
@@ -67,7 +58,7 @@ def arrange_stretches(
 
 
 def _runs_of(group: Sequence[Passage], *, window: Window) -> list[tuple[Chunk, ...]]:
-    """Return the chunks of `group`'s windows, each once, cut where `order_by` skips."""
+    """Return the chunks of these passages, each once, split at every gap."""
     # Overlapping windows hold the same chunks: this is where repeated text goes
     by_id = {chunk.id: chunk for passage in group for chunk in passage.window_chunks}
     if not by_id:

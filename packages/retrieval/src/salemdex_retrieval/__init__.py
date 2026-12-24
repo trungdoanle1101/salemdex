@@ -1,13 +1,10 @@
-"""Salemdex retrieval: storing chunks in an index and searching them safely.
+"""Salemdex retrieval: store chunks in an index, and search them.
 
-The app registers its indexes and its rerankers on one engine, prepares each
-statement once, then runs it for every query, with a filter applied inside every read
-of the index and validity checked before passages are returned. Each index gives the
-scans a statement may run on it: one per vector of its schema, named after the
-vector, and one per entry of its `lookups`:
+Register your indexes and models on an engine, prepare each statement once, then run it
+for every query:
 
     engine = Engine(
-        validity=validity,  # the app's adapter, or engine.AlwaysValid()
+        validity=validity,  # your own check, or engine.AlwaysValid()
         indexes={"chunks": index},
         rerankers={},
     )
@@ -17,19 +14,10 @@ vector, and one per entry of its `lookups`:
     result = prepared.execute(query, where=Everything())
     result.passages  # best first
 
-Each public name has one import path:
-
-- here: what callers build or call to use the package, the vocabulary at many call
-  sites: schemas, chunks, filters, statements and their `Window`, and the `Engine`;
-- its own module or subpackage: what callers receive, annotate, catch or implement,
-  where the path tells the reader what it is: `errors.SchemaMismatchError`,
-  `filters.Filter`, `engine.PreparedStatement`, `embedders.DenseEmbedder`,
-  `index.Index`;
-- a module of its own for what needs an extra (`index.qdrant`) or is only for tests
-  (`embedders.fake`, `rerankers.fake`), so the import line says so.
-
-No `execute` function is exported anywhere: `PreparedStatement.execute` is the one way
-to run a statement, so none runs unchecked, and none without a filter.
+What you build and call is imported from here. Everything else is imported from its own
+module: the types you receive or implement, such as `engine.PreparedStatement` and
+`index.Index`, the errors, what needs an extra, such as `index.qdrant`, and the fakes
+for tests, such as `embedders.fake`.
 """
 
 from salemdex_retrieval.chunks import Chunk

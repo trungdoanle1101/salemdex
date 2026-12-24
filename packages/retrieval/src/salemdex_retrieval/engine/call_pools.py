@@ -1,10 +1,7 @@
-"""A pool running model calls at once, with one deadline, refusing calls when full.
+"""A pool of threads that runs calls at the same time, until a deadline.
 
-A search's optional model calls (its rewrites, today) are independent and spend their
-time waiting on a backend, so they run in threads at the same time, and the search
-waits for them only until a deadline. The pool reports what became of each call and
-decides nothing: each stage maps the outcomes to its own policy, such as falling back
-to the query as asked, or failing the search.
+It reports what became of each call. What to do about a call that failed is up to
+whoever made it.
 """
 
 from __future__ import annotations
@@ -31,10 +28,10 @@ type Outcome[T] = Done[T] | Late | Refused | Raised
 
 @dataclass(frozen=True, kw_only=True)
 class Done[T]:
-    """A call that finished by the deadline, returning a value.
+    """The call returned a value in time.
 
     Attributes:
-        value: What the call returned, unchecked: the caller checks it.
+        value: What it returned, unchecked.
     """
 
     value: T
@@ -42,25 +39,23 @@ class Done[T]:
 
 @dataclass(frozen=True)
 class Late:
-    """A call that hadn't finished by the deadline.
+    """The call hadn't finished by the deadline.
 
-    It keeps running, holding its slot, until it ends: a thread can't be stopped.
-    Nothing reads what it returns or raises.
+    It keeps running, and keeps its slot, until it ends. Its result is ignored.
     """
 
 
 @dataclass(frozen=True)
 class Refused:
-    """A call that never started: every slot was taken when it was given."""
+    """The call never started, because every slot was taken."""
 
 
 @dataclass(frozen=True, kw_only=True)
 class Raised:
-    """A call that finished by the deadline by raising.
+    """The call raised an error in time.
 
     Attributes:
-        error: What it raised. Only an `Exception`: anything else, such as
-            `KeyboardInterrupt`, passes through `run_all` instead.
+        error: What it raised.
     """
 
     error: Exception
@@ -68,12 +63,10 @@ class Raised:
 
 @dataclass(frozen=True, kw_only=True)
 class Deadline:
-    """A moment by which waiting for calls stops, on the monotonic clock.
+    """The moment to stop waiting for calls.
 
-    A moment, not a duration, so several waits can share it: each `run_all` given the
-    same deadline waits only for what's left of it. Read on `time.monotonic()`,
-    which never jumps as the wall clock can, so a clock change can't cut a deadline
-    short or stretch it.
+    Several waits can share one: each waits only for the time that's left. A change of
+    the system clock doesn't affect it.
 
     Example:
         deadline = Deadline.after(30.0)
@@ -81,8 +74,7 @@ class Deadline:
         second = pool.run_all(more_calls, deadline=deadline)  # what's left of it
 
     Attributes:
-        monotonic_at: The moment, as a `time.monotonic()` reading; build one with
-            `after`.
+        monotonic_at: The moment, as a `time.monotonic()` reading.
     """
 
     monotonic_at: float
@@ -92,34 +84,44 @@ class Deadline:
         """Return the deadline `seconds` from now.
 
         Args:
-            seconds: How long from now; an `int` is taken as seconds too.
+            seconds: How long from now.
+
+        Returns:
+            The deadline.
 
         Raises:
-            ValueError: `seconds` is NaN, infinite or not above 0.
-            TypeError: `seconds` isn't a real number.
+            ValueError: `seconds` isn't a finite number above 0.
+            TypeError: `seconds` isn't a number.
         """
         seconds = to_finite_float(seconds, name="seconds")
         check_positive_float(seconds, name="seconds")
         return cls(monotonic_at=time.monotonic() + seconds)
 
     def seconds_left(self) -> float:
-        """Return the seconds until the deadline; 0 or less once it has passed."""
+        """Return the seconds left; 0 or less once the deadline has passed.
+
+        Returns:
+            The seconds left.
+        """
         return self.monotonic_at - time.monotonic()
 
     def has_passed(self) -> bool:
-        """Return whether no time is left before the deadline."""
+        """Return whether the deadline has passed.
+
+        Returns:
+            True if no time is left.
+        """
         return self.seconds_left() <= 0
 
 
 class CallPool:
-    """A pool of threads running calls at once, waiting for them until one deadline.
+    """Threads that run calls at the same time, with a limit on how many.
 
-    Built once and shared by every caller. Its slots bound the calls running at once
-    across all of them: a slow backend fills the slots, and further calls are refused
-    at once instead of queueing behind it. A call past the deadline is left to run, so
-    each call must bound its own work, e.g. with an HTTP timeout near the deadline;
-    otherwise abandoned calls keep their slots, and the interpreter waits for them when
-    it exits.
+    Build one and share it. A call that finds every slot taken is refused at once
+    instead of waiting for one.
+
+    A call that's late can't be stopped, so give each call a timeout of its own.
+    Otherwise it keeps its slot, and the program can't exit until it ends.
 
     Example:
         pool = CallPool(max_concurrent_calls=8)
@@ -132,7 +134,7 @@ class CallPool:
         )
         match outcomes["hyde"]:
             case Done(value=text): ...
-            case Late() | Refused() | Raised(): ...  # the caller's policy decides
+            case Late() | Refused() | Raised(): ...
         pool.close()
     """
 
@@ -142,14 +144,12 @@ class CallPool:
         max_concurrent_calls: int,
         thread_name_prefix: str = "",
     ) -> None:
-        """Check the settings; no thread starts until the first call.
+        """Build the pool. No thread starts until the first call.
 
         Args:
-            max_concurrent_calls: The most calls running at once, across every
-                `run_all`; also the number of threads, so a call given a slot starts
-                at once.
-            thread_name_prefix: The start of the threads' names, e.g. "rewrite", to
-                tell them apart in a thread dump.
+            max_concurrent_calls: The most calls running at once, over every `run_all`.
+            thread_name_prefix: The start of each thread's name, to recognise them when
+                debugging.
 
         Raises:
             ValueError: `max_concurrent_calls` isn't a positive `int`.
@@ -163,23 +163,17 @@ class CallPool:
     def run_all[K](
         self, calls: Mapping[K, Callable[[], object]], *, deadline: Deadline
     ) -> dict[K, Outcome[object]]:
-        """Run `calls` at once, and return what became of each by the deadline.
+        """Run calls at the same time, and wait for them until a deadline.
 
-        Each call takes a free slot and starts, or is refused at once. The pool then
-        waits for every started call until `deadline`: so the slowest sets the time,
-        never their sum. It decides nothing: a call's error is reported, not raised.
-        Once the deadline has passed, nothing starts and every call is `Late`: a call
-        started then couldn't finish in time, and would hold a slot until it ended.
+        If the deadline has already passed, no call starts and each one is `Late`.
 
         Args:
-            calls: The calls to run, by any key the caller chooses (a rewriter's
-                name, or a query's position and a rewriter's name), none started
-                yet, e.g. `partial(rewriter.rewrite, query)`.
-            deadline: When to stop waiting; several `run_all` may share one.
+            calls: The calls to run, each under a key of your choice.
+            deadline: When to stop waiting.
 
         Returns:
-            One outcome per key, in the order of `calls`: `Done`, `Late`, `Refused`
-            or `Raised`. A `Late` call keeps running and holds its slot until it ends.
+            What became of each call, by its key, in the order of `calls`: `Done`,
+            `Late`, `Refused` or `Raised`.
 
         Raises:
             RuntimeError: The pool is closed.
@@ -197,16 +191,16 @@ class CallPool:
         }
 
     def close(self) -> None:
-        """Stop the pool, without waiting for calls still running.
+        """Stop accepting calls.
 
-        A call still running goes on until it ends; later `run_all` calls raise.
-        Why not wait: a hung call would hold up whoever closes the pool, such as a
-        server shutting down.
+        It doesn't wait for those still running, which go on until they end.
         """
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def _submit(self, call: Callable[[], object]) -> Future[object] | None:
-        """Start `call` in a free slot, freed again when it ends; None if none is free.
+        """Start `call` if a slot is free, or return None.
+
+        The slot is freed when the call ends.
 
         Raises:
             RuntimeError: The pool is closed.
@@ -223,7 +217,7 @@ class CallPool:
 
 
 def _outcome[T](future: Future[T], *, done: AbstractSet[Future[T]]) -> Outcome[T]:
-    """Return what became of `future` by the deadline, `done` holding those finished.
+    """Return what became of `future`. `done` holds the ones that finished in time.
 
     Raises:
         BaseException: The call raised something that isn't an `Exception`.

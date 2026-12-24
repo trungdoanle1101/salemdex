@@ -1,8 +1,4 @@
-"""The pairing of an index's vectors with the embedders that fill them.
-
-Every backend holds one, so the checks, the probe and the embedding are written once
-and a backend's own code is only storage.
-"""
+"""The embedders of an index, one for each of its schema's vectors."""
 
 from __future__ import annotations
 
@@ -23,10 +19,10 @@ _PROBE = "probing message"
 
 
 class Embedders:
-    """One embedder for each of a schema's vectors, checked and probed when built.
+    """One embedder for each vector of a schema.
 
     Attributes:
-        schema: The schema whose vectors the embedders fill.
+        schema: The schema.
     """
 
     def __init__(
@@ -35,19 +31,22 @@ class Embedders:
         *,
         schema: type[Schema],
     ) -> None:
-        """Pair each vector with its embedder, and probe each pair once.
+        """Pair each vector with its embedder, and try each one out.
 
-        The probe embeds a short fixed text once as a query and once as a passage,
-        so an embedder given to the wrong vector, of the wrong size or failing to run
-        stops the process when the index is built, not at its first write or search.
+        Each embeds a short text once as a query and once as a passage, so a wrong one
+        fails now rather than at the first search.
+
+        Args:
+            embedders: The embedder for each vector of the schema, by the vector itself.
+            schema: The schema.
 
         Raises:
-            SchemaMismatchError: `embedders` lacks a vector of `schema`, or holds one
-                it doesn't declare; one error names every such vector.
+            SchemaMismatchError: A vector of the schema has no embedder, or an embedder
+                is given for a vector the schema doesn't have. The message names them
+                all.
             TypeError: A vector is neither dense nor sparse.
-            Exception: The probe failed: whatever the embedder or the vector's check
-                raised (most often a `ValueError` for the wrong size), with a note
-                naming the vector.
+            Exception: An embedder failed when it was tried out, most often because its
+                vectors have the wrong size. A note on the error names the vector.
         """
         problems = describe_mismatch(list(embedders), schema=schema, kind="vector")
         if problems:
@@ -64,14 +63,21 @@ class Embedders:
         self.schema: Final = schema
 
     def embed_chunks(self, chunks: Iterable[Chunk]) -> list[EmbeddedChunk]:
-        """Return `chunks` with a value for each vector, checked before any embedding.
+        """Embed chunks for every vector.
+
+        All the chunks are checked before any is embedded.
+
+        Args:
+            chunks: The chunks to embed.
+
+        Returns:
+            The chunks with their vectors, in the same order.
 
         Raises:
-            SchemaMismatchError: A chunk's fields don't fit the schema.
-            ValueError: Two chunks share an id, or an embedder's rows don't fit its
-                vector.
-            TypeError: An embedder returned something that isn't a number or a
-                weight.
+            SchemaMismatchError: A chunk doesn't fit the schema.
+            ValueError: Two chunks have the same id, or an embedder returned the wrong
+                number of rows or one that doesn't fit its vector.
+            TypeError: An embedder returned something that isn't a number.
         """
         chunk_list = list(chunks)
         # Before embedding: a wrong chunk would otherwise be refused only after the
@@ -106,14 +112,20 @@ class Embedders:
         ]
 
     def embed_query(self, query: str, *, vector: Vector) -> VectorQuery:
-        """Return the query searching `vector` for `query`, embedded by its embedder.
+        """Embed a query for one vector.
+
+        Args:
+            query: The text to embed.
+            vector: The vector to search.
+
+        Returns:
+            The query for that vector.
 
         Raises:
-            SchemaMismatchError: `vector` isn't one of the schema's vectors.
-            ValueError: The embedder returned other than one row, or a row that
+            SchemaMismatchError: The schema doesn't have the vector.
+            ValueError: The embedder returned the wrong number of rows, or one that
                 doesn't fit the vector.
-            TypeError: The embedder returned something that isn't a number or a
-                weight.
+            TypeError: The embedder returned something that isn't a number.
         """
         self.schema.check_declares(vector)
         return _embed_query(query, binding=self._bindings[vector])
@@ -121,15 +133,11 @@ class Embedders:
 
 @dataclass(frozen=True, kw_only=True)
 class EmbeddedChunk:
-    """A chunk with its value for each vector, as a backend writes it.
-
-    Only writes take it: reads return the `Chunk` alone, since nothing that reads a
-    chunk needs its vectors back.
+    """A chunk with its vectors, ready to be stored.
 
     Attributes:
-        chunk: The chunk itself.
-        vector_values: The chunk's value for each of the schema's vectors, keyed by
-            the vector. Read-only.
+        chunk: The chunk.
+        vector_values: Its value for each vector of the schema.
     """
 
     chunk: Chunk
@@ -138,14 +146,11 @@ class EmbeddedChunk:
 
 @dataclass(frozen=True, kw_only=True)
 class DenseBinding:
-    """A dense vector of a schema, paired with the embedder that fills it.
-
-    Built once the vector's kind is known, so from then on the embedder's kind is
-    too: matching on the binding gives mypy both. The probe checks the pairing.
+    """A dense vector with its embedder.
 
     Attributes:
-        vector: The schema vector the rows are for.
-        embedder: The model producing them, for passages and queries alike.
+        vector: The vector.
+        embedder: The embedder, for both chunks and queries.
     """
 
     vector: Dense
@@ -154,13 +159,11 @@ class DenseBinding:
 
 @dataclass(frozen=True, kw_only=True)
 class SparseBinding:
-    """A sparse vector of a schema, paired with the embedder that fills it.
-
-    As `DenseBinding` does for dense vectors.
+    """A sparse vector with its embedder.
 
     Attributes:
-        vector: The schema vector the mappings are for.
-        embedder: The model producing them, for passages and queries alike.
+        vector: The vector.
+        embedder: The embedder, for both chunks and queries.
     """
 
     vector: Sparse
@@ -175,7 +178,7 @@ type VectorBinding = DenseBinding | SparseBinding
 def _create_binding(
     vector: Vector, embedder: DenseEmbedder | SparseEmbedder
 ) -> VectorBinding:
-    """Return the binding pairing `vector` with `embedder`, unchecked until the probe.
+    """Return `vector` paired with `embedder`, without checking that they match.
 
     Raises:
         TypeError: The vector is neither dense nor sparse.
@@ -192,10 +195,10 @@ def _create_binding(
 
 
 def _probe(binding: VectorBinding) -> None:
-    """Call both of `binding`'s embedder methods once, so a mismatch fails at startup.
+    """Try out an embedder once as a query and once as a passage.
 
     Raises:
-        Exception: Whatever the embedder or the vector raised, noted with the vector.
+        Exception: Whatever it raised, with a note naming the vector.
     """
     # Both sides: the worker only embeds passages and the API only queries, and an
     # embedder may fail on one side alone
@@ -209,13 +212,12 @@ def _probe(binding: VectorBinding) -> None:
 
 
 def _embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
-    """Return the query searching `binding`'s vector for `query`.
+    """Embed `query` for the vector of `binding`.
 
     Raises:
-        ValueError: The embedder returned other than one row, or the row doesn't fit
-            the vector.
-        TypeError: A number or weight isn't a real number, or a sparse id isn't an
-            integer.
+        ValueError: The embedder returned the wrong number of rows, or one that doesn't
+            fit the vector.
+        TypeError: The embedder returned something that isn't a number.
     """
     match binding:
         # One name per kind: mypy gives a variable one type in the whole function
@@ -234,13 +236,12 @@ def _embed_query(query: str, *, binding: VectorBinding) -> VectorQuery:
 def _embed_passages(
     texts: Sequence[str], *, binding: VectorBinding
 ) -> list[VectorValue]:
-    """Return the values `binding`'s embedder gives `texts`, checked by its vector.
+    """Embed `texts` for the vector of `binding`.
 
     Raises:
-        ValueError: The embedder returned a different number of rows than texts, or a
-            row doesn't fit the vector.
-        TypeError: A number or weight isn't a real number, or a sparse id isn't an
-            integer.
+        ValueError: The embedder returned the wrong number of rows, or one that doesn't
+            fit the vector.
+        TypeError: The embedder returned something that isn't a number.
     """
     match binding:
         # One name per kind: mypy gives a variable one type in the whole function
@@ -257,11 +258,10 @@ def _embed_passages(
 
 
 def _check_one_row(rows: Sized, *, vector: Vector) -> None:
-    """Check the embedder for `vector` returned exactly one row for the query.
+    """Check that the embedder of `vector` returned one row for a query.
 
     Raises:
-        ValueError: It returned none or several; the message names the vector, to find
-            the embedder among several.
+        ValueError: It returned another number.
     """
     if len(rows) != 1:
         raise ValueError(
@@ -271,11 +271,10 @@ def _check_one_row(rows: Sized, *, vector: Vector) -> None:
 
 
 def _check_row_count(rows: Sized, *, texts: Sequence[str], vector: Vector) -> None:
-    """Check the embedder for `vector` returned one row for each of `texts`.
+    """Check that the embedder of `vector` returned one row for each text.
 
     Raises:
-        ValueError: It returned another number, which would pair rows with the wrong
-            chunks; the message names the vector, to find the embedder among several.
+        ValueError: It returned another number.
     """
     if len(texts) != len(rows):
         raise ValueError(

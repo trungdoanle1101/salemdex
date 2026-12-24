@@ -1,10 +1,4 @@
-"""Embedders running sentence-transformers models, behind the `huggingface` extra.
-
-`HuggingFaceDenseEmbedder` runs a dense model (`SentenceTransformer`) and
-`HuggingFaceSparseEmbedder` a learned sparse one (`SparseEncoder`, e.g. SPLADE). Each
-model is used as Hugging Face publishes it: nothing about it is kept here. Its query and
-document prompts, if it declares any, come from its own configuration.
-"""
+"""Embedders that run Hugging Face models. They need the `huggingface` extra."""
 
 import json
 import os
@@ -23,18 +17,15 @@ _CONFIG_SENTENCE_TRANSFORMERS_JSON = "config_sentence_transformers.json"
 
 
 class HuggingFaceDenseEmbedder:
-    """A `DenseEmbedder` running a sentence-transformers model in this process.
+    """A dense embedder that runs a sentence-transformers model in this process.
 
-    Queries go through the model's `encode_query` and passages through its
-    `encode_document`, so each gets the prompt the model declares for it, or none.
+    If the model declares a prompt for queries or passages, it's used.
 
     Attributes:
-        device: Where the model runs, for logging: the CPU when `"auto"` fell back to
-            it.
+        device: Where the model runs, once `"auto"` is resolved.
 
     Example:
         embedder = HuggingFaceDenseEmbedder("BAAI/bge-m3", device="auto", batch_size=16)
-        QdrantIndex.open(…, embedders={KbChunks.dense: embedder})
     """
 
     def __init__(
@@ -45,27 +36,25 @@ class HuggingFaceDenseEmbedder:
         device: Device,
         batch_size: int,
     ) -> None:
-        """Load the model, from a local folder or from the hub.
+        """Load the model.
 
         Args:
-            model: A local folder or a hub id, as sentence-transformers takes it. A
-                hub model comes from the Hugging Face cache, or is downloaded into it
-                unless `HF_HUB_OFFLINE` is set.
-            revision: The commit, branch or tag of a hub model to load. Left `None`,
-                the hub's default branch loads. Only for a hub id: a local folder has
-                no revisions.
-            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU,
-                and the CPU when the model doesn't fit in the GPU's memory, logging a
-                warning. A GPU asked for by name is never swapped for the CPU.
-            batch_size: How many texts the model encodes at once.
+            model: A hub id or a local folder. A hub model is loaded from the Hugging
+                Face cache, and downloaded if it isn't there, unless `HF_HUB_OFFLINE` is
+                set.
+            revision: The commit, branch or tag of a hub model. If None, the default
+                branch is used. A local folder can't have one.
+            device: Where the model runs. `"auto"` uses a GPU if there is one with
+                enough memory, and the CPU otherwise. It logs a warning if the GPU's
+                memory is too small.
+            batch_size: How many texts the model handles at once.
 
         Raises:
             ValueError: `batch_size` isn't a positive `int`, or `device` names a GPU
-                PyTorch can't find. Both are checked before the model loads.
-            ModelLoadError: `revision` is given with a local folder; no local folder
-                or hub model has that name, or the hub has no such revision of it; what
-                is there isn't a model; or `device` names a GPU without enough memory
-                for it. The error from Hugging Face or PyTorch is chained.
+                that doesn't exist.
+            ModelLoadError: The model or its revision can't be found or loaded,
+                `revision` is given with a local folder, or the GPU named in `device`
+                lacks the memory.
         """
         check_positive_int(batch_size, name="batch_size")
         self._model, resolved = load_model(
@@ -78,13 +67,13 @@ class HuggingFaceDenseEmbedder:
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
-        """Return one row of numbers per query in `texts`, in the same order.
+        """Return one row of numbers for each query, in the same order.
 
         Args:
-            texts: The queries, as asked.
+            texts: The queries.
 
         Returns:
-            One row per text, each as long as the model's output.
+            One row per text, all of the same length.
         """
         if not texts:
             return []
@@ -97,13 +86,13 @@ class HuggingFaceDenseEmbedder:
         return rows
 
     def embed_passages(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
-        """Return one row of numbers per passage in `texts`, in the same order.
+        """Return one row of numbers for each passage, in the same order.
 
         Args:
-            texts: The passages, as they are to be found.
+            texts: The passages.
 
         Returns:
-            One row per text, each as long as the model's output.
+            One row per text, all of the same length.
         """
         if not texts:
             return []
@@ -117,24 +106,19 @@ class HuggingFaceDenseEmbedder:
 
 
 class HuggingFaceSparseEmbedder:
-    """A `SparseEmbedder` running a sentence-transformers `SparseEncoder` here.
+    """A sparse embedder that runs a `SparseEncoder` model in this process.
 
-    Ids are the model's vocabulary token ids. Its weights are learned, IDF included, so
-    give it a `Sparse(modifier="none")` vector: `"idf"` would scale them twice.
-
-    Queries go through the model's `encode_query` and passages through its
-    `encode_document`, so each gets the prompt the model declares for it, and an
-    inference-free model runs its network on passages only, as it was trained to.
+    Its ids are the tokens of the model's vocabulary. The weights already count how rare
+    a term is, so use it with a `Sparse(modifier="none")` vector. If the model declares
+    a prompt for queries or passages, it's used.
 
     Attributes:
-        device: Where the model runs, for logging: the CPU when `"auto"` fell back to
-            it.
+        device: Where the model runs, once `"auto"` is resolved.
 
     Example:
         embedder = HuggingFaceSparseEmbedder(
             "naver/splade-v3", device="auto", batch_size=16
         )
-        QdrantIndex.open(…, embedders={KbChunks.lexical: embedder})
     """
 
     def __init__(
@@ -145,30 +129,25 @@ class HuggingFaceSparseEmbedder:
         device: Device,
         batch_size: int,
     ) -> None:
-        """Load the model, from a local folder or from the hub.
+        """Load the model.
 
         Args:
-            model: A local folder or a hub id, as sentence-transformers takes it. A
-                hub model comes from the Hugging Face cache, or is downloaded into it
-                unless `HF_HUB_OFFLINE` is set.
-            revision: The commit, branch or tag of a hub model to load. Left `None`,
-                the hub's default branch loads. Only for a hub id: a local folder has
-                no revisions.
-            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU,
-                and the CPU when the model doesn't fit in the GPU's memory, logging a
-                warning. A GPU asked for by name is never swapped for the CPU.
-            batch_size: How many texts the model encodes at once.
+            model: A hub id or a local folder. A hub model is loaded from the Hugging
+                Face cache, and downloaded if it isn't there, unless `HF_HUB_OFFLINE` is
+                set.
+            revision: The commit, branch or tag of a hub model. If None, the default
+                branch is used. A local folder can't have one.
+            device: Where the model runs. `"auto"` uses a GPU if there is one with
+                enough memory, and the CPU otherwise. It logs a warning if the GPU's
+                memory is too small.
+            batch_size: How many texts the model handles at once.
 
         Raises:
             ValueError: `batch_size` isn't a positive `int`, or `device` names a GPU
-                PyTorch can't find. Both are checked before the model loads.
-            ModelLoadError: `revision` is given with a local folder; no local folder
-                or hub model has that name, or the hub has no such revision of it; what
-                is there isn't a model; `device` names a GPU without enough memory for
-                it (in each case the error from Hugging Face or PyTorch is chained); or
-                it isn't a `SparseEncoder`: a dense model or a bare transformers
-                checkpoint, which sentence-transformers would turn into a sparse
-                encoder with weights never trained for it.
+                that doesn't exist.
+            ModelLoadError: The model or its revision can't be found or loaded,
+                `revision` is given with a local folder, the GPU named in `device` lacks
+                the memory, or the model isn't a `SparseEncoder`.
         """
         check_positive_int(batch_size, name="batch_size")
         self._model, resolved = load_model(
@@ -180,14 +159,13 @@ class HuggingFaceSparseEmbedder:
         self._batch_size = batch_size
 
     def embed_queries(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]:
-        """Return one mapping of token id to weight per query in `texts`, in order.
+        """Return the weights of each query by id, in the same order.
 
         Args:
-            texts: The queries, as asked.
+            texts: The queries.
 
         Returns:
-            One mapping per text, holding only the ids the model weighs above 0;
-            empty when it weighs none.
+            One mapping per text, with only the ids that weigh more than 0.
         """
         # An empty batch comes back as a tensor of another shape: (0,), not (0, vocab)
         if not texts:
@@ -200,14 +178,13 @@ class HuggingFaceSparseEmbedder:
         return _weights_by_row(embeddings, row_count=len(texts))
 
     def embed_passages(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]:
-        """Return one mapping of token id to weight per passage in `texts`, in order.
+        """Return the weights of each passage by id, in the same order.
 
         Args:
-            texts: The passages: each chunk's `embedded_text`.
+            texts: The passages.
 
         Returns:
-            One mapping per text, holding only the ids the model weighs above 0;
-            empty when it weighs none.
+            One mapping per text, with only the ids that weigh more than 0.
         """
         # An empty batch comes back as a tensor of another shape: (0,), not (0, vocab)
         if not texts:
@@ -223,12 +200,10 @@ class HuggingFaceSparseEmbedder:
 def _check_is_sparse_encoder(
     model: str | os.PathLike[str], *, revision: str | None
 ) -> None:
-    """Check `model` was saved as a `SparseEncoder`, as sentence-transformers reads it.
+    """Check that `model` was saved as a `SparseEncoder`.
 
     Raises:
-        ModelLoadError: Its `config_sentence_transformers.json` is missing (a bare
-            transformers checkpoint) or names another type, `SentenceTransformer`
-            when it names none, as sentence-transformers reads it.
+        ModelLoadError: Its configuration is missing or names another type.
     """
     # The lookup sentence-transformers' own loading uses: a folder, the cache or the hub
     path = load_file_path(
@@ -249,7 +224,7 @@ def _check_is_sparse_encoder(
 
 
 def _weights_by_row(embeddings: Tensor, *, row_count: int) -> list[dict[int, float]]:
-    """Return each of `row_count` rows of a sparse batch as plain token id to weight."""
+    """Return the weights of each row by token id."""
     # Coalesced, as indices() needs: duplicate entries summed, entries sorted
     coalesced = embeddings.coalesce()
     # tolist() is typed Any: annotated here, so mypy checks everything below

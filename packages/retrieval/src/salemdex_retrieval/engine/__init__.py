@@ -1,19 +1,7 @@
-"""The engine: running search statements, and what they give back.
+"""Running search statements: the types of statements, prepared statements and results.
 
-`Engine`, `search`, `union`, `fan_out`, `coalesce`, `scan`, `Window` and the stages
-callers build are exported from the package's top level. Here are the names callers
-receive, annotate or implement: the `Statement` a statement ends as, the `PreparedStatement` that
-`Engine.prepare` returns, the `ExecutionResult` it returns, holding a `SearchResult` per
-search, with its `Passage`s, their trail entries, its `Stretch`es and its
-`StageTiming`s, and the `Validity` port with `AlwaysValid`. For a fan-out, the
-`DecomposedStatement` `fan_out` returns, and the `PreparedDecomposedStatement` it is
-prepared into, whose `ExecutionResult` holds a `SearchResult` per decomposed query, each
-labelled `Decomposed` in the trail. For statements tried in order, the
-`CoalescedStatement` `coalesce` returns, and the `PreparedCoalescedStatement` it is
-prepared into, whose `ExecutionResult` holds a `SearchResult` per statement that ran.
-
-No `execute` function is exported: the prepared statements' `execute` methods are the
-ways to run a statement, so none runs without being prepared.
+The functions that build statements, such as `search`, are exported from the package's
+top level, and so is `Engine`.
 """
 
 from salemdex_retrieval.engine.engine import (

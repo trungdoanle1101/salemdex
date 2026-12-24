@@ -1,9 +1,4 @@
-"""A reranker running a sentence-transformers cross-encoder, behind the `huggingface` extra.
-
-The model is used as Hugging Face publishes it, its own score function included: for a
-cross-encoder with one output, sentence-transformers applies a sigmoid, so scores run
-from 0 to 1.
-"""
+"""A reranker that runs a Hugging Face model. It needs the `huggingface` extra."""
 
 import os
 from collections.abc import Sequence
@@ -17,30 +12,17 @@ from salemdex_retrieval.errors import ModelLoadError
 
 
 class HuggingFaceReranker:
-    """A `Reranker` running a sentence-transformers cross-encoder in this process.
+    """A reranker that runs a sentence-transformers cross-encoder in this process.
 
-    The model reads the query and each text together, up to `max_length` tokens
-    for the pair, or the model's own limit when it isn't given; the rest is cut,
-    without an error.
+    The model reads the query and a text together. If the two are longer than
+    `max_length`, the rest is cut without an error.
 
     Attributes:
-        device: Where the model runs, for logging: the CPU when `"auto"` fell back to
-            it.
+        device: Where the model runs, once `"auto"` is resolved.
 
     Example:
         reranker = HuggingFaceReranker(
             "BAAI/bge-reranker-v2-m3", device="auto", batch_size=16, max_length=1024
-        )
-        engine = Engine(
-            validity=validity,
-            indexes={"chunks": chunks},
-            rerankers={"cross_encoder": reranker},
-        )
-        prepared = engine.prepare(
-            search("chunks")
-            .retrieve(scan("dense", depth=50))
-            .rerank("cross_encoder")
-            .take()
         )
     """
 
@@ -53,34 +35,29 @@ class HuggingFaceReranker:
         batch_size: int,
         max_length: int | None = None,
     ) -> None:
-        """Load the cross-encoder, from a local folder or from the hub.
+        """Load the model.
 
         Args:
-            model: A local folder or a hub id, as sentence-transformers takes it. A
-                hub model comes from the Hugging Face cache, or is downloaded into it
-                unless `HF_HUB_OFFLINE` is set.
-            revision: The commit, branch or tag of a hub model to load. Left `None`,
-                the hub's default branch loads. Only for a hub id: a local folder has
-                no revisions.
-            device: Where the model runs. `"auto"` picks CUDA, then MPS, then the CPU,
-                and the CPU when the model doesn't fit in the GPU's memory, logging a
-                warning. A GPU asked for by name is never swapped for the CPU.
-            batch_size: How many query-text pairs the model scores at once.
-            max_length: The most tokens the model reads of each pair, the query and
-                the text together; at most the model's own limit. Each pair costs time
-                and memory in proportion to its length, so set it when the model's
-                limit is far longer than the texts. Left `None`, the model's own
-                limit applies.
+            model: A hub id or a local folder. A hub model is loaded from the Hugging
+                Face cache, and downloaded if it isn't there, unless `HF_HUB_OFFLINE` is
+                set.
+            revision: The commit, branch or tag of a hub model. If None, the default
+                branch is used. A local folder can't have one.
+            device: Where the model runs. `"auto"` uses a GPU if there is one with
+                enough memory, and the CPU otherwise. It logs a warning if the GPU's
+                memory is too small.
+            batch_size: How many pairs of query and text the model handles at once.
+            max_length: The most tokens to read of a query and a text together. A lower
+                limit is faster and uses less memory. If None, the model's own limit is
+                used.
 
         Raises:
-            ValueError: `batch_size`, or `max_length` when given, isn't a positive
-                `int`, or `device` names a GPU PyTorch can't find, all checked before
-                the model loads; or `max_length` is above the model's own limit.
-            ModelLoadError: `revision` is given with a local folder; no local folder
-                or hub model has that name, or the hub has no such revision of it; what
-                is there isn't a model; `device` names a GPU without enough memory for
-                it; or the model gives more than one output per pair (a classifier, not
-                a reranker).
+            ValueError: `batch_size` or `max_length` isn't a positive `int`,
+                `max_length` is above the model's own limit, or `device` names a GPU
+                that doesn't exist.
+            ModelLoadError: The model or its revision can't be found or loaded,
+                `revision` is given with a local folder, the GPU named in `device` lacks
+                the memory, or the model gives more than one score per pair.
         """
         if max_length is not None:
             check_positive_int(max_length, name="max_length")
@@ -101,14 +78,14 @@ class HuggingFaceReranker:
         self._batch_size = batch_size
 
     def score(self, query: str, texts: Sequence[str]) -> list[float]:
-        """Return one score per text in `texts`, in the same order.
+        """Return one score for each text, in the same order.
 
         Args:
-            query: The query, as asked.
-            texts: The passages to judge against it.
+            query: The query.
+            texts: The texts to score.
 
         Returns:
-            One score per text; higher means a better answer.
+            One score per text. Higher is better.
         """
         if not texts:
             return []
@@ -127,13 +104,10 @@ def _limit_length(
 ) -> None:
     """Make `cross_encoder` read at most `max_length` tokens of each pair.
 
-    Set after loading, not passed to `load_model`, so it can be checked against the
-    model's own limit, which is `None` for a model that declares none; the embedder,
-    loaded by the same function, keeps its own length.
-
     Raises:
         ValueError: `max_length` is above the model's own limit.
     """
+    # Set after loading, once the model's own limit is known; None if it declares none.
     # Above the limit, a long pair would reach positions the model has no embedding
     # for and fail at search time; refused here, at startup, instead
     model_limit = cross_encoder.max_seq_length

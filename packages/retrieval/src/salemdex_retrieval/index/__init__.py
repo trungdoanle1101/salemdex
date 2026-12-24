@@ -1,7 +1,6 @@
-"""Indexes: where chunks are stored and found.
+"""Indexes, which store chunks and find them.
 
-Backends needing an optional extra (Qdrant) aren't imported here; import them from
-their own module.
+Import a backend that needs an optional extra, such as Qdrant, from its own module.
 """
 
 from salemdex_retrieval.index.in_memory import InMemoryIndex

@@ -1,8 +1,4 @@
-"""What every declaration in a schema class body shares: a name taken from that body.
-
-`Field` (in `schema.py`) and `Vector` (in `vectors.py`) build on `Declaration`, so
-`Schema` can collect both and apply one set of naming rules across them.
-"""
+"""The base class of everything a schema declares."""
 
 from typing import Any, ClassVar
 
@@ -10,24 +6,23 @@ from salemdex_retrieval.errors import SchemaError
 
 
 class Declaration:
-    """Something a schema declares in its class body, named after its attribute.
+    """Something declared in a schema's class body, named after its attribute.
 
-    A declaration belongs to one schema: declaring the same object under a second name
-    is refused. Subclasses set `_kind` ("field", "vector") to the word their messages
-    use.
+    One object can be declared only once. Subclasses set `_kind` to the word that error
+    messages use for them, such as "field".
     """
 
     _kind: ClassVar[str]
 
     def __init__(self) -> None:
-        """Start without a name; the schema class body gives it one."""
+        """Start without a name. Declaring it in a class body gives it one."""
         self._name: str | None = None
 
     def __set_name__(self, owner: type[Any], name: str) -> None:
-        """Take the attribute's name as the declaration's name.
+        """Take the name of the attribute it's declared as.
 
         Raises:
-            SchemaError: The declaration already has a name, in this class or another.
+            SchemaError: It already has a name.
         """
         if self._name is not None:
             raise SchemaError(
@@ -39,10 +34,10 @@ class Declaration:
 
     @property
     def name(self) -> str:
-        """The name the declaration was declared under.
+        """The name it was declared under.
 
         Raises:
-            SchemaError: The declaration wasn't made in a class body.
+            SchemaError: It wasn't declared in a class body.
         """
         if self._name is None:
             type_name = type(self).__name__

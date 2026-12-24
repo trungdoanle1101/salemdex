@@ -1,23 +1,20 @@
-"""How a chunk is stored as a Qdrant point's payload, and read back.
+"""How a chunk is stored in a Qdrant point, and read back.
 
-The layout (the chunk id is the point id, not part of the payload):
+The chunk's id is the point's id. The rest is its payload:
 
     {
         "text": "…",
         "embedded_text": "…",
         "field_values": {"document_id": "3f2a…", "version": 2, "groups": ["…"]},
-        "written_fields": ["document_id:uuid:one", "groups:uuid:many", "version:int:one"],
+        "written_fields": ["document_id:uuid:one", "groups:uuid:many",
+        "version:int:one"],
     }
 
-Field values sit under their own key so that a field named `text` can't overwrite the
-chunk's text. A `UUID` is stored as its string, a `datetime` as ISO 8601 with its
-offset, a `Many` as a list.
+A `UUID` is stored as a string, a `datetime` in ISO 8601 with its offset, and the values
+of a `Many` field as a list. `written_fields` lists the fields the chunk was stored
+with, each as `name:type:one|many`.
 
-`written_fields` records, sorted, each field the point was written with, as
-`name:type:one|many`. Qdrant can't tell a missing list from an empty one, so this is
-how `QdrantIndex.open` counts the points that lack a field without reading them.
-
-Changing any of this breaks existing indexes: re-index them.
+If you change this layout, every existing collection must be indexed again.
 """
 
 import uuid
@@ -33,7 +30,10 @@ from salemdex_retrieval.schema import Field, FieldValue, Many, One, Schema
 
 TEXT = "text"
 EMBEDDED_TEXT = "embedded_text"
+# Under their own key, so a field named `text` can't overwrite the chunk's text
 FIELD_VALUES = "field_values"
+# Qdrant can't tell a missing list from an empty one; this lets it count the points
+# that lack a field
 WRITTEN_FIELDS = "written_fields"
 
 # What one stored value becomes: a UUID or a datetime is stored as a string.
@@ -71,14 +71,13 @@ _STORED_TYPE_NAMES: Mapping[type, str] = {
 
 
 def encode_payload(chunk: Chunk) -> dict[str, Any]:
-    """Return the payload storing `chunk`, made only of JSON values.
+    """Return the payload that stores a chunk.
 
     Args:
-        chunk: A chunk already checked against the index's schema.
+        chunk: The chunk, already checked against the schema.
 
     Returns:
-        The text, the embedded text, the field values keyed by field name, and the
-        sorted `written_fields` entries of the chunk's fields.
+        The payload, made of JSON values only.
     """
 
     return {
@@ -98,24 +97,19 @@ def decode_payload(
     payload: Mapping[str, Any],
     schema: type[Schema],
 ) -> Chunk:
-    """Return the chunk a stored point holds, checked as strictly as a new write.
-
-    Every value goes back through its field's `value()`, so the write-time checks run
-    again, and the chunk must have exactly the schema's fields. A point that fails
-    is corrupt or from another schema; it's never half-read or filled with defaults.
+    """Return the chunk stored in a point, checked against the schema.
 
     Args:
-        point_id: The point's id: the chunk id, as Qdrant returns it.
-        payload: The point's payload, as `encode_payload` wrote it.
-        schema: The schema of the index the point was read from.
+        point_id: The point's id.
+        payload: The point's payload.
+        schema: The schema of the index.
 
     Returns:
-        The chunk, equal to the one that was written.
+        The chunk, equal to the one that was stored.
 
     Raises:
-        SchemaMismatchError: A key is missing or unknown, a value has the wrong
-            type or form, or `written_fields` doesn't record exactly the schema's
-            fields. The message names the point id and the key.
+        SchemaMismatchError: The payload lacks a key, has a value of the wrong type, or
+            doesn't have exactly the schema's fields. The message names the point.
     """
     id_as_uuid = _decode_point_id(point_id)
 
@@ -147,25 +141,22 @@ def decode_payload(
 
 
 def field_key(field: Field[Any]) -> str:
-    """Return the payload key holding `field`'s values, as filters and indexes name it.
+    """Return where a field is in the payload, for filters and payload indexes.
 
     Args:
-        field: A field of the index's schema.
+        field: The field.
 
     Returns:
-        The dotted key under `field_values`, e.g. `field_values.document_id`.
+        The key, e.g. `field_values.document_id`.
     """
     return f"{FIELD_VALUES}.{field.name}"
 
 
 def written_field(field: Field[Any]) -> str:
-    """Return the entry recording in `written_fields` that a point holds `field`.
-
-    The entry names the field, its stored type and whether it's a `One` or a `Many`,
-    so a point written before any of those changed no longer matches.
+    """Return a field's entry in `written_fields`.
 
     Args:
-        field: A field of the index's schema.
+        field: The field.
 
     Returns:
         The entry, e.g. `groups:uuid:many`.
@@ -189,28 +180,25 @@ def written_field(field: Field[Any]) -> str:
 
 
 def written_fields_of(schema: type[Schema]) -> set[str]:
-    """Return the `written_fields` entries every point of `schema` must record.
+    """Return the `written_fields` entries of a schema.
 
     Args:
-        schema: The schema of the index.
+        schema: The schema.
 
     Returns:
-        One entry per field of `schema`, as `written_field` spells it.
+        One entry per field.
     """
     return {written_field(f) for f in schema.fields().values()}
 
 
 def payload_schema_type(field: Field[Any]) -> models.PayloadSchemaType:
-    """Return the type of payload index that fits how `field`'s values are stored.
-
-    A `Many` gets the same type as a `One` of its value type: Qdrant indexes each value
-    of a list.
+    """Return the type of payload index a field needs.
 
     Args:
-        field: A field of the index's schema.
+        field: The field.
 
     Returns:
-        The payload index type, e.g. `uuid` for a `UUID` field.
+        The type, e.g. `uuid` for a `UUID` field.
     """
     return _INDEX_TYPES[field.value_type]
 
@@ -218,11 +206,11 @@ def payload_schema_type(field: Field[Any]) -> models.PayloadSchemaType:
 def _check_written_fields(
     written_fields: list[object], *, schema: type[Schema], point_id: uuid.UUID
 ) -> None:
-    """Check a point's `written_fields` record exactly the fields of `schema`.
+    """Check that a point was stored with exactly the schema's fields.
 
     Raises:
-        SchemaMismatchError: An entry isn't a string, or an entry is missing or
-            extra; the message names the point id and every such entry.
+        SchemaMismatchError: An entry is missing, extra or not a string. The message
+            names the point.
     """
     actual: set[str] = set()
     for entry in written_fields:
@@ -247,7 +235,7 @@ def _check_written_fields(
 def _encode_field_value(
     field: Field[Any], value: Any
 ) -> _JsonScalar | list[_JsonScalar]:
-    """Return a field's value as JSON: one value for a `One`, a list for a `Many`.
+    """Return a field's value as JSON.
 
     Raises:
         TypeError: `field` is neither a `One` nor a `Many`.
@@ -264,10 +252,10 @@ def _encode_field_value(
 
 
 def _encode_value(value: object) -> _JsonScalar:
-    """Return one value as JSON: a `UUID` as its string, a `datetime` as ISO 8601.
+    """Return one value as JSON.
 
     Raises:
-        TypeError: `value` isn't of a type a field can hold.
+        TypeError: The value's type isn't supported.
     """
     match value:
         case uuid.UUID():
@@ -284,11 +272,11 @@ def _encode_value(value: object) -> _JsonScalar:
 def _decode_field_values(
     payload: Mapping[str, Any], *, schema: type[Schema], point_id: uuid.UUID
 ) -> list[FieldValue]:
-    """Return the field values stored under `field_values`, each checked by its field.
+    """Return the field values stored in a payload, each checked by its field.
 
     Raises:
-        SchemaMismatchError: A key isn't one of the schema's fields, or a value can't
-            be decoded; the message names the point id and the key.
+        SchemaMismatchError: A key isn't a field of the schema, or a value is wrong. The
+            message names the point and the key.
     """
     field_values_dict: Mapping[str, object] = payload[FIELD_VALUES]
     schema_fields = schema.fields()
@@ -310,11 +298,11 @@ def _decode_field_values(
 
 
 def _decode_field_value(field: Field[Any], raw: object) -> FieldValue:
-    """Return `field`'s value built from its stored JSON, through `field.value()`.
+    """Return a field's value from its JSON, checked by the field.
 
     Raises:
-        TypeError: A `Many` isn't stored as a list, a value has the wrong type, or
-            `field` is neither a `One` nor a `Many`.
+        TypeError: A value has the wrong type, or `field` is neither a `One` nor a
+            `Many`.
         ValueError: A value has the right type but the wrong form.
     """
     match field:
@@ -335,9 +323,7 @@ def _decode_field_value(field: Field[Any], raw: object) -> FieldValue:
 
 
 def _decode_value(raw: object, *, value_type: type) -> object:
-    """Return one stored JSON value as `value_type`: the reverse of `_encode_value`.
-
-    Other types come back as stored; the field's `value()` checks them.
+    """Return one value from its JSON.
 
     Raises:
         TypeError: A `UUID` or `datetime` isn't stored as a string.
@@ -353,10 +339,10 @@ def _decode_value(raw: object, *, value_type: type) -> object:
 
 
 def _decode_point_id(point_id: models.ExtendedPointId) -> uuid.UUID:
-    """Return the chunk id a point id holds
+    """Return the chunk's id from the point's.
 
     Raises:
-        SchemaMismatchError: The id is an integer or a malformed UUID string
+        SchemaMismatchError: The point's id isn't a UUID.
     """
     match point_id:
         case uuid.UUID():

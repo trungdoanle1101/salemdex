@@ -1,9 +1,4 @@
-"""The typed fields a chunk holds, the checked values written for them, and `Schema`.
-
-A schema subclasses `Schema` and declares `One` and `Many` fields, and the vectors of
-`vectors.py`. Each field checks values where they enter: for writes (`value`) and for
-filters (`eq`, `any_of`).
-"""
+"""Schemas: the fields and vectors that every chunk of an index has."""
 
 from __future__ import annotations
 
@@ -28,33 +23,29 @@ _INT64_MAX = 2**63 - 1
 
 
 class Field[T](Declaration):
-    """A typed, named field of a schema.
+    """A typed field of a schema, named after the attribute it's declared as.
 
-    `One` and `Many` add what differs by kind: how a chunk's value is given, and which
-    filters apply. A field takes its name from the schema class body it's declared in.
-
-    Every value given to a field, for a write or a filter, is checked: its type must be
-    exactly `value_type` (an `int` is widened for a `float` field), a `datetime` must
-    have a timezone, a `float` must be finite and an `int` must fit in 64 bits.
+    Values must be exactly of the field's type, except that a `float` field accepts an
+    `int`. A `datetime` needs a timezone, a `float` must be finite, and an `int` must
+    fit in 64 bits.
 
     Attributes:
-        value_type: The type every value must have exactly.
-        indexed: Whether backends build an index on the field for filtering.
+        value_type: The type of the field's values.
+        indexed: Whether the index is built to filter by this field quickly.
     """
 
     _kind: ClassVar[str] = "field"
 
     def __init__(self, value_type: type[T], *, indexed: bool = False) -> None:
-        """Declare a field whose values are of `value_type`.
+        """Declare a field.
 
         Args:
-            value_type: One of `str`, `int`, `float`, `bool`, `UUID`, `datetime`.
-                Subclasses, such as `bool` for `int` or a `StrEnum` for `str`, are
-                refused.
-            indexed: Whether backends build an index on the field for filtering.
+            value_type: `str`, `int`, `float`, `bool`, `UUID` or `datetime`. Subclasses,
+                such as a `StrEnum`, aren't accepted.
+            indexed: Whether to build the index to filter by this field quickly.
 
         Raises:
-            TypeError: `value_type` isn't one of the supported types.
+            TypeError: `value_type` isn't one of these types.
         """
         super().__init__()
         if value_type not in _VALUE_TYPES:
@@ -73,19 +64,17 @@ class Field[T](Declaration):
         return f"{type_name}({arguments})"
 
     def _check(self, value: object, *, position: int | None = None) -> T:
-        """Return `value` checked against this field, an `int` widened for a `float`.
+        """Return `value` checked against this field, as a `float` if the field is one.
 
         Args:
             value: The value to check.
-            position: The value's position within the given values, named in errors.
-
-        Returns:
-            The value, as a `float` when an `int` was given for a `float` field.
+            position: Its place among several values, for error messages.
 
         Raises:
-            TypeError: The value isn't exactly of the field's type, or is a
-                `datetime` without a timezone.
-            ValueError: A `float` isn't finite, or an `int` is outside 64 bits.
+            TypeError: The value isn't exactly of the field's type, or is a `datetime`
+                without a timezone.
+            ValueError: The value is an infinite or NaN `float`, or an `int` over 64
+                bits.
         """
         if type(value) is int and self.value_type is float:
             try:
@@ -115,11 +104,11 @@ class Field[T](Declaration):
         return value
 
     def _label(self, position: int | None) -> str:
-        """Return the field's name for messages, with `[position]` within the given values."""
+        """Return the field's name for error messages, with any position."""
         return self.name + (f"[{position}]" if position is not None else "")
 
     def _check_iterable(self, values: Iterable[T], *, owner: str) -> None:
-        """Refuse an iterable that would be taken apart into characters, ints or keys.
+        """Check that `values` is a collection of values, not one text or a mapping.
 
         Raises:
             TypeError: `values` is a `str`, `bytes` or mapping.
@@ -132,52 +121,55 @@ class Field[T](Declaration):
 
 
 class One[T](Field[T]):
-    """A field holding exactly one value per chunk."""
+    """A field with exactly one value per chunk."""
 
     def value(self, value: T) -> OneValue[T]:
-        """Return a chunk's value for this field.
+        """Return a value for this field, to build a `Chunk` with.
 
         Args:
             value: The chunk's value.
 
         Returns:
-            The checked value paired with this field, for `Chunk(field_values=...)`.
+            The checked value, for `Chunk(field_values=…)`.
 
         Raises:
-            TypeError: The value is of the wrong type (see `Field`).
-            ValueError: The value can't be stored (see `Field`).
+            TypeError: The value isn't exactly of the field's type, or is a `datetime`
+                without a timezone.
+            ValueError: The value is an infinite or NaN `float`, or an `int` over 64
+                bits.
         """
         return OneValue(field=self, value=self._check(value))
 
     def eq(self, value: T) -> Equals[T]:
-        """Return a filter matching chunks whose value for this field equals `value`.
+        """Return a filter for the chunks whose value equals `value`.
 
         Args:
             value: The value to match.
 
         Returns:
-            An `Equals` filter.
+            The filter.
 
         Raises:
-            TypeError: The value is of the wrong type (see `Field`).
-            ValueError: The value can't be stored (see `Field`).
+            TypeError: The value isn't exactly of the field's type, or is a `datetime`
+                without a timezone.
+            ValueError: The value is an infinite or NaN `float`, or an `int` over 64
+                bits.
         """
         return Equals(field=self, value=self._check(value))
 
     def in_(self, values: Iterable[T]) -> In[T]:
-        """Return a filter matching chunks whose value for this field is in `values`.
+        """Return a filter for the chunks whose value is one of `values`.
 
         Args:
-            values: The values to match, in any iterable but a `str`, `bytes` or
-                mapping. Order and repeats don't matter; no values matches no chunk.
+            values: The values to match. If there are none, no chunk matches.
 
         Returns:
-            An `In` filter.
+            The filter.
 
         Raises:
-            TypeError: `values` is a `str`, `bytes` or mapping, or a value is of the
-                wrong type (see `Field`).
-            ValueError: A value can't be stored (see `Field`).
+            TypeError: `values` is a `str`, `bytes` or mapping, or holds a value that
+                isn't exactly of the field's type, or a `datetime` without a timezone.
+            ValueError: A value is an infinite or NaN `float`, or an `int` over 64 bits.
         """
         self._check_iterable(values, owner="in_(...)")
         return In(
@@ -189,26 +181,22 @@ class One[T](Field[T]):
 
 
 class Many[T](Field[T]):
-    """A field holding any number of values per chunk, possibly none."""
+    """A field with any number of values per chunk, or none."""
 
     def value(self, values: Iterable[T]) -> ManyValues[T]:
-        """Return a chunk's values for this field.
-
-        Order and repeats are kept. No values is allowed, and is how a chunk says it
-        has none.
+        """Return the values for this field, to build a `Chunk` with.
 
         Args:
-            values: The chunk's values, in any iterable but a `str`, `bytes` or
-                mapping.
+            values: The chunk's values; empty if it has none. Their order and repeats
+                are kept.
 
         Returns:
-            The checked values, as a tuple paired with this field, for
-            `Chunk(field_values=...)`.
+            The checked values, for `Chunk(field_values=…)`.
 
         Raises:
-            TypeError: `values` is a `str`, `bytes` or mapping, or a value is of the
-                wrong type (see `Field`).
-            ValueError: A value can't be stored (see `Field`).
+            TypeError: `values` is a `str`, `bytes` or mapping, or holds a value that
+                isn't exactly of the field's type, or a `datetime` without a timezone.
+            ValueError: A value is an infinite or NaN `float`, or an `int` over 64 bits.
         """
         self._check_iterable(values, owner="value(...)")
 
@@ -220,19 +208,18 @@ class Many[T](Field[T]):
         )
 
     def any_of(self, values: Iterable[T]) -> AnyOf[T]:
-        """Return a filter matching chunks with at least one value in `values`.
+        """Return a filter for the chunks that have at least one of `values`.
 
         Args:
-            values: The values to match, in any iterable but a `str`, `bytes` or
-                mapping. Order and repeats don't matter; no values matches no chunk.
+            values: The values to match. If there are none, no chunk matches.
 
         Returns:
-            An `AnyOf` filter.
+            The filter.
 
         Raises:
-            TypeError: `values` is a `str`, `bytes` or mapping, or a value is of the
-                wrong type (see `Field`).
-            ValueError: A value can't be stored (see `Field`).
+            TypeError: `values` is a `str`, `bytes` or mapping, or holds a value that
+                isn't exactly of the field's type, or a `datetime` without a timezone.
+            ValueError: A value is an infinite or NaN `float`, or an `int` over 64 bits.
         """
         self._check_iterable(values, owner="any_of(...)")
 
@@ -246,11 +233,13 @@ class Many[T](Field[T]):
 
 @dataclass(frozen=True, kw_only=True)
 class OneValue[T]:
-    """A chunk's value for a `One` field, built by `One.value`.
+    """A chunk's value for a `One` field.
+
+    Build one with `One.value`.
 
     Attributes:
-        field: The field the value is for.
-        value: The value, checked against the field.
+        field: The field.
+        value: The value, already checked.
     """
 
     field: One[T]
@@ -259,11 +248,13 @@ class OneValue[T]:
 
 @dataclass(frozen=True, kw_only=True)
 class ManyValues[T]:
-    """A chunk's values for a `Many` field, built by `Many.value`.
+    """A chunk's values for a `Many` field.
+
+    Build one with `Many.value`.
 
     Attributes:
-        field: The field the values are for.
-        values: The values, each checked against the field, in order; possibly none.
+        field: The field.
+        values: The values, already checked, in order; possibly none.
     """
 
     field: Many[T]
@@ -276,12 +267,10 @@ type FieldValue = OneValue[Any] | ManyValues[Any]
 
 
 class Schema:
-    """Base class for a schema: the fields and vectors of every chunk in an index.
+    """The base class for schemas: the fields and vectors of an index's chunks.
 
-    Declare `One` and `Many` fields and vectors such as `Dense` in the class body.
-    Fields and vectors share one set of names. They come only from the class body and
-    from `Schema` bases. A declaration in a plain mixin isn't part of the schema, so
-    shared ones belong in a `Schema` preset.
+    Declare them in the class body. To share some between schemas, declare them in a
+    `Schema` and inherit from it; those of any other base class are ignored.
 
     Example:
         class KbChunks(Schema):
@@ -296,13 +285,12 @@ class Schema:
     _vectors: Mapping[str, Vector] = MappingProxyType({})
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Collect the subclass's fields and vectors, inherited ones first.
+        """Collect the fields and vectors of a new schema, inherited ones first.
 
         Raises:
-            SchemaError: Two bases give different declarations one name (whether
-                fields, vectors or one of each), the class body hides an inherited
-                declaration, a declaration takes a name `Schema` uses, or one is
-                neither a field nor a vector.
+            SchemaError: Two base schemas use one name for different things, the class
+                body redefines an inherited name or uses a reserved one, or something
+                declared is neither a field nor a vector.
         """
         super().__init_subclass__(**kwargs)
         declarations: dict[str, Declaration] = {}
@@ -347,36 +335,33 @@ class Schema:
 
     @classmethod
     def fields(cls) -> Mapping[str, Field[Any]]:
-        """Return the schema's fields by name.
+        """Return the schema's fields by name, inherited ones first.
 
         Returns:
-            A read-only mapping, inherited fields first, each in declaration order.
+            A read-only mapping of names to fields.
         """
         return cls._fields
 
     @classmethod
     def vectors(cls) -> Mapping[str, Vector]:
-        """Return the schema's vectors by name.
+        """Return the schema's vectors by name, inherited ones first.
 
         Returns:
-            A read-only mapping, inherited vectors first, each in declaration order.
+            A read-only mapping of names to vectors.
         """
         return cls._vectors
 
     @classmethod
     def check_declares(cls, declaration: Declaration) -> None:
-        """Check that `declaration`, a field or a vector, is one of this schema's.
+        """Check that a field or a vector belongs to this schema.
 
-        Declarations are compared as objects, not by name: another schema's field with
-        the same name is a different field, and filtering or searching by it here would
-        match nothing.
+        One with the same name from another schema doesn't.
 
         Args:
-            declaration: The field or vector about to be used with this schema.
+            declaration: The field or vector.
 
         Raises:
-            SchemaMismatchError: `declaration` isn't in this schema, or is another
-                schema's with the same name.
+            SchemaMismatchError: It doesn't belong to this schema.
         """
         name = declaration.name
         if cls._declarations.get(name) is declaration:
@@ -394,22 +379,18 @@ def describe_mismatch(
     schema: type[Schema],
     kind: Literal["field", "vector"],
 ) -> list[str]:
-    """Return how `given` differs from `schema`'s declarations of `kind`.
+    """Return how some fields or vectors differ from those of a schema.
 
-    Declarations are compared as objects, so a same-named one of another schema
-    counts as extra, and is marked so. Words only: the caller decides whether to
-    raise, and adds what the declarations came from (a chunk's id, an embedder).
+    One with the same name from another schema counts as different.
 
     Args:
-        given: The declarations something holds, e.g. a chunk's fields or the
-            vectors given embedders.
+        given: The fields or vectors to compare.
         schema: The schema they should match.
-        kind: Which of the schema's declarations to compare with, also the word
-            each problem starts with.
+        kind: Whether to compare fields or vectors.
 
     Returns:
-        The extra ones, then the missing ones, as "vectors missing: dense"; empty
-        when `given` matches.
+        Messages such as "vectors missing: dense": first what the schema doesn't have,
+        then what's missing. Empty if they match.
     """
     declared = schema.fields() if kind == "field" else schema.vectors()
     extra = [d for d in given if declared.get(d.name) is not d]
@@ -433,7 +414,7 @@ def _describe_extra(
     declared: Mapping[str, Declaration],
     kind: Literal["field", "vector"],
 ) -> str:
-    """Return the extra declarations' names, marking any named like a declared one."""
+    """Return the names of `extra`, noting those that are also in `declared`."""
     return ", ".join(
         f"{d.name} (another schema's {kind})" if d.name in declared else d.name
         for d in extra

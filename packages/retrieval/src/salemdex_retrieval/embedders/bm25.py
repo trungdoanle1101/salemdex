@@ -1,17 +1,4 @@
-"""BM25 as a sparse embedder: term weights counted from the text, with no model.
-
-BM25 scores a passage by the query's terms it holds, each by how often it appears,
-damped by repetition and by the passage's length, and by how rare the term is across
-the index. The embedder gives the first part; the index gives the rarity, as IDF, so
-give it a `Sparse(modifier="idf")` vector:
-
-    bm25 = BM25Embedder(average_length=measure_average_length(chunk_texts))
-    QdrantIndex.open(…, embedders={KbChunks.dense: bge, KbChunks.sparse: bm25})
-
-It needs no model, network or extra, and gives the same weights for the same text in
-every process, so tests can use it as it is. Changing its settings or tokenizer changes
-the weights stored in the index: re-index, as for a new model.
-"""
+"""BM25 as a sparse embedder, which needs no model."""
 
 import hashlib
 from collections import Counter
@@ -24,29 +11,20 @@ from salemdex_retrieval.embedders.words import split_words
 
 @dataclass(frozen=True, kw_only=True)
 class BM25Embedder:
-    """A sparse embedder weighing terms as BM25 does, for a vector with IDF.
+    """A sparse embedder that weighs terms as BM25 does.
 
-    A passage weighs each distinct term `t` by BM25's term-frequency part,
-    `tf × (k1 + 1) / (tf + k1 × (1 − b + b × length / average_length))`, where `tf` is
-    how often `t` appears and `length` how many terms the passage has. A query weighs
-    each distinct term 1, however often it appears. The index multiplies in each term's
-    IDF, so the two together score as BM25.
+    A term weighs more the more often a passage has it, and less in a long passage. How
+    rare the term is isn't counted here, so use it with a `Sparse(modifier="idf")`
+    vector.
 
-    A term's id is a 32-bit blake2b hash of it: the same everywhere, with no vocabulary
-    to keep. Two terms sharing an id are rare (about one pair in 100,000 terms) and
-    only merge two terms, usually rare ones.
-
-    Frozen: the settings shape the stored weights, so they can't change under an index.
+    Changing any setting changes the weights, so the chunks must be indexed again.
 
     Attributes:
-        average_length: The mean number of terms in a passage of the corpus, as
-            `tokenize` splits them; `measure_average_length` gives it. A wrong one
-            shifts every passage's length normalization alike, so it matters little.
-        k1: How slowly a repeated term stops adding weight; 0 counts a term once
-            however often it appears.
+        average_length: The average number of terms in a passage. Get it from
+            `measure_average_length`; a rough value is good enough.
+        k1: How much repeating a term adds. At 0, repeats add nothing.
         b: How much a passage's length counts, from 0 (not at all) to 1 (fully).
-        tokenize: How a text splits into terms; `split_words` by default. Not in the
-            repr: a function's repr changes from run to run.
+        tokenize: The function that splits a text into terms.
 
     Example:
         bm25 = BM25Embedder(average_length=402.5)
@@ -59,12 +37,12 @@ class BM25Embedder:
     tokenize: Callable[[str], Sequence[str]] = field(default=split_words, repr=False)
 
     def __post_init__(self) -> None:
-        """Check each setting; nothing is converted, so nothing is stored.
+        """Check the settings.
 
         Raises:
-            TypeError: A setting isn't a real number (a `str` or a `bool`, say).
-            ValueError: A setting isn't finite, `average_length` isn't above 0, `k1`
-                is below 0, or `b` is outside 0 to 1.
+            TypeError: A setting isn't a number.
+            ValueError: A setting isn't finite, `average_length` isn't above 0, `k1` is
+                below 0, or `b` isn't from 0 to 1.
         """
         if to_finite_float(self.average_length, name="average_length") <= 0:
             raise ValueError(
@@ -76,17 +54,18 @@ class BM25Embedder:
             raise ValueError(f"b must be from 0 to 1, got {self.b}")
 
     def embed_passages(self, texts: Sequence[str]) -> list[dict[int, float]]:
-        """Return each passage's weight per term id, by BM25's term-frequency part.
+        """Return the weights of each passage by id, in the same order.
 
         Args:
-            texts: The passages: each chunk's `embedded_text`.
+            texts: The passages.
 
         Returns:
-            One mapping per text, in order; empty for a text without terms.
+            One mapping per text, empty for a text without terms.
         """
         result: list[dict[int, float]] = []
         for text in texts:
             terms = self.tokenize(text)
+            # BM25's term-frequency part: tf * (k1 + 1) / (tf + norm)
             norm = self.k1 * (1 - self.b + self.b * len(terms) / self.average_length)
             term_frequencies = Counter(_term_id(term) for term in terms)
             weights = {
@@ -97,13 +76,13 @@ class BM25Embedder:
         return result
 
     def embed_queries(self, texts: Sequence[str]) -> list[dict[int, float]]:
-        """Return each query's terms, each weighing 1, by term id.
+        """Return the terms of each query by id, in the same order. Each term weighs 1.
 
         Args:
-            texts: The queries, as asked.
+            texts: The queries.
 
         Returns:
-            One mapping per text, in order; empty for a text without terms.
+            One mapping per text, empty for a text without terms.
         """
         result: list[dict[int, float]] = []
         for text in texts:
@@ -116,24 +95,21 @@ class BM25Embedder:
 def measure_average_length(
     texts: Sequence[str], *, tokenize: Callable[[str], Sequence[str]] = split_words
 ) -> float:
-    """Return the mean number of terms in `texts`, for `BM25Embedder.average_length`.
-
-    Measure it once over the corpus's chunks, with the tokenizer the embedder will use.
+    """Return the average number of terms in a set of texts.
 
     Args:
-        texts: The passages: each chunk's `embedded_text`.
-        tokenize: How a text splits into terms; the embedder's.
+        texts: The passages, as they will be embedded.
+        tokenize: The function that splits a text into terms. Use the embedder's own.
 
     Returns:
-        The mean, unrounded.
+        The average.
 
     Raises:
-        ValueError: `texts` is empty: no mean exists.
+        ValueError: `texts` is empty.
 
     Example:
-        average_length = measure_average_length(
-            [chunk.embedded_text for chunk in chunks]
-        )
+        average_length = measure_average_length([chunk.embedded_text for chunk in
+        chunks])
     """
     if not texts:
         raise ValueError("no text is provided for averaging")
@@ -141,8 +117,9 @@ def measure_average_length(
 
 
 def _term_id(term: str) -> int:
-    """Return `term`'s id: its 4-byte blake2b digest, read as an unsigned int."""
+    """Return the id of `term`, a hash that's the same in every process."""
     # hashlib, not hash(): the built-in is salted per process, and ids must match
-    # between the process that indexed and the one that searches
+    # between the process that indexed and the one that searches. Two terms rarely
+    # share an id (about one pair in 100,000 terms), and then only count as one
     digest = hashlib.blake2b(term.encode("utf-8"), digest_size=4).digest()
     return int.from_bytes(digest, "little")
