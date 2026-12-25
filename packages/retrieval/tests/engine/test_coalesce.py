@@ -206,7 +206,7 @@ def test_a_statement_that_finds_something_is_the_last_to_run() -> None:
 
     [search_result] = result.searches
     assert search_result.statement == BY_TITLE
-    assert [passage.chunk for passage in result.passages] == [A]
+    assert [passage.retrieved_chunks[0].chunk for passage in result.passages] == [A]
     assert [vector for vector, _, _ in index.searches] == [Chunks.vectors()["title"]]
 
 
@@ -219,7 +219,7 @@ def test_a_statement_that_finds_nothing_falls_back_to_the_next() -> None:
 
     assert [search.statement for search in result.searches] == [BY_TITLE, BY_DENSE]
     assert [len(search.passages) for search in result.searches] == [0, 1]
-    assert [passage.chunk for passage in result.passages] == [B]
+    assert [passage.retrieved_chunks[0].chunk for passage in result.passages] == [B]
 
 
 def test_the_statements_after_the_one_that_finds_something_dont_run() -> None:
@@ -253,7 +253,7 @@ def test_found_means_found_after_validity() -> None:
     result = engine.prepare(coalesce(BY_TITLE, BY_DENSE)).execute("q", where=PUBLIC)
 
     assert [search.statement for search in result.searches] == [BY_TITLE, BY_DENSE]
-    assert [passage.chunk for passage in result.passages] == [B]
+    assert [passage.retrieved_chunks[0].chunk for passage in result.passages] == [B]
 
 
 def test_every_statement_runs_for_the_same_query_stripped() -> None:
@@ -338,7 +338,7 @@ def test_a_fallbacks_rewriter_is_called_when_it_runs() -> None:
         )
 
     assert hyde.queries == ["q"]
-    assert [passage.chunk for passage in result.passages] == [B]
+    assert [passage.retrieved_chunks[0].chunk for passage in result.passages] == [B]
 
 
 def test_a_statement_whose_rewrite_failed_falls_back_to_the_next() -> None:
@@ -352,4 +352,4 @@ def test_a_statement_whose_rewrite_failed_falls_back_to_the_next() -> None:
     first, second = result.searches
     assert first.failed_rewrites == {"hyde": "error"}
     assert first.passages == ()
-    assert [passage.chunk for passage in second.passages] == [A]
+    assert [passage.retrieved_chunks[0].chunk for passage in second.passages] == [A]

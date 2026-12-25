@@ -16,7 +16,7 @@ from salemdex_retrieval.evaluation.evaluator import Evaluator
 from salemdex_retrieval.evaluation.judges.protocol import Judgment
 from salemdex_retrieval.evaluation.judges.quote import QuoteJudge
 from salemdex_retrieval.evaluation.questions import KeyPoint, Question, Quote
-from salemdex_retrieval.evaluation.runs import ReturnedPassage, Run
+from salemdex_retrieval.evaluation.runs import ReturnedChunk, Run
 from salemdex_retrieval.filters import Filter
 from salemdex_retrieval.index.in_memory import InMemoryIndex
 from salemdex_retrieval.schema import One, Schema
@@ -270,10 +270,8 @@ def test_a_run_asks_every_question_gradable_or_not_and_carries_the_fingerprint()
 
     run = evaluator.run_statement(prepare_body_search(index))
 
-    assert list(run.passages_by_question) == ["q-01", "q-02"]
-    assert all(
-        len(chunks) == len(NOTES) for chunks in run.passages_by_question.values()
-    )
+    assert list(run.chunks_by_question) == ["q-01", "q-02"]
+    assert all(len(chunks) == len(NOTES) for chunks in run.chunks_by_question.values())
     assert run.evaluator_fingerprint == evaluator.fingerprint
 
 
@@ -285,7 +283,7 @@ def test_a_run_finds_only_the_chunks_where_allows() -> None:
     run = evaluator.run_statement(prepare_body_search(index), where=IN_GUIDE)
 
     assert {
-        returned.chunk_id for returned in run.passages_by_question["q-01"]
+        returned.chunk_id for returned in run.chunks_by_question["q-01"]
     } == in_guide
 
 
@@ -295,7 +293,7 @@ def test_a_run_searches_every_chunk_unless_told_otherwise() -> None:
 
     run = evaluator.run_statement(prepare_body_search(index))
 
-    assert {returned.chunk_id for returned in run.passages_by_question["q-01"]} == set(
+    assert {returned.chunk_id for returned in run.chunks_by_question["q-01"]} == set(
         evaluator.corpus
     )
 
@@ -326,9 +324,9 @@ def run_of(
     windows = windows or {}
     return Run(
         statement=STATEMENT,
-        passages_by_question={
+        chunks_by_question={
             question_id: tuple(
-                ReturnedPassage(
+                ReturnedChunk(
                     chunk_id=chunk_id,
                     window_chunk_ids=tuple(windows.get(chunk_id, (chunk_id,))),
                     trail=(Found(scan="body", query=AsAsked(), rank=rank, score=0.5),),
@@ -394,7 +392,7 @@ def test_a_chunk_two_runs_share_is_judged_once() -> None:
     assert len(assessment.judgments) == 2
 
 
-def test_the_pool_holds_each_passages_ranked_chunk_then_its_window() -> None:
+def test_the_pool_holds_each_ranked_chunk_then_its_window() -> None:
     evaluator, [home, writing, answers] = evaluator_with_ids(question("q-01"))
     run = run_of(
         evaluator, {"q-01": [writing]}, windows={writing: [home, writing, answers]}
@@ -421,7 +419,7 @@ def test_a_chunk_two_windows_share_is_judged_once() -> None:
     assert len(assessment.judgments) == 2
 
 
-def test_the_windows_of_passages_below_the_depth_are_left_unjudged() -> None:
+def test_the_windows_of_chunks_below_the_depth_are_left_unjudged() -> None:
     evaluator, [home, writing, answers] = evaluator_with_ids(question("q-01"))
     run = run_of(
         evaluator, {"q-01": [home, writing]}, windows={writing: [writing, answers]}
@@ -611,7 +609,7 @@ def test_scoring_keeps_each_questions_top_chunks_to_the_judged_depth() -> None:
     card = evaluator.score(run, assessment=assessment)
 
     [row] = card.questions
-    assert [chunk.returned.chunk_id for chunk in row.passages] == [writing, home]
+    assert [chunk.returned.chunk_id for chunk in row.chunks] == [writing, home]
     assert row.first_evidence_rank(graded_unit="chunk") == 2
 
 
@@ -622,7 +620,7 @@ def test_a_question_with_fewer_chunks_than_the_judged_depth_keeps_them_all() -> 
 
     [row] = evaluator.score(run, assessment=assessment).questions
 
-    assert [chunk.returned.chunk_id for chunk in row.passages] == [home]
+    assert [chunk.returned.chunk_id for chunk in row.chunks] == [home]
 
 
 def test_a_runs_score_doesnt_depend_on_the_runs_that_shared_its_pool() -> None:

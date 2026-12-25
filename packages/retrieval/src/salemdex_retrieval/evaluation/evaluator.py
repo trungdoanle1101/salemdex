@@ -19,7 +19,7 @@ from salemdex_retrieval.evaluation.occurrences import (
 from salemdex_retrieval.evaluation.questions import Question
 from salemdex_retrieval.evaluation.runs import Run, run_statement
 from salemdex_retrieval.evaluation.scorecard import (
-    RankedPassage,
+    JudgedChunk,
     Scorecard,
     ScoredQuestion,
 )
@@ -114,14 +114,14 @@ class Evaluator:
     def judge_top_chunks(
         self, runs: Iterable[Run], *, depth: int, judge: Judge
     ) -> Assessment:
-        """Judge the top passages of several runs together.
+        """Judge the top chunks of several runs together.
 
-        Every chunk of a passage's window is judged. A chunk that several runs returned
+        The chunks in their windows are judged too. A chunk that several runs returned
         is judged once, so the runs are graded alike.
 
         Args:
             runs: The runs to judge, at least one.
-            depth: How many of each run's top passages to judge for each question.
+            depth: How many of each run's top chunks to judge for each question.
                 Scores can't look further than this.
             judge: The judge.
 
@@ -188,7 +188,7 @@ class Evaluator:
             The scorecard.
 
         Raises:
-            ValueError: The run was made by another evaluator, or a passage in the
+            ValueError: The run was made by another evaluator, or a chunk in the
                 judged depth wasn't judged in `assessment`.
         """
         self._check_runs([run])
@@ -224,7 +224,7 @@ class Evaluator:
             The comparison.
 
         Raises:
-            ValueError: A run was made by another evaluator, or a passage in the judged
+            ValueError: A run was made by another evaluator, or a chunk in the judged
                 depth wasn't judged in `assessment`.
 
         Example:
@@ -294,13 +294,13 @@ def _check_questions(questions: tuple[Question, ...], *, schema: type[Schema]) -
 def _pool_top_chunks(
     question_id: str, *, runs: Iterable[Run], depth: int
 ) -> list[uuid.UUID]:
-    """Return the ids of the chunks in every run's top passages, each once."""
+    """Return the ids of every run's top chunks and their windows, each once."""
     # A dict, not a set: it keeps the order first seen, the ranked chunk before its
     # window, so a judge reads what was ranked first and the same runs always give
     # the same pool. Setting a key already there changes nothing
     pool: dict[uuid.UUID, None] = {}
     for run in runs:
-        for returned in run.passages_by_question[question_id][:depth]:
+        for returned in run.chunks_by_question[question_id][:depth]:
             pool[returned.chunk_id] = None
             for chunk_id in returned.window_chunk_ids:
                 pool[chunk_id] = None
@@ -360,14 +360,14 @@ def _check_judged(
 def _score_question(
     question: Question, *, run: Run, assessment: Assessment
 ) -> ScoredQuestion:
-    """Return a question's top passages with their judgments.
+    """Return a question's top chunks with their judgments.
 
     Raises:
-        ValueError: A chunk of a passage wasn't judged.
+        ValueError: A chunk, or one in its window, wasn't judged.
     """
-    ranked_passages: list[RankedPassage] = []
-    passages = run.passages_by_question[question.id][: assessment.judged_depth]
-    for returned in passages:
+    judged_chunks: list[JudgedChunk] = []
+    top_chunks = run.chunks_by_question[question.id][: assessment.judged_depth]
+    for returned in top_chunks:
         window_judgments: list[Judgment] = []
         for chunk_id in returned.window_chunk_ids:
             judgment = assessment.judgment_of(question.id, chunk_id)
@@ -378,9 +378,7 @@ def _score_question(
                 )
             window_judgments.append(judgment)
 
-        ranked = RankedPassage(
-            returned=returned,
-            window_judgments=tuple(window_judgments),
+        judged_chunks.append(
+            JudgedChunk(returned=returned, window_judgments=tuple(window_judgments))
         )
-        ranked_passages.append(ranked)
-    return ScoredQuestion(question=question, passages=tuple(ranked_passages))
+    return ScoredQuestion(question=question, chunks=tuple(judged_chunks))

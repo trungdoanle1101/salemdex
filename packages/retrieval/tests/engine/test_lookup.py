@@ -139,7 +139,7 @@ def look_up(
 
 
 def ids(items: Sequence[Passage]) -> set[uuid.UUID]:
-    return {passage.chunk.id for passage in items}
+    return {passage.retrieved_chunks[0].chunk.id for passage in items}
 
 
 # Finding
@@ -161,11 +161,13 @@ def test_a_lookup_hit_is_found_by_the_lookup_in_the_order_of_chunk_ids() -> None
     passages = look_up("article 12 of book staff", index=stored_index())
 
     by_id = sorted([LEAVE, LEAVE_MORE], key=lambda chunk: chunk.id)
-    assert [passage.trail for passage in passages] == [
+    assert [passage.retrieved_chunks[0].trail for passage in passages] == [
         (Found(scan="lookup", query=AsAsked(), rank=rank, score=1.0),)
         for rank, _ in enumerate(by_id, start=1)
     ]
-    assert [passage.chunk.id for passage in passages] == [chunk.id for chunk in by_id]
+    assert [passage.retrieved_chunks[0].chunk.id for passage in passages] == [
+        chunk.id for chunk in by_id
+    ]
 
 
 def test_more_matches_than_the_depth_keep_the_first_by_chunk_id_every_run() -> None:
@@ -174,7 +176,10 @@ def test_more_matches_than_the_depth_keep_the_first_by_chunk_id_every_run() -> N
     first_two = sorted(chunk.id for chunk in articles)[:2]
 
     runs = [
-        [p.chunk.id for p in look_up("article 1 of book staff", index=index, depth=2)]
+        [
+            p.retrieved_chunks[0].chunk.id
+            for p in look_up("article 1 of book staff", index=index, depth=2)
+        ]
         for _ in range(3)
     ]
 
@@ -251,12 +256,16 @@ def test_an_exact_match_joins_the_fusion_with_the_vector_scans_hits() -> None:
         where=Everything(),
     ).passages
 
-    [exact] = [p for p in passages if p.chunk.id == OTHER_BOOK.id]
-    assert [entry.scan for entry in exact.trail if isinstance(entry, Found)] == [
+    [exact] = [p for p in passages if p.retrieved_chunks[0].chunk.id == OTHER_BOOK.id]
+    assert [
+        entry.scan
+        for entry in exact.retrieved_chunks[0].trail
+        if isinstance(entry, Found)
+    ] == [
         "dense",
         "lookup",
     ]
-    assert passages[0].chunk.id == OTHER_BOOK.id
+    assert passages[0].retrieved_chunks[0].chunk.id == OTHER_BOOK.id
 
 
 def test_a_query_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
@@ -275,7 +284,9 @@ def test_a_query_naming_nothing_leaves_the_fusion_to_the_other_scans() -> None:
     alone = dense_only.execute(query, where=Everything()).passages
     fused = with_lookup.execute(query, where=Everything()).passages
 
-    assert [p.chunk.id for p in fused] == [p.chunk.id for p in alone]
+    assert [p.retrieved_chunks[0].chunk.id for p in fused] == [
+        p.retrieved_chunks[0].chunk.id for p in alone
+    ]
 
 
 def test_two_lookups_in_one_retrieve_are_allowed() -> None:
@@ -389,7 +400,11 @@ def test_texts_naming_the_same_article_each_give_the_lookup_list_again() -> None
     assert index.find_calls == 2
     assert ids(result.passages) == {LEAVE.id, LEAVE_MORE.id}
     for passage in result.passages:
-        assert [entry.query for entry in passage.trail if isinstance(entry, Found)] == [
+        assert [
+            entry.query
+            for entry in passage.retrieved_chunks[0].trail
+            if isinstance(entry, Found)
+        ] == [
             Rewritten(rewriter="rewordings", position=0),
             Rewritten(rewriter="rewordings", position=1),
         ]

@@ -290,8 +290,9 @@ class Candidates(_State):
         """Complete the statement by keeping the best candidates.
 
         Args:
-            limit: The most passages to return; None for all of them.
-            window: Which chunks to return around each passage's own; None for none.
+            limit: The most chunks to retrieve; None for all of them. There may be fewer
+                passages, since chunks near each other share one.
+            window: Which neighbours to add around each retrieved chunk; None for none.
                 They don't count towards `limit`.
 
         Returns:

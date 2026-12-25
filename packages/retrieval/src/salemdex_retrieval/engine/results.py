@@ -1,13 +1,12 @@
 """What a search returns: the passages it found and how each was ranked.
 
-Each passage has a trail: one entry for each stage that ranked it. A trail holds names,
-ranks and scores, never text, so it's safe to log.
+Each retrieved chunk has a trail: one entry for each stage that ranked it. A trail holds
+names, ranks and scores, never text, so it's safe to log.
 """
 
 from __future__ import annotations
 
-import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -36,67 +35,109 @@ type OriginalQuery = AsAsked | Decomposed
 
 @dataclass(frozen=True, kw_only=True)
 class Passage:
-    """A chunk a search found, with the chunks around it and how it was ranked.
+    """Text that a search found: one chunk, or several in a row.
 
     Attributes:
-        chunk: The chunk that was found and ranked. This is the one to cite.
-        window_chunks: The chunks to read around `chunk`, in reading order, including
-            `chunk` itself. Only `chunk` if the statement has no window. A chunk that
-            may not be shown is left out.
-        trail: One entry for each stage that ranked the passage, in order; never empty.
+        chunks: All the chunks of the text, in reading order; never empty. With a
+            window, they include the neighbours of the retrieved chunks.
+        retrieved_chunks: Those of `chunks` that the search retrieved, best first; never
+            empty.
+
+    Example:
+        for passage in result.passages:
+            print(passage.score, passage.text)
     """
 
-    chunk: Chunk
-    window_chunks: tuple[Chunk, ...]
-    trail: Trail
+    chunks: tuple[Chunk, ...]
+    retrieved_chunks: tuple[RetrievedChunk, ...]
 
     def __post_init__(self) -> None:
-        """Check the window and the trail.
+        """Check the chunks.
 
         Raises:
-            ValueError: `window_chunks` holds a chunk twice or doesn't hold `chunk`, or
-                `trail` is empty.
+            ValueError: `chunks` or `retrieved_chunks` is empty or holds a chunk twice,
+                or a retrieved chunk isn't in `chunks`.
         """
-        ids = [chunk.id for chunk in self.window_chunks]
-        if len(ids) != len(set(ids)):
-            raise ValueError("a passage's window must hold each chunk only once")
-        if self.chunk.id not in ids:
-            raise ValueError("a passage's window must hold its own chunk")
-        if not self.trail:
-            raise ValueError("a passage needs at least one trail entry")
+        if not self.chunks:
+            raise ValueError("a passage needs at least one chunk")
+        if not self.retrieved_chunks:
+            raise ValueError("a passage needs at least one retrieved chunk")
+
+        ids = {chunk.id for chunk in self.chunks}
+        retrieved_ids = {retrieved.chunk.id for retrieved in self.retrieved_chunks}
+        if len(ids) != len(self.chunks):
+            raise ValueError("a passage must hold each chunk only once")
+        if len(retrieved_ids) != len(self.retrieved_chunks):
+            raise ValueError("a passage must hold each retrieved chunk only once")
+        if not retrieved_ids <= ids:
+            raise ValueError("a passage's retrieved chunks must be among its chunks")
+
+    @property
+    def text(self) -> str:
+        """The text of all the chunks, in reading order, with a blank line between."""
+        return "\n\n".join(chunk.text for chunk in self.chunks)
 
     @property
     def score(self) -> float:
-        """The score from the last stage that ranked the passage.
+        """The score of the best retrieved chunk.
 
         It can only be compared with other passages of the same search.
         """
+        return self.retrieved_chunks[0].score
+
+
+@dataclass(frozen=True, kw_only=True)
+class RetrievedChunk:
+    """A chunk that a search retrieved, and how it was ranked.
+
+    The neighbours that a window adds are not retrieved chunks.
+
+    Attributes:
+        chunk: The chunk.
+        trail: One entry for each stage that ranked it, in order; never empty.
+    """
+
+    chunk: Chunk
+    trail: Trail
+
+    def __post_init__(self) -> None:
+        """Check the trail.
+
+        Raises:
+            ValueError: `trail` is empty.
+        """
+        if not self.trail:
+            raise ValueError("a retrieved chunk needs at least one trail entry")
+
+    @property
+    def score(self) -> float:
+        """The score from the last stage that ranked the chunk.
+
+        It can only be compared with other chunks of the same search.
+        """
         return self.trail[-1].score
 
+    @property
+    def rank(self) -> int:
+        """The chunk's place in the search's final ranking, from 1.
+
+        Some places may be missing, since chunks that may not be shown are left out.
+        """
+        return self.trail[-1].rank
+
     @classmethod
-    def from_candidate(
-        cls, candidate: Candidate, *, window_chunks: Iterable[Chunk]
-    ) -> Passage:
-        """Return a candidate as a passage.
+    def from_candidate(cls, candidate: Candidate) -> RetrievedChunk:
+        """Return a candidate as a retrieved chunk.
 
         It doesn't check that the candidate may be shown: do that first.
 
         Args:
             candidate: The candidate, already checked.
-            window_chunks: The chunks to read around it, in order, including its own.
 
         Returns:
-            The passage, with the candidate's chunk and trail.
-
-        Raises:
-            ValueError: `window_chunks` holds a chunk twice or doesn't hold the
-                candidate's.
+            The retrieved chunk, with the candidate's chunk and trail.
         """
-        return cls(
-            chunk=candidate.chunk,
-            window_chunks=tuple(window_chunks),
-            trail=candidate.trail,
-        )
+        return cls(chunk=candidate.chunk, trail=candidate.trail)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -143,22 +184,28 @@ class ExecutionResult:
 
     @property
     def passages(self) -> tuple[Passage, ...]:
-        """The passages of every search, in the order of `searches`, each chunk once.
+        """The passages of every search, in the order of `searches`.
 
-        A chunk found by several searches comes from the first. The passages of one
-        search are best first, but several searches don't form one ranking: their scores
-        can't be compared. There may be more passages than the statement's limit, which
-        applies to each search.
+        A passage is left out when another one holds all its chunks; of two with the
+        same chunks, the first is kept. Passages that only partly overlap are both kept,
+        so a chunk can appear twice.
+
+        The passages of one search are best first, but several searches don't form one
+        ranking: their scores can't be compared. There may be more passages than the
+        statement's limit, which applies to each search.
         """
-        seen_ids: set[uuid.UUID] = set()
-        passages: list[Passage] = []
-        for search in self.searches:
-            for passage in search.passages:
-                if passage.chunk.id in seen_ids:
-                    continue
-                seen_ids.add(passage.chunk.id)
-                passages.append(passage)
-        return tuple(passages)
+        passages = [passage for search in self.searches for passage in search.passages]
+        ids = [frozenset(chunk.id for chunk in passage.chunks) for passage in passages]
+        return tuple(
+            passage
+            for position, passage in enumerate(passages)
+            if not any(
+                # `<` is a proper subset: `other` holds these chunks and more
+                ids[position] < other
+                or (ids[position] == other and other_position < position)
+                for other_position, other in enumerate(ids)
+            )
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -170,9 +217,7 @@ class SearchResult:
             log it, nor this result's `repr`, which shows it.
         statement: The plain statement that ran. Compare it with your own to know which
             one found these passages: `result.statement == named`.
-        passages: The passages, best first. Read them to cite or explain what was found.
-        stretches: The same chunks and those around them, arranged for reading, each
-            chunk once.
+        passages: The passages, best first, each chunk once.
         rewrites: The texts used from each rewriter, by its name. They may quote the
             query, so log the names only.
         failed_rewrites: Why each rewriter that failed did, by its name: `"late"`,
@@ -184,35 +229,9 @@ class SearchResult:
     query: str
     statement: Statement
     passages: tuple[Passage, ...]
-    stretches: tuple[Stretch, ...]
     rewrites: Mapping[str, tuple[str, ...]]
     failed_rewrites: Mapping[str, RewriteFailure]
     stage_timings: tuple[StageTiming, ...] = field(compare=False)
-
-
-@dataclass(frozen=True, kw_only=True)
-class Stretch:
-    """Consecutive chunks to read in order.
-
-    Attributes:
-        chunks: The chunks, in reading order, each once; never empty.
-        passages: The passages whose own chunk is among `chunks`, best first; never
-            empty. The other chunks are there for context.
-    """
-
-    chunks: tuple[Chunk, ...]
-    passages: tuple[Passage, ...]
-
-    def __post_init__(self) -> None:
-        """Check the stretch.
-
-        Raises:
-            ValueError: `chunks` or `passages` is empty.
-        """
-        if not self.chunks:
-            raise ValueError("a stretch needs at least one chunk")
-        if not self.passages:
-            raise ValueError("a stretch needs at least one passage")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -235,7 +254,7 @@ class Candidate:
             ValueError: `trail` is empty.
         """
         if not self.trail:
-            raise ValueError("a passage needs at least one trail entry")
+            raise ValueError("a candidate needs at least one trail entry")
 
     @property
     def score(self) -> float:

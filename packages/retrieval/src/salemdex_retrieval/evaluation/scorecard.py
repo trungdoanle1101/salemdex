@@ -1,8 +1,8 @@
 """The scores of one run.
 
-Every score looks at the top `k` passages of each question. It counts a passage by all
-the chunks of its window, which is what a reader gets, or by its ranked chunk only,
-which is what the search ranked.
+Every score looks at the top `k` chunks retrieved for each question. It counts each one
+by its whole window, which is what a reader gets, or by the chunk alone, which is what
+the search ranked.
 """
 
 from __future__ import annotations
@@ -17,24 +17,25 @@ from salemdex_retrieval.checks import check_positive_int
 from salemdex_retrieval.engine import Statement
 from salemdex_retrieval.evaluation.judges.protocol import Judgment
 from salemdex_retrieval.evaluation.questions import Question
-from salemdex_retrieval.evaluation.runs import ReturnedPassage
+from salemdex_retrieval.evaluation.runs import ReturnedChunk
 
-# What is graded at each rank: a passage's whole window, or only its ranked chunk.
+# What is graded at each rank: a chunk's whole window, or the chunk alone.
 # "window" asks whether the text a reader is given holds the answer; "chunk" asks
 # whether the search ranked the chunk that holds it
 type GradedUnit = Literal["window", "chunk"]
 
 
 @dataclass(frozen=True, kw_only=True)
-class RankedPassage:
-    """A passage that a run returned, with the judgments of its chunks.
+class JudgedChunk:
+    """A chunk that a run returned, with the judgments of its window.
 
     Attributes:
-        returned: The passage.
-        window_judgments: The judgment of each chunk of its window, in order.
+        returned: The chunk.
+        window_judgments: The judgment of each chunk in its window, in order, including
+            its own.
     """
 
-    returned: ReturnedPassage
+    returned: ReturnedChunk
     window_judgments: tuple[Judgment, ...]
 
     def __post_init__(self) -> None:
@@ -47,27 +48,27 @@ class RankedPassage:
         if judged_ids != self.returned.window_chunk_ids:
             raise ValueError(
                 f"chunk {self.returned.chunk_id}: the window judgments must be for the "
-                "passage's window chunks, one each, in window order"
+                "chunks in its window, one each, in window order"
             )
 
     @cached_property
     def judgment(self) -> Judgment:
-        """The judgment of the ranked chunk."""
+        """The judgment of the chunk itself."""
         for judgment in self.window_judgments:
             if judgment.chunk_id == self.returned.chunk_id:
                 return judgment
         # __post_init__ checked the window judgments match the window, which holds
-        # the passage's own chunk
+        # the chunk itself
         raise AssertionError(
             f"chunk {self.returned.chunk_id}: its window holds no judgment of it"
         )
 
     def has_evidence(self, *, graded_unit: GradedUnit) -> bool:
-        """Return whether the passage helps to answer the question.
+        """Return whether the chunk helps to answer the question.
 
         Args:
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             True if a chunk looked at is graded "evidence".
@@ -83,11 +84,11 @@ class RankedPassage:
                 assert_never(graded_unit)
 
     def key_points(self, *, graded_unit: GradedUnit) -> tuple[int, ...]:
-        """Return the key points that the passage supplies.
+        """Return the key points that the chunk supplies.
 
         Args:
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             Their positions in the question's `key_points`, sorted.
@@ -106,28 +107,28 @@ class RankedPassage:
 
 @dataclass(frozen=True, kw_only=True)
 class ScoredQuestion:
-    """A question, with the judged passages that a run returned for it.
+    """A question, with the judged chunks that a run returned for it.
 
     Attributes:
         question: The question.
-        passages: The passages, best first.
+        chunks: The chunks, best first.
     """
 
     question: Question
-    passages: tuple[RankedPassage, ...]
+    chunks: tuple[JudgedChunk, ...]
 
     def first_evidence_rank(self, *, graded_unit: GradedUnit) -> int | None:
-        """Return the rank of the first passage with evidence.
+        """Return the rank of the first chunk with evidence.
 
         Args:
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
-            The rank, from 1, or None if no passage has evidence.
+            The rank, from 1, or None if no chunk has evidence.
         """
-        for rank, passage in enumerate(self.passages, start=1):
-            if passage.has_evidence(graded_unit=graded_unit):
+        for rank, chunk in enumerate(self.chunks, start=1):
+            if chunk.has_evidence(graded_unit=graded_unit):
                 return rank
         return None
 
@@ -135,30 +136,30 @@ class ScoredQuestion:
         """Return the rank by which every key point has been supplied.
 
         Args:
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The rank, from 1, or None if some key point is never supplied.
         """
         seen_key_points: set[int] = set()
         all_key_points = set(range(len(self.question.key_points)))
-        for rank, passage in enumerate(self.passages, start=1):
-            if not passage.has_evidence(graded_unit=graded_unit):
+        for rank, chunk in enumerate(self.chunks, start=1):
+            if not chunk.has_evidence(graded_unit=graded_unit):
                 continue
-            seen_key_points.update(passage.key_points(graded_unit=graded_unit))
+            seen_key_points.update(chunk.key_points(graded_unit=graded_unit))
             if seen_key_points >= all_key_points:
                 return rank
 
         return None
 
     def is_hit_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
-        """Return whether one of the top `k` passages has evidence.
+        """Return whether one of the top `k` chunks has evidence.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             True if one does.
@@ -169,12 +170,12 @@ class ScoredQuestion:
     def first_evidence_rank_within(
         self, k: int, *, graded_unit: GradedUnit
     ) -> int | None:
-        """Return the rank of the first passage with evidence in the top `k`.
+        """Return the rank of the first chunk with evidence in the top `k`.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The rank, from 1, or None if none of them has evidence.
@@ -183,12 +184,12 @@ class ScoredQuestion:
         return rank if rank is not None and rank <= k else None
 
     def is_complete_within(self, k: int, *, graded_unit: GradedUnit) -> bool:
-        """Return whether the top `k` passages supply every key point together.
+        """Return whether the top `k` chunks supply every key point together.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             True if they do.
@@ -209,7 +210,7 @@ class Scorecard:
         questions: The scored questions, including those the documents can't answer.
         questions_left_out: The questions that couldn't be scored, because no quote of
             some key point was found.
-        judged_depth: How many passages were judged for each question. `k` can't be
+        judged_depth: How many chunks were judged for each question. `k` can't be
             larger.
 
     Example:
@@ -224,14 +225,14 @@ class Scorecard:
     judged_depth: int
 
     def hit_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
-        """Return the share of questions with evidence in the top `k` passages.
+        """Return the share of questions with evidence in the top `k` chunks.
 
         Evidence for one key point is enough.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The share, from 0 to 1.
@@ -247,14 +248,14 @@ class Scorecard:
         ) / len(self.answerable_questions)
 
     def complete_rate_at(self, k: int, *, graded_unit: GradedUnit) -> float:
-        """Return the share of questions fully answered by the top `k` passages.
+        """Return the share of questions fully answered by the top `k` chunks.
 
-        The passages must supply every key point together.
+        The chunks must supply every key point together.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The share, from 0 to 1.
@@ -278,9 +279,9 @@ class Scorecard:
         on, or 0 if there is none in the top `k`.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The average, from 0 to 1. Higher is better.
@@ -301,15 +302,15 @@ class Scorecard:
     def questions_missed_at(
         self, k: int, *, graded_unit: GradedUnit
     ) -> tuple[ScoredQuestion, ...]:
-        """Return the questions with no evidence in the top `k` passages.
+        """Return the questions with no evidence in the top `k` chunks.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
-            The questions with their passages, to look into.
+            The questions with their chunks, to look into.
 
         Raises:
             ValueError: `k` isn't a positive `int` or is above the judged depth, or
@@ -323,13 +324,13 @@ class Scorecard:
         )
 
     def mean_chunks_delivered_at(self, k: int) -> float:
-        """Return how many different chunks the top `k` passages hold, on average.
+        """Return how many different chunks a reader of the top `k` gets, on average.
 
-        Look at it when comparing runs with different windows: a larger window scores
-        higher just by holding more text.
+        Neighbours count too. Look at it when comparing runs with different windows: a
+        larger window scores higher just by holding more text.
 
         Args:
-            k: How many of the top passages to look at.
+            k: How many of the top chunks to look at.
 
         Returns:
             The average per question.
@@ -345,8 +346,8 @@ class Scorecard:
         chunks_delivered = 0
         for row in self.questions:
             chunk_ids: set[uuid.UUID] = set()
-            for passage in row.passages[:k]:
-                chunk_ids.update(passage.returned.window_chunk_ids)
+            for chunk in row.chunks[:k]:
+                chunk_ids.update(chunk.returned.window_chunk_ids)
             chunks_delivered += len(chunk_ids)
         return chunks_delivered / len(self.questions)
 
@@ -356,9 +357,9 @@ class Scorecard:
         """Return the rank of the first evidence in the top `k`, for each question.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The ranks by question id, None where there is no evidence.
@@ -446,8 +447,8 @@ class Scorecard:
             ValueError: A chunk graded "evidence" has no key points.
         """
         for row in self.answerable_questions:
-            for passage in row.passages:
-                for judgment in passage.window_judgments:
+            for chunk in row.chunks:
+                for judgment in chunk.window_judgments:
                     if judgment.grade == "evidence" and not judgment.key_points:
                         raise ValueError(
                             f"question {row.question.id!r}: judge {judgment.judge!r} "

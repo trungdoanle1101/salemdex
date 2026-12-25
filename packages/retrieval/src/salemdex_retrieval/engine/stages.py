@@ -198,11 +198,11 @@ class Rerank:
 
 @dataclass(frozen=True, kw_only=True)
 class Window:
-    """Which chunks to return around each passage's own, for reading.
+    """Which neighbours to add around each retrieved chunk, for reading.
 
     A window holds the chunks of the same partition whose `order_by` value is within
-    `chunks_each_side` of the passage's. A chunk that may not be shown is left out.
-    Windows of nearby passages may overlap.
+    `chunks_each_side` of the retrieved chunk's. A chunk that may not be shown is left
+    out. Windows that overlap or touch become one passage, with each chunk once.
 
     Attributes:
         partition_by: The fields whose values the chunks of a window must share, e.g.
@@ -210,7 +210,7 @@ class Window:
         order_by: The field that numbers the chunks of a partition. The numbers should
             be unique and consecutive: a gap makes a window shorter, and a repeat makes
             it longer.
-        chunks_each_side: The most chunks before the passage's own, and after it.
+        chunks_each_side: The most chunks before the retrieved one, and after it.
 
     Example:
         search("chunks").retrieve(scan("dense", depth=50)).take(
@@ -291,9 +291,11 @@ class Take:
     """The last stage, which keeps the best candidates and returns them as passages.
 
     Attributes:
-        limit: The most passages to return; None for all of them. Leave it out for a
-            statement that only looks chunks up, since they have no useful order.
-        window: Which chunks to return around each passage's own; None for none.
+        limit: The most chunks to retrieve, neighbours not counted; None for all of
+            them. There may be fewer passages, since chunks near each other share one.
+            Leave it out for a statement that only looks chunks up, since they have no
+            useful order.
+        window: Which neighbours to add around each retrieved chunk; None for none.
     """
 
     limit: int | None = None

@@ -112,7 +112,7 @@ def run(statement: Statement, *, engine: Engine) -> list[Found]:
     return [
         entry
         for passage in result.passages
-        for entry in passage.trail
+        for entry in passage.retrieved_chunks[0].trail
         if isinstance(entry, Found)
     ]
 
@@ -122,7 +122,7 @@ def reranked_entries(result: SearchResult) -> list[Reranked]:
     return [
         entry
         for passage in result.passages
-        for entry in passage.trail
+        for entry in passage.retrieved_chunks[0].trail
         if isinstance(entry, Reranked)
     ]
 
@@ -156,7 +156,12 @@ def test_with_single_query_searches_with_only_the_main_text_of_several() -> None
     [result] = engine.prepare(statement.take()).execute(QUERY, where=PUBLIC).searches
 
     assert embedder.calls == [("queries", [REWORDINGS[0]])]
-    found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
+    found = [
+        e
+        for p in result.passages
+        for e in p.retrieved_chunks[0].trail
+        if isinstance(e, Found)
+    ]
     assert {entry.query for entry in found} == {
         Rewritten(rewriter="rewordings", position=0)
     }
@@ -427,7 +432,6 @@ def test_a_statement_whose_every_chain_reads_a_failed_rewrite_finds_nothing(
 
     # Nothing to search with: an empty result, and no work spent on getting it
     assert result.passages == ()
-    assert result.stretches == ()
     assert result.failed_rewrites == {"hyde": "error"}
     assert embedder.calls == []
     assert index.searches == []
@@ -452,7 +456,12 @@ def test_a_rewrite_left_with_no_text_fails_as_an_error_and_the_others_still_run(
 
     assert result.failed_rewrites == {"hyde": "error"}
     assert result.rewrites == {}
-    found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
+    found = [
+        e
+        for p in result.passages
+        for e in p.retrieved_chunks[0].trail
+        if isinstance(e, Found)
+    ]
     assert {entry.query for entry in found} == {AsAsked()}
 
 
@@ -609,9 +618,13 @@ def multi_engine(
 
 def found_in_order(result: SearchResult, chunk_text: str) -> list[tuple[str, object]]:
     """Return the scan and query label of each `Found` entry of one passage, in order."""
-    [passage] = [p for p in result.passages if p.chunk.text == chunk_text]
+    [passage] = [
+        p for p in result.passages if p.retrieved_chunks[0].chunk.text == chunk_text
+    ]
     return [
-        (entry.scan, entry.query) for entry in passage.trail if isinstance(entry, Found)
+        (entry.scan, entry.query)
+        for entry in passage.retrieved_chunks[0].trail
+        if isinstance(entry, Found)
     ]
 
 
@@ -720,7 +733,12 @@ def test_a_failed_multi_query_rewrite_is_named_with_the_other_failures() -> None
 
     assert result.failed_rewrites == {"hyde": "error", "rewordings": "error"}
     assert result.rewrites == {}
-    found = [e for p in result.passages for e in p.trail if isinstance(e, Found)]
+    found = [
+        e
+        for p in result.passages
+        for e in p.retrieved_chunks[0].trail
+        if isinstance(e, Found)
+    ]
     assert {entry.query for entry in found} == {AsAsked()}
 
 

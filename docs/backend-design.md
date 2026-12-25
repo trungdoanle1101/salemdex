@@ -726,9 +726,9 @@ POST /openai/v1/chat/completions    the conversation in, answer to its last user
   server").
   1. **A question naming an article ("Điều 9") the asker may read** is answered from the
      whole article, read by the lookup alone (`named_articles`). A window partitioned by
-     `reading_unit` joins each article's chunks into one stretch, in reading order, and
-     `SearchService` gives each stretch as one passage: its chunks' text joined, the
-     headings they all share, the first chunk's position. So an answer cites an article
+     `reading_unit` joins each article's chunks into one passage, in reading order, and
+     `SearchService` gives it the headings its chunks all share and the first chunk's
+     position. So an answer cites an article
      once, and the sources name it once. Nothing is ranked. Why: the reranker and the embedder barely read numbers,
      so ranking dropped the very article asked for, or kept a few of its chunks out of
      order. The read takes every chunk up to `NAMED_ARTICLE_DEPTH` (50, over 20,000

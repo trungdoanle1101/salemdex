@@ -12,6 +12,7 @@ from salemdex_retrieval.engine.results import (
     Fused,
     Passage,
     Reranked,
+    RetrievedChunk,
     Rewritten,
     SearchResult,
 )
@@ -94,58 +95,89 @@ def test_a_candidate_scores_as_the_last_stage_scored_it() -> None:
     assert candidate.score == 0.032
 
 
-# Passage
+# Retrieved chunk
 
 
-def test_a_passage_refuses_an_empty_trail() -> None:
+def retrieved(chunk: Chunk, *, rank: int = 1, score: float = 0.5) -> RetrievedChunk:
+    """Return `chunk` as a scan ranked and scored it."""
+    found = Found(scan="dense", query=AsAsked(), rank=rank, score=score)
+    return RetrievedChunk(chunk=chunk, trail=(found,))
+
+
+def test_a_retrieved_chunk_refuses_an_empty_trail() -> None:
     with pytest.raises(ValueError, match="trail"):
-        Passage(chunk=CHUNK, window_chunks=(CHUNK,), trail=())
+        RetrievedChunk(chunk=CHUNK, trail=())
 
 
-def test_a_passage_from_a_candidate_keeps_its_chunk_trail_and_score() -> None:
+def test_a_retrieved_chunk_ranks_and_scores_as_its_last_stage_did() -> None:
     candidate = Candidate(chunk=CHUNK, trail=(FOUND,)).followed_by(
         Reranked(rank=1, score=0.97, query=AsAsked())
     )
 
-    passage = Passage.from_candidate(candidate, window_chunks=(CHUNK,))
+    chunk = RetrievedChunk.from_candidate(candidate)
 
-    assert type(passage) is Passage
-    assert passage.chunk is CHUNK
-    assert passage.window_chunks == (CHUNK,)
-    assert passage.trail == candidate.trail
-    assert passage.score == 0.97
+    assert chunk.chunk is CHUNK
+    assert chunk.trail == candidate.trail
+    assert (chunk.rank, chunk.score) == (1, 0.97)
 
 
-def test_a_passage_keeps_its_window_in_the_order_given() -> None:
-    # Any iterable: the engine passes its sorted list, the passage keeps a tuple
-    candidate = Candidate(chunk=CHUNK, trail=(FOUND,))
+# Passage
 
-    passage = Passage.from_candidate(
-        candidate, window_chunks=iter([BEFORE, CHUNK, AFTER])
+
+def test_a_passages_text_is_every_chunks_in_order_a_blank_line_between() -> None:
+    passage = Passage(
+        chunks=(BEFORE, CHUNK, AFTER), retrieved_chunks=(retrieved(CHUNK),)
     )
 
-    assert passage.window_chunks == (BEFORE, CHUNK, AFTER)
+    assert passage.text == f"Trước.\n\n{TEXT}\n\nSau."
 
 
-def test_a_passage_refuses_a_window_without_its_own_chunk() -> None:
-    with pytest.raises(ValueError, match="must hold its own chunk"):
-        Passage(chunk=CHUNK, window_chunks=(BEFORE, AFTER), trail=(FOUND,))
+def test_a_passage_of_one_chunk_reads_as_that_chunk() -> None:
+    assert a_passage(CHUNK).text == TEXT
 
 
-def test_a_passage_refuses_a_window_holding_a_chunk_twice() -> None:
-    # Checked by id, as the engine knows chunks: the passage's chunk, or a neighbour,
-    # twice
-    with pytest.raises(ValueError, match="each chunk only once"):
-        Passage(chunk=CHUNK, window_chunks=(BEFORE, CHUNK, BEFORE), trail=(FOUND,))
+def test_a_passage_scores_as_its_best_retrieved_chunk() -> None:
+    passage = Passage(
+        chunks=(BEFORE, CHUNK),
+        retrieved_chunks=(
+            retrieved(CHUNK, rank=1, score=0.9),
+            retrieved(BEFORE, rank=2, score=0.4),
+        ),
+    )
+
+    assert passage.score == 0.9
+
+
+@pytest.mark.parametrize(
+    ("chunks", "retrieved_chunks", "message"),
+    [
+        pytest.param((), (CHUNK,), "at least one chunk", id="no chunk"),
+        pytest.param((CHUNK,), (), "at least one retrieved", id="none retrieved"),
+        pytest.param(
+            (BEFORE, CHUNK, BEFORE), (CHUNK,), "each chunk only once", id="repeated"
+        ),
+        pytest.param(
+            (CHUNK,), (CHUNK, CHUNK), "retrieved chunk only once", id="retrieved twice"
+        ),
+        pytest.param((BEFORE,), (CHUNK,), "among its chunks", id="another passage's"),
+    ],
+)
+def test_a_passage_refuses_chunks_that_dont_fit_together(
+    chunks: tuple[Chunk, ...], retrieved_chunks: tuple[Chunk, ...], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        Passage(
+            chunks=chunks,
+            retrieved_chunks=tuple(retrieved(chunk) for chunk in retrieved_chunks),
+        )
 
 
 # The result of an execution
 
 
-def a_passage(chunk: Chunk, *, score: float = 0.5) -> Passage:
-    """Return a passage of `chunk` alone, scored `score` by its scan."""
-    found = Found(scan="dense", query=AsAsked(), rank=1, score=score)
-    return Passage(chunk=chunk, window_chunks=(chunk,), trail=(found,))
+def a_passage(*chunks: Chunk, score: float = 0.5) -> Passage:
+    """Return a passage of `chunks`, whose first was retrieved with `score`."""
+    return Passage(chunks=chunks, retrieved_chunks=(retrieved(chunks[0], score=score),))
 
 
 def a_search(*passages: Passage) -> SearchResult:
@@ -154,7 +186,6 @@ def a_search(*passages: Passage) -> SearchResult:
         query="thời hạn nộp hồ sơ",
         statement=search("chunks").retrieve(scan("dense", depth=10)).take(),
         passages=passages,
-        stretches=(),
         rewrites={},
         failed_rewrites={},
         stage_timings=(),
@@ -193,6 +224,21 @@ def test_a_chunk_several_searches_found_is_one_passage_where_it_first_appears() 
     assert result.searches[1].passages == (again, after)
 
 
+def test_a_passage_held_whole_by_another_is_left_out_whichever_came_first() -> None:
+    part, whole = a_passage(CHUNK), a_passage(BEFORE, CHUNK, AFTER)
+
+    assert an_execution(a_search(part), a_search(whole)).passages == (whole,)
+    assert an_execution(a_search(whole), a_search(part)).passages == (whole,)
+
+
+def test_passages_that_partly_overlap_are_both_kept() -> None:
+    first, second = a_passage(BEFORE, CHUNK), a_passage(CHUNK, AFTER)
+
+    result = an_execution(a_search(first), a_search(second))
+
+    assert result.passages == (first, second)
+
+
 def test_searches_that_found_nothing_stay_and_add_no_passages() -> None:
     found = a_passage(CHUNK)
 
@@ -207,8 +253,10 @@ def test_searches_that_found_nothing_stay_and_add_no_passages() -> None:
 
 def test_a_passage_and_a_candidate_never_show_the_text_in_repr() -> None:
     candidate = Candidate(chunk=CHUNK, trail=(FOUND, Fused(rank=1, score=0.03)))
-
-    passage = Passage.from_candidate(candidate, window_chunks=(BEFORE, CHUNK, AFTER))
+    passage = Passage(
+        chunks=(BEFORE, CHUNK, AFTER),
+        retrieved_chunks=(RetrievedChunk.from_candidate(candidate),),
+    )
 
     for result in [candidate, passage]:
         assert TEXT not in repr(result)

@@ -72,9 +72,9 @@ class Comparison:
         candidate has any.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The questions, with both ranks.
@@ -98,9 +98,9 @@ class Comparison:
         baseline has any.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The questions, with both ranks.
@@ -123,9 +123,9 @@ class Comparison:
         Their first evidence in the top `k` has the same rank, or neither has any.
 
         Args:
-            k: How many of the top passages to look at.
-            graded_unit: What to look at in each passage: `"window"` for all its chunks,
-                or `"chunk"` for the ranked chunk only.
+            k: How many of the top chunks to look at.
+            graded_unit: What to look at for each one: `"window"` for the chunk and its
+                neighbours, or `"chunk"` for the chunk alone.
 
         Returns:
             The questions, with both ranks.

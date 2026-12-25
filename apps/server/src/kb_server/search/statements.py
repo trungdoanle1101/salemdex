@@ -85,9 +85,9 @@ def named_articles(*, depth: int) -> Statement:
     """Return the statement reading every chunk of the articles a query names.
 
     The lookup alone: no model runs, and nothing is ranked, since a named article is
-    wanted whole. A query naming no article finds nothing. The passages come in no
-    useful order; the stretches give each article of each document as one run, in
-    reading order, since the window partitions by `KbChunks.reading_unit`. One chunk
+    wanted whole. A query naming no article finds nothing. Each article of each
+    document is one passage, in reading order, since the window partitions by
+    `KbChunks.reading_unit`; the passages come in no useful order. One chunk
     each side is enough: the lookup already read every chunk of the article, so the
     window only joins them, and fetches a lone chunk the read missed.
 

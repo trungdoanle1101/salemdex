@@ -1069,7 +1069,7 @@ union(
     - **Every label means one thing everywhere.** `AsAsked` stays the person's
       question, as its docstring says, and never appears inside a fan-out: there each
       run's query is a `Decomposed`. Why: with `AsAsked` meaning "the query this group
-      was run for", a trail read alone (a log line, evaluation's `ReturnedPassage`,
+      was run for", a trail read alone (a log line, evaluation's `ReturnedChunk`,
       passages flattened from several groups for an answer) would read as if the
       person's question found the chunk, and every reader would have to carry the
       group beside the trail: knowledge living outside it.
@@ -2499,6 +2499,31 @@ Words: a *hit* is what an index's search returns (`Hit`, a chunk and its score).
 passage's chunk is the one it was ranked for, what `passage.chunk` holds; the other chunks
 of its window are its *neighbours*.
 
+**Changed 2026-12-25: one list of passages, no stretches.** Where the rest of this section
+says otherwise, this holds.
+
+- **Problem:** the result had two views of the same text. `passages` was one per ranked
+  chunk with its `window_chunks`, whose text repeats where windows overlap; `stretches`,
+  hidden on each search, was the one to read. A caller had to know which to use, and
+  "stretch" is no term in RAG.
+- **A `Passage` is now the text to read:** `chunks` in reading order, each once, and `text`.
+  `passage.text` is right with or without a window, so adding one changes no caller.
+- **What was ranked is on it as `retrieved_chunks`,** each a `RetrievedChunk` with its
+  `trail`. Neighbours aren't retrieved chunks. Rejected: `Match` (vague), `FoundChunk`
+  (beside the trail's `Found`), a mapping of ids to trails (a missing id quietly meant
+  "neighbour"), two lists to keep in step.
+- **Best first, by each passage's best retrieved chunk,** no longer grouped by partition:
+  the first passage is the best one. An app wanting reading order sorts by its own field.
+- **`limit` counts retrieved chunks,** so there may be fewer passages. Joining was rejected
+  before for that reason; one list to learn is worth it.
+- **The evaluation still ranks chunks:** it takes them out of the passages, sorts by rank, and
+  gives each its own window from the statement's `Window`. A neighbour cut off by a gap is no
+  longer in it, since nobody is given that text.
+  Its classes say so: `ReturnedChunk` and `JudgedChunk`, once `ReturnedPassage` and
+  `RankedPassage`, since a passage may now hold several ranked chunks.
+- **Across searches** (`ExecutionResult.passages`), a passage is left out when another holds all
+  its chunks. Partial overlaps are both kept: joining them needs one shared window.
+
 - **Context on each passage, not more candidates.** The ranked list stays the passages', and each
   passage carries its neighbours. Why: as candidates, neighbours would compete for `limit`
   (`limit=5` filled with the top two passages' surroundings), could outrank the chunk that brought
@@ -3003,9 +3028,9 @@ The pattern from TREC: a **run** records what a system returned, **judgments** (
 "qrels") record what is relevant, and a **metric** is a function of both.
 
 ```text
-Run              statement, passages_by_question: question id → tuple[ReturnedPassage, ...]
+Run              statement, chunks_by_question: question id → tuple[ReturnedChunk, ...]
                  (best first), evaluator_fingerprint              no grading, no text
-ReturnedPassage  chunk_id, window_chunk_ids, trail   a passage the statement returned, by ids
+ReturnedChunk    chunk_id, window_chunk_ids, trail   a chunk the statement retrieved, by ids
                  (window_chunk_ids in window order, chunk_id among them once)
 Judgment   question id, chunk id (a UUID), grade, key_points: tuple[int, ...], judge (a name)
            grade: "unrelated" | "related" | "evidence"; only "evidence" may name key points
@@ -3042,7 +3067,7 @@ Judge      protocol: name, e.g. "quote"; judge(question, chunks) → one questio
 - **The matching passage's trail gives per-stage ranks:** which source found it at what
   rank (`Found`), then after fusion and after the rerank.
 - **A run holds no text:** chunk ids and trails (ranks and scores) only, so it can be
-  logged and diffed. Judges read chunk text by id from the corpus. Hence `ReturnedPassage`
+  logged and diffed. Judges read chunk text by id from the corpus. Hence `ReturnedChunk`
   rather than the engine's `Passage`, which holds its chunks.
 - **No questions in the run:** their tags and answerability come from the evaluator, which
   scores the run. A saved run will need them (the plan, "Evaluation"); copied in now, they'd be a second
@@ -3051,7 +3076,7 @@ Judge      protocol: name, e.g. "quote"; judge(question, chunks) → one questio
   evaluator's run while everything is in memory. A hash of the questions and the corpus
   comes with saving runs.
 
-`Run`, `ReturnedPassage` and `run_statement(prepared, *, questions, fingerprint, where)` are
+`Run`, `ReturnedChunk` and `run_statement(prepared, *, questions, fingerprint, where)` are
 built in `evaluation/runs.py`, tested in `tests/evaluation/test_runs.py`.
 
 ### Judges
@@ -3172,13 +3197,13 @@ comparison.for_tag("paraphrase").questions_worsened_at(5, graded_unit="chunk")
 ```text
 Scorecard        statement, questions: tuple[ScoredQuestion, ...],
                  questions_left_out: tuple[Question, ...], judged_depth
-ScoredQuestion   question, passages: tuple[RankedPassage, ...]
+ScoredQuestion   question, chunks: tuple[JudgedChunk, ...]
                    (best first, at most judged_depth)
                  first_evidence_rank(*, graded_unit), complete_rank(*, graded_unit):
                    from 1, or None
                  first_evidence_rank_within(k, *, graded_unit): the same, None below k
                  is_hit_within(k, *, graded_unit), is_complete_within(…)
-RankedPassage    returned: ReturnedPassage, window_judgments: tuple[Judgment, ...]
+JudgedChunk      returned: ReturnedChunk, window_judgments: tuple[Judgment, ...]
                    (one per window chunk, in window order)
                  judgment: the ranked chunk's, from among the window's
                  has_evidence(*, graded_unit), key_points(*, graded_unit)
@@ -3196,7 +3221,7 @@ wasn't passed to `judge_top_chunks`. Built in `evaluation/scorecard.py` (`hit_ra
 `tests/evaluation/test_scorecard.py` and `tests/evaluation/test_evaluator.py`.
 
 - **A join, but each unit kept whole:** a row holds its `Question`, and each passage its
-  `ReturnedPassage` and its window's `Judgment`s, never copies of their fields. Copies would be a second
+  `ReturnedChunk` and its window's `Judgment`s, never copies of their fields. Copies would be a second
   place to disagree and would drop the checks those types make.
 - **Rows only for gradable questions,** so no metric can forget the filter. The others are
   kept as `questions_left_out`, `Question`s rather than a count, so `for_tag` can filter
@@ -3252,7 +3277,7 @@ each rank one of two ways:
   budget), `granularity` and `unit` (read as sizes or units of measure), and `level` and
   `scope` (the outline levels; a search scope).
 - **A row keeps the window's judgments only,** the ranked chunk's derived from them
-  (`RankedPassage.judgment`), so the two units can't disagree about it. `RankedPassage`
+  (`JudgedChunk.judgment`), so the two units can't disagree about it. `JudgedChunk`
   checks its judgments are of `returned.window_chunk_ids`, one each, in order.
 - **Pooling judges every window,** each ranked chunk before its neighbours, each chunk once
   however many windows or runs hold it: up to `depth × (2n + 1)` judgments per question.

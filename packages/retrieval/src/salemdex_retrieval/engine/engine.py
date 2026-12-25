@@ -69,7 +69,6 @@ from salemdex_retrieval.engine.statements import (
     fan_out,
     replay,
 )
-from salemdex_retrieval.engine.stretches import arrange_stretches
 from salemdex_retrieval.engine.takes import take
 from salemdex_retrieval.engine.validity import Validity
 from salemdex_retrieval.errors import StatementError
@@ -522,8 +521,7 @@ class PreparedStatement:
                 return SearchResult(
                     query=query,
                     statement=self.statement,
-                    passages=tuple(passages),
-                    stretches=arrange_stretches(passages, window=window),
+                    passages=passages,
                     rewrites=MappingProxyType(rewritten.rewrites),
                     failed_rewrites=MappingProxyType(rewritten.failed_rewrites),
                     stage_timings=tuple(stage_timings),

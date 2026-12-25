@@ -13,9 +13,9 @@ from salemdex_retrieval.engine.stages import scan
 from salemdex_retrieval.engine.statements import search
 from salemdex_retrieval.evaluation.judges.protocol import Grade, Judgment
 from salemdex_retrieval.evaluation.questions import KeyPoint, Question, Quote
-from salemdex_retrieval.evaluation.runs import ReturnedPassage
+from salemdex_retrieval.evaluation.runs import ReturnedChunk
 from salemdex_retrieval.evaluation.scorecard import (
-    RankedPassage,
+    JudgedChunk,
     Scorecard,
     ScoredQuestion,
 )
@@ -61,7 +61,7 @@ def scored(
         question=question_of(
             question_id, key_point_count=1 if answerable else 0, tags=tags
         ),
-        passages=tuple(
+        chunks=tuple(
             ranked(
                 question_id,
                 grade=GRADE_OF_LETTER[letter],
@@ -75,30 +75,30 @@ def scored(
 
 def ranked(
     question_id: str, *, grade: Grade, key_points: tuple[int, ...], rank: int
-) -> RankedPassage:
-    """Return a passage at `rank` with no neighbours, judged with `grade`."""
+) -> JudgedChunk:
+    """Return a chunk at `rank` with no neighbours, judged with `grade`."""
     judgment = judged(question_id, grade=grade, key_points=key_points)
-    return passage_of((judgment,), ranked_chunk_id=judgment.chunk_id, rank=rank)
+    return judged_chunk((judgment,), ranked_chunk_id=judgment.chunk_id, rank=rank)
 
 
 def windowed(
     question_id: str, *windows: WindowGrades, key_point_count: int = 1
 ) -> ScoredQuestion:
-    """Return a row whose passages, best first, have windows graded `windows`.
+    """Return a row whose chunks, best first, have windows graded `windows`.
 
     Evidence chunks, neighbours included, supply key point 0.
     """
     return ScoredQuestion(
         question=question_of(question_id, key_point_count=key_point_count),
-        passages=tuple(
+        chunks=tuple(
             window_of(question_id, window, rank=rank)
             for rank, window in enumerate(windows, start=1)
         ),
     )
 
 
-def window_of(question_id: str, window: WindowGrades, *, rank: int) -> RankedPassage:
-    """Return a passage at `rank` whose window chunks are graded `window`."""
+def window_of(question_id: str, window: WindowGrades, *, rank: int) -> JudgedChunk:
+    """Return a chunk at `rank` whose window chunks are graded `window`."""
     [ranked_at] = [i for i, letter in enumerate(window) if letter.isupper()]
     judgments = tuple(
         judged(
@@ -108,7 +108,7 @@ def window_of(question_id: str, window: WindowGrades, *, rank: int) -> RankedPas
         )
         for letter in window
     )
-    return passage_of(
+    return judged_chunk(
         judgments, ranked_chunk_id=judgments[ranked_at].chunk_id, rank=rank
     )
 
@@ -130,12 +130,12 @@ def judged(
     )
 
 
-def passage_of(
+def judged_chunk(
     window_judgments: Sequence[Judgment], *, ranked_chunk_id: uuid.UUID, rank: int
-) -> RankedPassage:
-    """Return a passage at `rank` whose window is the chunks judged, in that order."""
-    return RankedPassage(
-        returned=ReturnedPassage(
+) -> JudgedChunk:
+    """Return a chunk at `rank` whose window is the chunks judged, in that order."""
+    return JudgedChunk(
+        returned=ReturnedChunk(
             chunk_id=ranked_chunk_id,
             window_chunk_ids=tuple(judgment.chunk_id for judgment in window_judgments),
             trail=(Found(scan="body", query=AsAsked(), rank=rank, score=0.5),),

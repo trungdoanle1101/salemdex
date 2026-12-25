@@ -3,17 +3,17 @@ from typing import get_args
 
 import pytest
 
-from salemdex_retrieval.evaluation.runs import ReturnedPassage
+from salemdex_retrieval.evaluation.runs import ReturnedChunk
 from salemdex_retrieval.evaluation.scorecard import (
     GradedUnit,
-    RankedPassage,
+    JudgedChunk,
     Scorecard,
     ScoredQuestion,
 )
 from tests.evaluation.support import (
     JUDGED_DEPTH,
     judged,
-    passage_of,
+    judged_chunk,
     question_of,
     ranked,
     scorecard_of,
@@ -34,7 +34,7 @@ def covering(
     """
     return ScoredQuestion(
         question=question_of(question_id, key_point_count=key_point_count),
-        passages=tuple(
+        chunks=tuple(
             ranked(
                 question_id,
                 grade="unrelated" if key_points is None else "evidence",
@@ -395,12 +395,12 @@ def test_a_cards_tags_are_sorted_once_each_left_out_questions_included() -> None
     assert TAGGED.tags == ("exact", "paraphrase", "table")
 
 
-# Graded units: a passage's whole window, or only its ranked chunk
+# Graded units: a chunk's whole window, or the chunk alone
 
 
 @pytest.mark.parametrize("k", range(1, JUDGED_DEPTH + 1))
 def test_without_windows_both_units_grade_alike(k: int) -> None:
-    # A passage with no neighbours is its own window
+    # A chunk with no neighbours is its own window
     card = scorecard_of(
         scored("q1", "UEUUEUUUUU"),
         covering("q2", None, (0,), (1,), key_point_count=2),
@@ -412,7 +412,7 @@ def test_without_windows_both_units_grade_alike(k: int) -> None:
         )
 
 
-def test_a_neighbour_that_is_evidence_counts_at_its_passages_rank_when_grading_windows() -> (
+def test_a_neighbour_that_is_evidence_counts_at_its_chunks_rank_when_grading_windows() -> (
     None
 ):
     row = windowed("q1", "uU", "uUe")
@@ -438,8 +438,8 @@ def test_key_points_spread_across_a_window_complete_the_question_at_its_rank() -
     exception = judged("q1", grade="evidence", key_points=(1,))
     row = ScoredQuestion(
         question=question_of("q1", key_point_count=2),
-        passages=(
-            passage_of((rule, exception), ranked_chunk_id=rule.chunk_id, rank=1),
+        chunks=(
+            judged_chunk((rule, exception), ranked_chunk_id=rule.chunk_id, rank=1),
         ),
     )
 
@@ -448,16 +448,16 @@ def test_key_points_spread_across_a_window_complete_the_question_at_its_rank() -
 
 
 def test_evidence_two_windows_share_is_credited_at_the_first_rank_only() -> None:
-    # Passage 1 is an unrelated chunk beside the evidence; passage 2 is the evidence
+    # Rank 1 is an unrelated chunk beside the evidence; rank 2 is the evidence
     unrelated = judged("q1", grade="unrelated")
     evidence = judged("q1", grade="evidence", key_points=(0,))
     row = ScoredQuestion(
         question=question_of("q1"),
-        passages=(
-            passage_of(
+        chunks=(
+            judged_chunk(
                 (unrelated, evidence), ranked_chunk_id=unrelated.chunk_id, rank=1
             ),
-            passage_of(
+            judged_chunk(
                 (unrelated, evidence), ranked_chunk_id=evidence.chunk_id, rank=2
             ),
         ),
@@ -485,8 +485,8 @@ def test_the_complete_rate_refuses_an_evidence_neighbour_naming_no_key_point(
     unnamed = judged("q1", grade="evidence")
     row = ScoredQuestion(
         question=question_of("q1"),
-        passages=(
-            passage_of((named, unnamed), ranked_chunk_id=named.chunk_id, rank=1),
+        chunks=(
+            judged_chunk((named, unnamed), ranked_chunk_id=named.chunk_id, rank=1),
         ),
     )
 
@@ -494,55 +494,55 @@ def test_the_complete_rate_refuses_an_evidence_neighbour_naming_no_key_point(
         scorecard_of(row).complete_rate_at(1, graded_unit=graded_unit)
 
 
-# A ranked passage: its window's judgments, the ranked chunk's among them
+# A judged chunk: its window's judgments, its own among them
 
 
-def test_a_ranked_passages_judgment_is_its_ranked_chunks() -> None:
+def test_a_judged_chunks_judgment_is_its_own_not_a_neighbours() -> None:
     before = judged("q1", grade="unrelated")
     ranked_judgment = judged("q1", grade="evidence", key_points=(0,))
-    passage = passage_of(
+    chunk = judged_chunk(
         (before, ranked_judgment), ranked_chunk_id=ranked_judgment.chunk_id, rank=1
     )
 
-    assert passage.judgment is ranked_judgment
+    assert chunk.judgment is ranked_judgment
 
 
-def test_a_ranked_passage_refuses_judgments_of_chunks_outside_its_window() -> None:
+def test_a_judged_chunk_refuses_judgments_of_chunks_outside_its_window() -> None:
     judgment = judged("q1", grade="evidence", key_points=(0,))
-    returned = ReturnedPassage(
+    returned = ReturnedChunk(
         chunk_id=judgment.chunk_id, window_chunk_ids=(judgment.chunk_id,), trail=()
     )
     stray = judged("q1", grade="evidence", key_points=(0,))
 
-    with pytest.raises(ValueError, match="window chunks"):
-        RankedPassage(returned=returned, window_judgments=(judgment, stray))
+    with pytest.raises(ValueError, match="chunks in its window"):
+        JudgedChunk(returned=returned, window_judgments=(judgment, stray))
 
 
-def test_a_ranked_passage_refuses_judgments_out_of_window_order() -> None:
+def test_a_judged_chunk_refuses_judgments_out_of_window_order() -> None:
     first, second = judged("q1", grade="unrelated"), judged("q1", grade="unrelated")
-    returned = ReturnedPassage(
+    returned = ReturnedChunk(
         chunk_id=first.chunk_id,
         window_chunk_ids=(first.chunk_id, second.chunk_id),
         trail=(),
     )
 
     with pytest.raises(ValueError, match="window order"):
-        RankedPassage(returned=returned, window_judgments=(second, first))
+        JudgedChunk(returned=returned, window_judgments=(second, first))
 
 
-def test_a_ranked_passage_refuses_a_window_chunk_left_unjudged() -> None:
+def test_a_judged_chunk_refuses_a_window_chunk_left_unjudged() -> None:
     first, second = judged("q1", grade="unrelated"), judged("q1", grade="unrelated")
-    returned = ReturnedPassage(
+    returned = ReturnedChunk(
         chunk_id=first.chunk_id,
         window_chunk_ids=(first.chunk_id, second.chunk_id),
         trail=(),
     )
 
     with pytest.raises(ValueError, match="one each"):
-        RankedPassage(returned=returned, window_judgments=(first,))
+        JudgedChunk(returned=returned, window_judgments=(first,))
 
 
-# Chunks delivered: how much text the top k passages give a reader
+# Chunks delivered: how much text the top k chunks give a reader
 
 
 def test_the_chunks_delivered_count_every_chunk_of_the_top_k_windows() -> None:
@@ -557,9 +557,9 @@ def test_a_chunk_two_windows_share_is_delivered_once() -> None:
     two, three, four, five = (judged("q1", grade="unrelated") for _ in range(4))
     row = ScoredQuestion(
         question=question_of("q1"),
-        passages=(
-            passage_of((two, three, four), ranked_chunk_id=three.chunk_id, rank=1),
-            passage_of((three, four, five), ranked_chunk_id=four.chunk_id, rank=2),
+        chunks=(
+            judged_chunk((two, three, four), ranked_chunk_id=three.chunk_id, rank=1),
+            judged_chunk((three, four, five), ranked_chunk_id=four.chunk_id, rank=2),
         ),
     )
 
@@ -572,13 +572,13 @@ def test_the_chunks_delivered_average_over_the_questions() -> None:
     assert card.mean_chunks_delivered_at(1) == 2.0
 
 
-def test_without_windows_the_chunks_delivered_are_the_passages_in_the_top_k() -> None:
+def test_without_windows_the_chunks_delivered_are_the_chunks_in_the_top_k() -> None:
     card = scorecard_of(scored("q1", "UEUUE"))
 
     assert card.mean_chunks_delivered_at(3) == 3.0
 
 
-def test_a_question_with_fewer_passages_than_k_counts_the_chunks_it_has() -> None:
+def test_a_question_with_fewer_chunks_than_k_counts_the_chunks_it_has() -> None:
     card = scorecard_of(windowed("q1", "uU"))
 
     assert card.mean_chunks_delivered_at(5) == 2.0

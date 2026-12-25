@@ -114,7 +114,7 @@ result = prepared.execute(
     where=RecipeChunks.groups.any_of(["everyone"]),
 )
 for passage in result.passages:
-    print(round(passage.score, 2), passage.chunk.text)
+    print(round(passage.score, 2), passage.text)
 ```
 
 The best passage is "Let the dough rest for two hours." The soup recipe never appears,
@@ -311,12 +311,15 @@ with Engine(validity=AlwaysValid(), indexes={"recipes": index}) as engine:
 
 ```python
 for passage in result.passages:  # best first
-    passage.chunk.text  # the source's own words
-    passage.chunk[RecipeChunks.recipe_id]  # a field's value
+    passage.text  # the source's own words, ready to read
+    passage.chunks[0][RecipeChunks.recipe_id]  # a field's value, for citing
     passage.score  # higher is better
-    passage.trail  # how it was found and ranked
+    passage.retrieved_chunks[0].trail  # how its best chunk was found and ranked
 ```
 
+- **A passage is one chunk, unless you use a [window](#read-around-each-passage).** Then it
+  can hold several in a row: `chunks` is all of them in reading order, and
+  `retrieved_chunks` is those the search retrieved, best first.
 - **Compare scores only within one search.** A 0.8 for one question says nothing about a 0.8
   for another.
 - **The trail answers "why is this here?"** It lists each step's rank and score. It holds no
@@ -329,8 +332,7 @@ for passage in result.passages:  # best first
 |---|---|
 | `query` | the question it searched for; **don't log it** |
 | `statement` | the statement it ran, equal to the one you built: tells which statement gave these passages |
-| `passages` | the chunks found, best first |
-| `stretches` | the same text arranged for reading; useful with [windows](#read-around-each-passage) |
+| `passages` | the passages this search found, best first |
 | `rewrites` | the texts each rewriter wrote; **don't log them**, they may quote the question |
 | `failed_rewrites` | which rewriters failed, and why |
 | `stage_timings` | how long each step took, in the order they ran |
@@ -482,7 +484,7 @@ prepared = engine.prepare(coalesce(by_step, ranked))
 for question in ["what is step 2", "how long should the dough rest"]:
     result = prepared.execute(question, where=Everything())
     answered = result.searches[-1]
-    print(answered.statement == by_step, [p.chunk.text for p in result.passages])
+    print(answered.statement == by_step, [p.text for p in result.passages])
 ```
 
 The first question is answered by `by_step` alone. The second names no step, so `by_step`
@@ -531,12 +533,16 @@ statement = (
 engine = Engine(validity=AlwaysValid(), indexes={"recipes": index})
 result = engine.prepare(statement).execute("resting dough", where=Everything())
 
-# Overlapping windows joined, in reading order
-for stretch in result.searches[0].stretches:
-    print(" ".join(chunk.text for chunk in stretch.chunks))
+for passage in result.passages:
+    print(passage.text)
 ```
 
-- `limit` still counts passages, so you get more text than `limit` chunks.
+- **Nothing is repeated.** Windows that overlap or touch become one passage, in reading
+  order.
+- **`limit` counts the chunks retrieved,** not their neighbours. So you get more text than
+  `limit` chunks, and sometimes fewer passages than `limit`.
+- **Which chunks were retrieved?** Those in `passage.retrieved_chunks`, each with its own
+  `score` and `trail`. The others are neighbours.
 - If you store several versions of a document, add the version to `partition_by`.
 
 ### Rewrite the question
@@ -618,8 +624,10 @@ for part in result.searches:
 ```
 
 - **The statement's limit applies to each part.**
-- **`result.passages` joins the parts,** each chunk once. It isn't one ranking: scores from
-  different parts can't be compared, so don't sort it by score.
+- **`result.passages` puts the parts together.** A passage is left out when another one holds
+  all its chunks. Passages that only partly overlap are both kept, so a chunk can appear
+  twice. It isn't one ranking: scores from different parts can't be compared, so don't sort
+  it by score.
 - **If the split fails,** the search runs once on the original question, and
   `result.failed_decompositions` says why, with the same codes as a failed rewrite:
   `{"split": "late"}`. Log it: otherwise it looks like a question that didn't need splitting.

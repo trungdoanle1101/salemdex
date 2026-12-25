@@ -77,7 +77,7 @@ def found_queries(result: SearchResult) -> set[QueryLabel]:
     return {
         entry.query
         for passage in result.passages
-        for entry in passage.trail
+        for entry in passage.retrieved_chunks[0].trail
         if isinstance(entry, Found)
     }
 

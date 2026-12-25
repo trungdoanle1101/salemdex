@@ -185,7 +185,7 @@ begins; the answer sorts passages back into reading order and checks for one doc
 
 **Built 2026-12-21, with what the engine had:** the named read takes a window
 partitioned by it (`chunks_each_side=1`: the lookup read every chunk already), and
-`SearchService` gives each stretch as one passage, so an answer cites an article once.
+each article comes back as one passage, so an answer cites it once.
 A chunk missing in the middle shows as two passages, never joined over.
 
 - **The depth stays.** The lookup cuts by chunk id, not per article: at depth 10, a
@@ -232,6 +232,37 @@ LlmQueryRewriter(..., keep_terms=my_terms)    # or the app's own: question -> te
   takes a pool slot before falling back. After repeated failures the engine would
   skip its calls for a while, reporting them as failed. Not needed while the pool's
   refusals bound the damage.
+
+### Follow-up search
+
+**Problem:** a passage can depend on another that the question gives no hint of. Asked
+whether staff on probation may work from home, search finds Điều 9 (invented): "tối đa 2
+ngày mỗi tuần, trừ các đối tượng quy định tại Điều 5". Điều 5 excludes them, but it ranks
+low, and the answer comes out as yes. `fan_out` can't help: it splits the question before
+anything is read, and nothing in the question names Điều 5.
+
+**The idea (2026-12-24, agreed as worth doing, not designed):**
+
+1. Search as today.
+2. A model reads the question and the passages, and returns the questions still open,
+   through `generate_structured`: `Missing(questions=["Điều 5 quy định gì?"])`, or none.
+3. Run the same prepared statement on each, with the same `where`.
+4. Answer from both sets of passages.
+
+- **One extra round at most, and passages already found are dropped.** In the probe under
+  [Composing an answer](#composing-an-answer), the model wrote the right follow-up in 5 of 6
+  cases, but asked for more in 5 of 6 already answered.
+- **If the step fails or finds nothing,** the answer is written from the first round.
+- **The cost:** one more model call per answer, and a second search when it asks for one.
+- **Above the engine:** it reads a result, then searches again, so it isn't a stage of a
+  statement ([Loops](#loops)). It is the `follow_up` finder of Composing an answer.
+- **Chosen over links stored at indexing** (a chunk's field naming the articles it cites).
+  Citations are prose ("Điều này", "khoản 2 Điều trên"), so an app can't fill that field
+  reliably, and a wrong link stays in the index. Here a wrong follow-up costs one answer a
+  few useless passages.
+
+To settle: what the caller writes, how many follow-up questions to allow, and how the
+result shows which round found a passage.
 
 ### Generated entries
 

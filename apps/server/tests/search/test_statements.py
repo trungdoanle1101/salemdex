@@ -48,7 +48,9 @@ def test_a_question_naming_an_article_finds_its_chunks_the_dense_scan_misses() -
 
     result = prepared.execute("Điều 15 về nghỉ phép năm", where=Everything())
 
-    found = {p.chunk.field_values[KbChunks.outline_numbers] for p in result.passages}
+    found = {
+        p.chunks[0].field_values[KbChunks.outline_numbers] for p in result.passages
+    }
     assert ("dieu:15",) in found
 
 
@@ -72,5 +74,5 @@ def test_a_question_naming_no_article_finds_only_what_the_dense_scan_finds() -> 
     result = prepared.execute("nghỉ phép năm", where=Everything())
 
     assert [
-        p.chunk.field_values[KbChunks.outline_numbers] for p in result.passages
+        p.chunks[0].field_values[KbChunks.outline_numbers] for p in result.passages
     ] == [("dieu:3",)]

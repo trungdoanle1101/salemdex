@@ -87,7 +87,7 @@ class Assessment:
     Attributes:
         judge: The judge's name.
         judgments: The judgments, by question id and chunk id.
-        judged_depth: How many of the top passages were judged for each question.
+        judged_depth: How many of the top chunks were judged for each question.
 
     Example:
         assessment = evaluator.judge_top_chunks(runs, depth=10, judge=QuoteJudge())

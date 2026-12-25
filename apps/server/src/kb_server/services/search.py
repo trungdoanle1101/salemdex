@@ -1,6 +1,6 @@
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from logging import getLogger
 
@@ -20,7 +20,7 @@ from kb_server.storage.repositories.documents import DocumentRepository
 from kb_server.storage.repositories.users import UserRepository
 from salemdex_retrieval import Chunk, Everything, or_
 from salemdex_retrieval.engine import Passage as FoundPassage
-from salemdex_retrieval.engine import SearchResult, StageTiming, Stretch
+from salemdex_retrieval.engine import SearchResult, StageTiming
 from salemdex_retrieval.filters import Filter
 
 logger = getLogger(__name__)
@@ -110,10 +110,10 @@ class SearchService:
                 for article numbers ("Điều 15").
 
         Returns:
-            The passages: one per article per document (one per run of chunks,
-            should a chunk in the middle be missing), then each part's ranked ones
-            best first, at most `KB_ANSWER_PASSAGES` per part. Whether they're
-            named articles only, so the answer may quote them.
+            The passages, part by part: one per article per document (one per run of
+            chunks, should a chunk in the middle be missing), or the ranked ones best
+            first, at most `KB_ANSWER_PASSAGES` per part. Whether they're named
+            articles only, so the answer may quote them.
 
         Raises:
             RuntimeError: Answering is off, so no statement for answers was prepared.
@@ -145,7 +145,7 @@ class SearchService:
             if found.passages and found.statement != self._named_read
         ]
         for found in named:
-            if len(found.passages) >= NAMED_ARTICLE_DEPTH:
+            if _count_retrieved(found) >= NAMED_ARTICLE_DEPTH:
                 # Counts only: never seen, so this says whether it ever happens
                 logger.warning(
                     "a named-article read reached its depth of %d chunks; an article "
@@ -153,11 +153,6 @@ class SearchService:
                     NAMED_ARTICLE_DEPTH,
                 )
         self._log_parts(result.searches)
-        stretches = _distinct_stretches(found.stretches for found in named)
-        chunk_ids_read = {chunk.id for stretch in stretches for chunk in stretch.chunks}
-        ranked_passages = _distinct_passages(
-            (found.passages for found in ranked), leaving_out=chunk_ids_read
-        )
         logger.info(
             "answer read %d parts in %.1f s: %d named, %d ranked",
             len({found.query for found in result.searches}),
@@ -166,10 +161,8 @@ class SearchService:
             len(ranked),
         )
         return AnswerPassages(
-            passages=(
-                *self._to_article_passages(stretches),
-                *self._to_passages(ranked_passages),
-            ),
+            # An article comes once however many parts found it, whole or in part
+            passages=tuple(self._to_passages(result.passages)),
             are_named_articles=bool(named) and not ranked,
         )
 
@@ -215,20 +208,6 @@ class SearchService:
             if _document_id(passage) in titles
         ]
 
-    def _to_article_passages(self, stretches: Sequence[Stretch]) -> list[Passage]:
-        """Return each stretch as one passage, with its document's title, in order."""
-        if not stretches:
-            return []
-        titles = self._read_titles(
-            {_document_id_of(stretch.chunks[0]) for stretch in stretches}
-        )
-        # A document deleted or deactivated since the last gate has no title: dropped
-        return [
-            _stretch_to_passage(stretch, titles=titles)
-            for stretch in stretches
-            if _document_id_of(stretch.chunks[0]) in titles
-        ]
-
     def _read_titles(
         self, document_ids: AbstractSet[uuid.UUID]
     ) -> dict[uuid.UUID, str]:
@@ -243,76 +222,31 @@ def _stage_time(timing: StageTiming) -> str:
     return f"{type(timing.stage).__name__.lower()}{branch} {timing.seconds:.2f} s"
 
 
-def _distinct_stretches(each_read: Iterable[Sequence[Stretch]]) -> list[Stretch]:
-    """Return the stretches of every read in order, each run of chunks once."""
-    seen: set[tuple[uuid.UUID, ...]] = set()
-    distinct: list[Stretch] = []
-    for stretches in each_read:
-        for stretch in stretches:
-            chunk_ids = tuple(chunk.id for chunk in stretch.chunks)
-            if chunk_ids not in seen:
-                seen.add(chunk_ids)
-                distinct.append(stretch)
-    return distinct
-
-
-def _distinct_passages(
-    each_read: Iterable[Sequence[FoundPassage]], *, leaving_out: AbstractSet[uuid.UUID]
-) -> list[FoundPassage]:
-    """Return the passages of every read in order, each chunk once, none left out."""
-    seen = set(leaving_out)
-    distinct: list[FoundPassage] = []
-    for passages in each_read:
-        for passage in passages:
-            if passage.chunk.id not in seen:
-                seen.add(passage.chunk.id)
-                distinct.append(passage)
-    return distinct
+def _count_retrieved(found: SearchResult) -> int:
+    """Return how many chunks a search retrieved, neighbours not counted."""
+    return sum(len(passage.retrieved_chunks) for passage in found.passages)
 
 
 def _document_id(passage: FoundPassage) -> uuid.UUID:
     """Return the id of the document `passage` comes from."""
-    return _document_id_of(passage.chunk)
-
-
-def _document_id_of(chunk: Chunk) -> uuid.UUID:
-    """Return the id of the document `chunk` comes from."""
-    return chunk[KbChunks.document_id]
+    # A passage never crosses documents: the windows partition by document
+    return passage.chunks[0][KbChunks.document_id]
 
 
 def _to_passage(passage: FoundPassage, *, titles: Mapping[uuid.UUID, str]) -> Passage:
-    """Return a found passage as search shows it, with its document's title."""
-    chunk = passage.chunk
-    return Passage(
-        text=chunk.text,
-        headings=tuple(chunk[KbChunks.headings]),
-        document=DocumentSearched(
-            id=chunk[KbChunks.document_id],
-            title=titles[chunk[KbChunks.document_id]],
-            version=chunk[KbChunks.document_version],
-        ),
-        position=chunk[KbChunks.position],
-    )
+    """Return a found passage as search shows it, with its document's title.
 
-
-def _stretch_to_passage(
-    stretch: Stretch, *, titles: Mapping[uuid.UUID, str]
-) -> Passage:
-    """Return a run of an article's chunks as one passage, with its document's title.
-
-    Its text is the chunks' joined by a blank line, as Markdown keeps paragraphs
-    apart; its headings, those every chunk shares, so the article's and not a khoản
-    one chunk starts; its position, the first chunk's, so passages still sort into
-    reading order.
+    Its headings are those every chunk shares, so an article's and not a khoản one
+    chunk starts; its position, the first chunk's, so passages still sort into reading
+    order.
     """
-    first = stretch.chunks[0]
-    document_id = _document_id_of(first)
+    first = passage.chunks[0]
     return Passage(
-        text="\n\n".join(chunk.text for chunk in stretch.chunks),
-        headings=_shared_headings(stretch.chunks),
+        text=passage.text,
+        headings=_shared_headings(passage.chunks),
         document=DocumentSearched(
-            id=document_id,
-            title=titles[document_id],
+            id=first[KbChunks.document_id],
+            title=titles[first[KbChunks.document_id]],
             version=first[KbChunks.document_version],
         ),
         position=first[KbChunks.position],

@@ -1,10 +1,10 @@
-"""`Take(window=…)`: returning the chunks around each passage's chunk, read once,
-after the gate, and a search's `stretches`, the same chunks arranged for reading.
+"""`Take(window=…)`: adding the neighbours of each retrieved chunk, read once, after
+the gate, and joining them into passages.
 
 Runs on an in-memory index of numbered chunks, each named `<document>.<version>.
 <position>`, with a lookup that finds the chunks a query names and a reranker
-ranking them in the order it names them, so every test chooses its passages and their
-ranks exactly.
+ranking them in the order it names them, so every test chooses its retrieved chunks and
+their ranks exactly.
 """
 
 import uuid
@@ -29,7 +29,6 @@ from salemdex_retrieval.engine import (
     Found,
     Passage,
     Reranked,
-    SearchResult,
     Validity,
 )
 from salemdex_retrieval.engine.results import AsAsked
@@ -163,27 +162,6 @@ def take(
     limit: int = 10,
 ) -> list[Passage]:
     """Return the passages a lookup of `query` takes with `window`."""
-    result = run(
-        query,
-        window=window,
-        index=index,
-        validity=validity,
-        where=where,
-        limit=limit,
-    )
-    return list(result.passages)
-
-
-def run(
-    query: str,
-    *,
-    window: Window | None = WINDOW,
-    index: InMemoryIndex | None = None,
-    validity: Validity | None = None,
-    where: Filter | None = None,
-    limit: int = 10,
-) -> SearchResult:
-    """Return the result of a lookup of `query` taken with `window`."""
     engine = build_engine(
         index if index is not None else stored_index(), validity=validity
     )
@@ -193,29 +171,21 @@ def run(
         .rerank("query_order")
         .take(limit=limit, window=window)
     )
-    [search_result] = prepared.execute(
+    result = prepared.execute(
         query,
         where=where if where is not None else Everything(),
-    ).searches
-    return search_result
+    )
+    return list(result.passages)
 
 
-def windows(passages: Sequence[Passage]) -> dict[str, list[str]]:
-    """Return each passage's window as names, keyed by its chunk's name."""
-    return {
-        passage.chunk.text: [chunk.text for chunk in passage.window_chunks]
-        for passage in passages
-    }
-
-
-def stretches(result: SearchResult) -> list[tuple[list[str], list[str]]]:
-    """Return each stretch as the names of its chunks and of its passages' chunks."""
+def read(passages: Sequence[Passage]) -> list[tuple[list[str], list[str]]]:
+    """Return each passage as the names of its chunks and of its retrieved chunks."""
     return [
         (
-            [chunk.text for chunk in stretch.chunks],
-            [passage.chunk.text for passage in stretch.passages],
+            [chunk.text for chunk in passage.chunks],
+            [retrieved.chunk.text for retrieved in passage.retrieved_chunks],
         )
-        for stretch in result.stretches
+        for passage in passages
     ]
 
 
@@ -223,11 +193,11 @@ def stretches(result: SearchResult) -> list[tuple[list[str], list[str]]]:
 
 
 def test_without_a_window_each_passage_holds_its_own_chunk_alone() -> None:
-    assert windows(take("a.1.3", window=None)) == {"a.1.3": ["a.1.3"]}
+    assert read(take("a.1.3", window=None)) == [(["a.1.3"], ["a.1.3"])]
 
 
 def test_a_window_holds_the_passages_chunk_and_its_neighbours_in_order() -> None:
-    assert windows(take("a.1.3")) == {"a.1.3": ["a.1.2", "a.1.3", "a.1.4"]}
+    assert read(take("a.1.3")) == [(["a.1.2", "a.1.3", "a.1.4"], ["a.1.3"])]
 
 
 def test_a_window_holds_as_many_neighbours_each_side_as_asked() -> None:
@@ -237,70 +207,55 @@ def test_a_window_holds_as_many_neighbours_each_side_as_asked() -> None:
         chunks_each_side=2,
     )
 
-    assert windows(take("a.1.5", window=wide)) == {
-        "a.1.5": ["a.1.3", "a.1.4", "a.1.5", "a.1.6", "a.1.7"]
-    }
+    assert read(take("a.1.5", window=wide)) == [
+        (["a.1.3", "a.1.4", "a.1.5", "a.1.6", "a.1.7"], ["a.1.5"])
+    ]
 
 
 def test_a_window_at_the_start_of_a_document_is_shorter() -> None:
-    assert windows(take("a.1.0")) == {"a.1.0": ["a.1.0", "a.1.1"]}
+    assert read(take("a.1.0")) == [(["a.1.0", "a.1.1"], ["a.1.0"])]
 
 
 def test_a_window_keeps_to_its_passages_document_and_version() -> None:
     # b.1.2 and a.2.2 sit at the same positions, in another document or version
-    assert windows(take("a.1.3"))["a.1.3"] == ["a.1.2", "a.1.3", "a.1.4"]
+    assert read(take("a.1.3")) == [(["a.1.2", "a.1.3", "a.1.4"], ["a.1.3"])]
 
 
 def test_a_window_with_no_partition_runs_across_documents() -> None:
     # The whole index is one sequence, so every chunk at a near position is in it
     across = Window(partition_by=(), order_by=Docs.position, chunks_each_side=1)
 
-    window = windows(take("a.1.0", window=across))["a.1.0"]
+    [(window, _)] = read(take("a.1.0", window=across))
 
     assert sorted(window) == ["a.1.0", "a.1.1", "a.2.0", "a.2.1", "b.1.0", "b.1.1"]
     assert [name.rsplit(".", 1)[1] for name in window] == ["0", "0", "0", "1", "1", "1"]
 
 
-def test_the_passage_keeps_its_chunk_and_trail() -> None:
+def test_a_retrieved_chunk_keeps_its_trail() -> None:
     [passage] = take("a.1.3")
 
-    assert passage.chunk.text == "a.1.3"
-    assert passage.trail == (
+    [retrieved] = passage.retrieved_chunks
+    assert retrieved.chunk.text == "a.1.3"
+    assert retrieved.trail == (
         Found(scan="lookup", query=AsAsked(), rank=1, score=1.0),
         Reranked(rank=1, score=1.0, query=AsAsked()),
     )
 
 
-# Several passages
+# The limit
 
 
-def test_far_apart_passages_in_one_document_each_get_their_own_window() -> None:
-    assert windows(take("a.1.3 a.1.8")) == {
-        "a.1.3": ["a.1.2", "a.1.3", "a.1.4"],
-        "a.1.8": ["a.1.7", "a.1.8", "a.1.9"],
-    }
+def test_the_limit_counts_retrieved_chunks_not_their_neighbours() -> None:
+    assert read(take("a.1.3 b.1.7", limit=1)) == [
+        (["a.1.2", "a.1.3", "a.1.4"], ["a.1.3"])
+    ]
 
 
-def test_passages_in_different_documents_each_get_their_own_documents_window() -> None:
-    assert windows(take("a.1.3 b.1.7")) == {
-        "a.1.3": ["a.1.2", "a.1.3", "a.1.4"],
-        "b.1.7": ["b.1.6", "b.1.7", "b.1.8"],
-    }
-
-
-def test_neighbouring_passages_appear_in_each_others_windows() -> None:
-    # Windows may overlap; each holds all of its own chunks, every one once
-    assert windows(take("a.1.3 a.1.4")) == {
-        "a.1.3": ["a.1.2", "a.1.3", "a.1.4"],
-        "a.1.4": ["a.1.3", "a.1.4", "a.1.5"],
-    }
-
-
-def test_the_limit_counts_passages_not_the_chunks_of_their_windows() -> None:
-    passages = take("a.1.3 b.1.7", limit=1)
-
-    assert len(passages) == 1
-    assert len(passages[0].window_chunks) == 3
+def test_retrieved_chunks_sharing_a_passage_still_count_one_each() -> None:
+    # Two chunks retrieved, one passage: the limit leaves b.1.7 out
+    assert read(take("a.1.3 a.1.4 b.1.7", limit=2)) == [
+        (["a.1.2", "a.1.3", "a.1.4", "a.1.5"], ["a.1.3", "a.1.4"])
+    ]
 
 
 # Gaps: the filter and validity apply to every neighbour
@@ -309,18 +264,17 @@ def test_the_limit_counts_passages_not_the_chunks_of_their_windows() -> None:
 def test_a_neighbour_the_filter_hides_leaves_a_gap() -> None:
     where = not_(Docs.position.eq(4))
 
-    assert windows(take("a.1.3", where=where)) == {"a.1.3": ["a.1.2", "a.1.3"]}
+    assert read(take("a.1.3", where=where)) == [(["a.1.2", "a.1.3"], ["a.1.3"])]
 
 
 def test_a_neighbour_validity_drops_leaves_a_gap() -> None:
     validity = DroppingValidity("a.1.4")
 
-    assert windows(take("a.1.3", validity=validity)) == {"a.1.3": ["a.1.2", "a.1.3"]}
+    assert read(take("a.1.3", validity=validity)) == [(["a.1.2", "a.1.3"], ["a.1.3"])]
 
 
-def test_validity_is_asked_about_the_neighbours_but_not_the_passages_again() -> None:
-    # The passages' chunks passed the final gate already; asking again could drop
-    # one from its own window
+def test_validity_is_asked_about_the_neighbours_but_not_the_kept_chunks() -> None:
+    # They passed the final gate already; asking again could drop one
     validity = DroppingValidity()
 
     take("a.1.3 a.1.4", validity=validity)
@@ -331,10 +285,10 @@ def test_validity_is_asked_about_the_neighbours_but_not_the_passages_again() -> 
 def test_a_gap_in_the_numbering_only_shortens_a_window() -> None:
     index = stored_index([build_chunk("a", 1, position) for position in [1, 2, 4, 5]])
 
-    assert windows(take("a.1.2", index=index)) == {"a.1.2": ["a.1.1", "a.1.2"]}
+    assert read(take("a.1.2", index=index)) == [(["a.1.1", "a.1.2"], ["a.1.2"])]
 
 
-def test_chunks_sharing_a_position_are_ordered_by_id() -> None:
+def test_neighbours_sharing_a_position_are_ordered_by_id() -> None:
     # Allowed, if unusual: the order is then the same on every run
     first, second = build_chunk("a", 1, 4), build_chunk("a", 1, 4)
     index = stored_index([build_chunk("a", 1, 3), first, second])
@@ -342,10 +296,8 @@ def test_chunks_sharing_a_position_are_ordered_by_id() -> None:
 
     [passage] = take("a.1.3", index=index)
 
-    assert [chunk.id for chunk in passage.window_chunks[1:]] == sorted(
-        [first.id, second.id]
-    )
-    assert [chunk.text for chunk in passage.window_chunks[1:]] == by_id
+    assert [chunk.id for chunk in passage.chunks[1:]] == sorted([first.id, second.id])
+    assert [chunk.text for chunk in passage.chunks[1:]] == by_id
 
 
 # Reading the index
@@ -368,7 +320,7 @@ def test_without_a_window_nothing_more_is_read() -> None:
     assert index.finds == [1]
 
 
-def test_with_no_passages_nothing_more_is_read() -> None:
+def test_with_nothing_retrieved_nothing_more_is_read() -> None:
     index = stored_index()
 
     passages = take("a.1.3", index=index, where=Docs.document.eq("z"))
@@ -391,92 +343,90 @@ def test_a_window_naming_a_field_its_index_doesnt_declare_is_refused_when_prepar
     assert index.finds == []
 
 
-# Reading the windows: a search's `stretches`
+# Joining windows into passages
 
 
-def test_a_lone_passage_reads_as_its_window() -> None:
-    assert stretches(run("a.1.3")) == [(["a.1.2", "a.1.3", "a.1.4"], ["a.1.3"])]
-
-
-def test_overlapping_windows_merge_into_one_stretch_holding_each_chunk_once() -> None:
-    assert stretches(run("a.1.3 a.1.4")) == [
+def test_overlapping_windows_join_into_one_passage_holding_each_chunk_once() -> None:
+    assert read(take("a.1.3 a.1.4")) == [
         (["a.1.2", "a.1.3", "a.1.4", "a.1.5"], ["a.1.3", "a.1.4"])
     ]
 
 
-def test_touching_windows_merge_into_one_stretch() -> None:
+def test_touching_windows_join_into_one_passage() -> None:
     # [1, 2, 3] and [4, 5, 6] share no chunk, but no text sits between them
-    assert stretches(run("a.1.2 a.1.5")) == [
+    assert read(take("a.1.2 a.1.5")) == [
         (["a.1.1", "a.1.2", "a.1.3", "a.1.4", "a.1.5", "a.1.6"], ["a.1.2", "a.1.5"])
     ]
 
 
 def test_windows_with_text_between_them_stay_apart() -> None:
     # a.1.4 sits between [1, 2, 3] and [5, 6, 7], and no window holds it
-    assert stretches(run("a.1.2 a.1.6")) == [
+    assert read(take("a.1.2 a.1.6")) == [
         (["a.1.1", "a.1.2", "a.1.3"], ["a.1.2"]),
         (["a.1.5", "a.1.6", "a.1.7"], ["a.1.6"]),
     ]
 
 
-def test_a_stretch_reads_in_document_order_and_lists_its_passages_best_first() -> None:
-    assert stretches(run("a.1.5 a.1.2")) == [
+def test_a_passage_reads_in_document_order_and_lists_what_was_retrieved_best_first() -> (
+    None
+):
+    assert read(take("a.1.5 a.1.2")) == [
         (["a.1.1", "a.1.2", "a.1.3", "a.1.4", "a.1.5", "a.1.6"], ["a.1.5", "a.1.2"])
     ]
 
 
-def test_a_documents_stretches_stay_together_in_document_order() -> None:
-    # b.1.5 outranks a.1.2, but a.1.8 brought document a first
-    assert stretches(run("a.1.8 b.1.5 a.1.2")) == [
-        (["a.1.1", "a.1.2", "a.1.3"], ["a.1.2"]),
+def test_passages_come_best_first_not_in_document_order() -> None:
+    # a.1.2 comes before a.1.8 in its document, but ranked last of all
+    assert read(take("a.1.8 b.1.5 a.1.2")) == [
         (["a.1.7", "a.1.8", "a.1.9"], ["a.1.8"]),
         (["b.1.4", "b.1.5", "b.1.6"], ["b.1.5"]),
-    ]
-
-
-def test_documents_come_in_the_order_of_their_best_passage() -> None:
-    assert stretches(run("b.1.5 a.1.2")) == [
-        (["b.1.4", "b.1.5", "b.1.6"], ["b.1.5"]),
         (["a.1.1", "a.1.2", "a.1.3"], ["a.1.2"]),
     ]
 
 
-def test_two_versions_of_a_document_never_merge() -> None:
+def test_a_passage_ranks_by_its_best_retrieved_chunk() -> None:
+    # a.1.2 ranked below b.1.5, but shares a passage with a.1.3, which didn't
+    assert read(take("a.1.3 b.1.5 a.1.2")) == [
+        (["a.1.1", "a.1.2", "a.1.3", "a.1.4"], ["a.1.3", "a.1.2"]),
+        (["b.1.4", "b.1.5", "b.1.6"], ["b.1.5"]),
+    ]
+
+
+def test_two_versions_of_a_document_never_join() -> None:
     # Positions 3 and 4 overlap, but in different partitions
-    assert stretches(run("a.1.3 a.2.4")) == [
+    assert read(take("a.1.3 a.2.4")) == [
         (["a.1.2", "a.1.3", "a.1.4"], ["a.1.3"]),
         (["a.2.3", "a.2.4", "a.2.5"], ["a.2.4"]),
     ]
 
 
-def test_a_chunk_the_filter_hides_splits_a_stretch() -> None:
+def test_a_chunk_the_filter_hides_splits_a_passage() -> None:
     # Text the asker may not see sits at 4: joining 3 and 5 would hide the break
     where = not_(Docs.position.eq(4))
 
-    assert stretches(run("a.1.3 a.1.5", where=where)) == [
+    assert read(take("a.1.3 a.1.5", where=where)) == [
         (["a.1.2", "a.1.3"], ["a.1.3"]),
         (["a.1.5", "a.1.6"], ["a.1.5"]),
     ]
 
 
-def test_chunks_a_hidden_chunk_cuts_off_from_their_passage_are_dropped() -> None:
+def test_chunks_a_hidden_chunk_cuts_off_from_the_retrieved_one_are_dropped() -> None:
     # The window is [1, 2, 3, 5]: 5 is context for nothing on its side of the break
     wide = Window(
         partition_by=(Docs.document, Docs.version),
         order_by=Docs.position,
         chunks_each_side=2,
     )
-    result = run("a.1.3", window=wide, where=not_(Docs.position.eq(4)))
+    passages = take("a.1.3", window=wide, where=not_(Docs.position.eq(4)))
 
-    assert windows(result.passages) == {"a.1.3": ["a.1.1", "a.1.2", "a.1.3", "a.1.5"]}
-    assert stretches(result) == [(["a.1.1", "a.1.2", "a.1.3"], ["a.1.3"])]
+    assert read(passages) == [(["a.1.1", "a.1.2", "a.1.3"], ["a.1.3"])]
 
 
-def test_a_gap_in_the_numbering_splits_a_stretch() -> None:
-    # No chunk holds 4: the stretches can't tell it from a hidden one, so they break
+def test_a_gap_in_the_numbering_splits_a_passage() -> None:
+    # No chunk holds 4: the passages can't tell it from a hidden one, so they break
     index = stored_index([build_chunk("a", 1, position) for position in [2, 3, 5, 6]])
 
-    assert stretches(run("a.1.3 a.1.5", index=index)) == [
+    assert read(take("a.1.3 a.1.5", index=index)) == [
         (["a.1.2", "a.1.3"], ["a.1.3"]),
         (["a.1.5", "a.1.6"], ["a.1.5"]),
     ]
@@ -488,10 +438,10 @@ def test_chunks_sharing_a_position_appear_once_each_ordered_by_id() -> None:
         [build_chunk("a", 1, 3), first, second, build_chunk("a", 1, 5)]
     )
 
-    [stretch] = run("a.1.3 a.1.5", index=index).stretches
+    [passage] = take("a.1.3 a.1.5", index=index)
 
-    assert [chunk.id for chunk in stretch.chunks[1:3]] == sorted([first.id, second.id])
-    assert [chunk.text for chunk in stretch.chunks] == [
+    assert [chunk.id for chunk in passage.chunks[1:3]] == sorted([first.id, second.id])
+    assert [chunk.text for chunk in passage.chunks] == [
         "a.1.3",
         "a.1.4",
         "a.1.4",
@@ -499,30 +449,9 @@ def test_chunks_sharing_a_position_appear_once_each_ordered_by_id() -> None:
     ]
 
 
-def test_without_a_window_each_passage_is_its_own_stretch_in_rank_order() -> None:
-    # No window names a partition or an order, so nothing can be merged or sorted
-    assert stretches(run("a.1.4 a.1.3", window=None)) == [
+def test_without_a_window_neighbouring_chunks_stay_apart_in_rank_order() -> None:
+    # No window names a partition or an order, so nothing can be joined
+    assert read(take("a.1.4 a.1.3", window=None)) == [
         (["a.1.4"], ["a.1.4"]),
         (["a.1.3"], ["a.1.3"]),
-    ]
-
-
-def test_no_passages_read_as_no_stretches() -> None:
-    assert stretches(run("a.1.3", where=Docs.document.eq("z"))) == []
-
-
-def test_overlapping_passages_stay_separate_beside_their_stretch() -> None:
-    result = run("a.1.3 a.1.4")
-
-    assert windows(result.passages) == {
-        "a.1.3": ["a.1.2", "a.1.3", "a.1.4"],
-        "a.1.4": ["a.1.3", "a.1.4", "a.1.5"],
-    }
-    [stretch] = result.stretches
-    assert list(stretch.passages) == list(result.passages)
-
-
-def test_stretches_hold_only_the_passages_returned() -> None:
-    assert stretches(run("a.1.3 b.1.7", limit=1)) == [
-        (["a.1.2", "a.1.3", "a.1.4"], ["a.1.3"])
     ]

@@ -110,7 +110,7 @@ def test_a_key_point_stated_in_two_documents_is_supplied_by_either() -> None:
 
 def test_a_chunk_supplying_one_key_point_of_two_is_evidence() -> None:
     # The grade is about this chunk; whether every point was found is the
-    # scorecard's question, across the top passages
+    # scorecard's question, across the top chunks
     assert judge_one(question(RULE, EXCEPTION), chunk("Staff may work from home.")) == (
         "evidence",
         (0,),

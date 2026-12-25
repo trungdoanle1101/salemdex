@@ -203,7 +203,7 @@ def run(
 
 def ids(passages: Iterable[Passage]) -> list[uuid.UUID]:
     """Return the chunk id of each passage, in order."""
-    return [passage.chunk.id for passage in passages]
+    return [passage.retrieved_chunks[0].chunk.id for passage in passages]
 
 
 # Building an engine
@@ -634,7 +634,7 @@ def test_one_scan_gives_its_hits_in_order_each_found_by_it() -> None:
     )
 
     assert ids(passages) == [A.id, B.id, C.id]
-    assert [passage.trail for passage in passages] == [
+    assert [passage.retrieved_chunks[0].trail for passage in passages] == [
         (Found(scan="dense", query=AsAsked(), rank=1, score=0.9),),
         (Found(scan="dense", query=AsAsked(), rank=2, score=0.8),),
         (Found(scan="dense", query=AsAsked(), rank=3, score=0.7),),
@@ -647,7 +647,9 @@ def test_the_trail_names_each_scan_as_the_statement_does() -> None:
         engine=build_engine(scripted(title=[A])),
     )
 
-    assert passage.trail == (Found(scan="title", query=AsAsked(), rank=1, score=0.9),)
+    assert passage.retrieved_chunks[0].trail == (
+        Found(scan="title", query=AsAsked(), rank=1, score=0.9),
+    )
 
 
 # Validity: where candidates enter, and again before take
@@ -668,7 +670,7 @@ def test_found_ranks_are_the_scans_own_whatever_validity_drops() -> None:
         engine=build_engine(scripted(dense=[A, B, C]), validity=SpyValidity(B)),
     )
 
-    assert [passage.trail[0].rank for passage in passages] == [1, 3]
+    assert [passage.retrieved_chunks[0].trail[0].rank for passage in passages] == [1, 3]
 
 
 def test_a_stale_chunk_is_never_reranked() -> None:
@@ -752,7 +754,7 @@ def test_a_merged_trail_holds_each_scan_that_found_it_then_the_fusion() -> None:
         engine=build_engine(scripted(dense=[A, B], title=[C, A])),
     )
 
-    assert first.trail == (
+    assert first.retrieved_chunks[0].trail == (
         Found(scan="dense", query=AsAsked(), rank=1, score=0.9),
         Found(scan="title", query=AsAsked(), rank=2, score=0.8),
         # Summed as the engine does, in list order, so the floats match exactly
@@ -788,7 +790,7 @@ def test_a_rerank_orders_by_its_scores_and_adds_them_to_the_trail() -> None:
     passages = run(search("chunks").retrieve(DENSE).rerank("spy").take(), engine=engine)
 
     assert ids(passages) == [C.id, A.id, B.id]
-    assert [passage.trail[-1] for passage in passages] == [
+    assert [passage.retrieved_chunks[0].trail[-1] for passage in passages] == [
         Reranked(rank=1, score=0.95, query=AsAsked()),
         Reranked(rank=2, score=0.5, query=AsAsked()),
         Reranked(rank=3, score=0.0, query=AsAsked()),

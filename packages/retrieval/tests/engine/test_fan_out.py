@@ -106,7 +106,7 @@ def found_labels(result: SearchResult) -> set[QueryLabel]:
     return {
         entry.query
         for passage in result.passages
-        for entry in passage.trail
+        for entry in passage.retrieved_chunks[0].trail
         if isinstance(entry, Found)
     }
 
@@ -116,7 +116,7 @@ def reranked_labels(result: SearchResult) -> set[QueryLabel]:
     return {
         entry.query
         for passage in result.passages
-        for entry in passage.trail
+        for entry in passage.retrieved_chunks[0].trail
         if isinstance(entry, Reranked)
     }
 
@@ -546,9 +546,11 @@ def test_a_chunk_two_decomposed_queries_found_is_one_passage_of_the_whole_result
     result = engine.prepare(statement).execute(QUERY, where=PUBLIC)
 
     first, second = result.searches
-    found_first = {passage.chunk.id for passage in first.passages}
+    found_first = {passage.retrieved_chunks[0].chunk.id for passage in first.passages}
     assert found_first
-    assert found_first == {passage.chunk.id for passage in second.passages}
+    assert found_first == {
+        passage.retrieved_chunks[0].chunk.id for passage in second.passages
+    }
     assert result.passages == first.passages
 
 
@@ -637,7 +639,7 @@ def test_each_decomposed_query_falls_back_on_its_own() -> None:
         (NAMING_NOTHING, BY_MEANING),
     ]
     named, nothing_named, by_meaning = result.searches
-    assert {passage.chunk.id for passage in named.passages} == {
+    assert {passage.retrieved_chunks[0].chunk.id for passage in named.passages} == {
         LEAVE.id,
         LEAVE_MORE.id,
     }
